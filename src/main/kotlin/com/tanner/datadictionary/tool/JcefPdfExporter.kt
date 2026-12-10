@@ -173,7 +173,7 @@ object JcefPdfExporter {
 
             for (col in agg.columnInfoList.orEmpty()) {
                 sb.append("        <tr>")
-                sb.append("<td class=\"col-seq\">${col.columnId ?: ""}</td>")
+                sb.append("<td class=\"col-seq\">${col.columnId}</td>")
                 sb.append("<td class=\"col-name\">${escapeHtml(col.columnName)}</td>")
                 sb.append("<td class=\"col-type\">${escapeHtml(col.type)}</td>")
                 sb.append("<td class=\"col-null\">${escapeHtml(col.nullAble)}</td>")
@@ -260,9 +260,9 @@ object JcefPdfExporter {
             lines.add("序号 | 列名 | 类型 | 可空 | 默认值 | 注释 | 枚举")
             for (col in agg.columnInfoList.orEmpty()) {
                 lines.add(
-                    "${col.columnId ?: ""} | ${col.columnName.orEmpty()} | ${col.type.orEmpty()} | " +
-                        "${col.nullAble.orEmpty()} | ${col.defaultValue.orEmpty()} | " +
-                        "${col.comment.orEmpty()} | ${col.enumValue.orEmpty()}"
+                    "${col.columnId} | ${col.columnName} | ${col.type} | " +
+                        "${col.nullAble} | ${col.defaultValue} | " +
+                        "${col.comment} | ${col.enumValue.orEmpty()}"
                 )
             }
             lines.add("")

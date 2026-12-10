@@ -15,6 +15,7 @@ import java.io.File
 import java.nio.file.Files
 import java.nio.file.Path
 import java.text.MessageFormat
+import java.util.Objects
 import javax.swing.DefaultComboBoxModel
 import javax.swing.JComboBox
 
@@ -176,7 +177,7 @@ object DataSourceUtil {
         }
         val items = Array(objects.size) { i ->
             val obj = objects[i]
-            val item = obj.toString()
+            val item = Objects.toString(obj, "")
             if (combo === host.databaseBox()) {
                 host.getDataSourceMetaMap()[item] = obj as DataSourceMeta
             } else if (combo === host.databaseTypeBox()) {
@@ -203,7 +204,7 @@ object DataSourceUtil {
             meta.databaseType = databaseType
         }
         meta.oidMark = host.oidField().text
-        host.getDataSourceMetaMap()[meta.dataSourceName] = meta
+        host.getDataSourceMetaMap()[meta.dataSourceName.orEmpty()] = meta
     }
 
     @JvmStatic
