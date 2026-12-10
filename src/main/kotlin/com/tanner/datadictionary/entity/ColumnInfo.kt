@@ -1,96 +1,77 @@
-package com.tanner.datadictionary.entity;
+package com.tanner.datadictionary.entity
 
-import java.util.Objects;
+class ColumnInfo() {
 
-public class ColumnInfo {
+    var columnId: Int = 0//序号
+    private var columnNameValue: String? = null//列名
+    private var typeValue: String? = null//数据库类型
+    private var nullAbleValue: String? = null//可空
+    private var defaultValueValue: String? = null//默认值
+    private var commentValue: String? = null//注释
+    var enumValue: String? = null//枚举
 
-    private int columnId;//序号
-    private String columnName;//列名
-    private String type;//数据库类型
-    private String nullAble;//可空
-    private String defaultValue;//默认值
-    private String comment;//注释
-    private String enumValue;//枚举
-
-    public ColumnInfo() {
+    constructor(
+        columnId: Int,
+        columnName: String?,
+        type: String?,
+        nullAble: String?,
+        defaultValue: String?,
+        comment: String?,
+        enumValue: String?
+    ) : this() {
+        this.columnId = columnId
+        this.columnNameValue = columnName
+        this.typeValue = type
+        this.nullAbleValue = nullAble
+        this.defaultValueValue = defaultValue
+        this.commentValue = comment
+        this.enumValue = enumValue
     }
 
-    public ColumnInfo(int columnId, String columnName, String type, String nullAble, String defaultValue, String comment, String enumValue) {
-        this.columnId = columnId;
-        this.columnName = columnName;
-        this.type = type;
-        this.nullAble = nullAble;
-        this.defaultValue = defaultValue;
-        this.comment = comment;
-        this.enumValue = enumValue;
+    val columnName: String
+        get() = columnNameValue ?: ""
+
+    fun setColumnName(columnName: String?) {
+        this.columnNameValue = columnName
     }
 
-    public int getColumnId() {
-        return columnId;
+    val type: String
+        get() = typeValue ?: ""
+
+    fun setType(type: String?) {
+        this.typeValue = type
     }
 
-    public void setColumnId(int columnId) {
-        this.columnId = columnId;
+    val nullAble: String
+        get() = nullAbleValue ?: ""
+
+    fun setNullAble(nullAble: String?) {
+        this.nullAbleValue = nullAble
     }
 
-    public String getColumnName() {
-        return Objects.toString(columnName, "");
+    val defaultValue: String
+        get() = defaultValueValue ?: ""
+
+    fun setDefaultValue(defaultValue: String?) {
+        this.defaultValueValue = defaultValue
     }
 
-    public void setColumnName(String columnName) {
-        this.columnName = columnName;
+    val comment: String
+        get() = commentValue ?: ""
+
+    fun setComment(comment: String?) {
+        this.commentValue = comment
     }
 
-    public String getType() {
-        return Objects.toString(type, "");
-    }
-
-    public void setType(String type) {
-        this.type = type;
-    }
-
-    public String getNullAble() {
-        return Objects.toString(nullAble, "");
-    }
-
-    public void setNullAble(String nullAble) {
-        this.nullAble = nullAble;
-    }
-
-    public String getDefaultValue() {
-        return Objects.toString(defaultValue, "");
-    }
-
-    public void setDefaultValue(String defaultValue) {
-        this.defaultValue = defaultValue;
-    }
-
-    public String getComment() {
-        return Objects.toString(comment, "");
-    }
-
-    public void setComment(String comment) {
-        this.comment = comment;
-    }
-
-    public String getEnumValue() {
-        return enumValue;
-    }
-
-    public void setEnumValue(String enumValue) {
-        this.enumValue = enumValue;
-    }
-
-    @Override
-    public String toString() {
+    override fun toString(): String {
         return "ColumnInfo{" +
                 "columnId=" + columnId +
-                ", columnName='" + columnName + '\'' +
-                ", type='" + type + '\'' +
-                ", nullAble='" + nullAble + '\'' +
-                ", defaultValue='" + defaultValue + '\'' +
-                ", comment='" + comment + '\'' +
+                ", columnName='" + columnNameValue + '\'' +
+                ", type='" + typeValue + '\'' +
+                ", nullAble='" + nullAbleValue + '\'' +
+                ", defaultValue='" + defaultValueValue + '\'' +
+                ", comment='" + commentValue + '\'' +
                 ", enumValue='" + enumValue + '\'' +
-                '}';
+                '}'
     }
 }

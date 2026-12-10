@@ -1,63 +1,54 @@
-package com.tanner.datadictionary.engine;
+package com.tanner.datadictionary.engine
 
-import com.intellij.openapi.progress.ProgressIndicator;
-import com.tanner.base.BusinessException;
-import com.tanner.base.DbUtil;
-import com.tanner.datadictionary.entity.TableInfo;
-import org.jetbrains.annotations.Nullable;
+import com.intellij.openapi.progress.ProgressIndicator
+import com.tanner.base.BusinessException
+import com.tanner.base.DbUtil
+import com.tanner.datadictionary.entity.TableInfo
+import java.sql.Connection
+import kotlin.math.min
 
-import java.sql.Connection;
-import java.util.ArrayList;
-import java.util.Collections;
-import java.util.HashMap;
-import java.util.List;
-import java.util.Locale;
-import java.util.Map;
-import java.util.Objects;
-
-final class NcTableComments {
+internal object NcTableComments {
 
     // Keep IN lists below the Oracle 1000-expression limit for both engines.
-    private static final int BATCH_SIZE = 900;
+    private const val BATCH_SIZE = 900
 
-    private NcTableComments() {
-    }
-
-    static void apply(Connection connection, List<TableInfo> tables,
-                      @Nullable ProgressIndicator indicator) {
-        for (int start = 0; start < tables.size(); start += BATCH_SIZE) {
-            List<TableInfo> batch = tables.subList(start, Math.min(start + BATCH_SIZE, tables.size()));
-            List<Object> parameters = new ArrayList<>(batch.size());
-            for (TableInfo table : batch) {
-                parameters.add(key(table.getTableName()));
+    fun apply(
+        connection: Connection, tables: List<TableInfo>,
+        indicator: ProgressIndicator?
+    ) {
+        for (start in tables.indices step BATCH_SIZE) {
+            val batch = tables.subList(start, min(start + BATCH_SIZE, tables.size))
+            val parameters = ArrayList<Any>(batch.size)
+            for (table in batch) {
+                parameters.add(key(table.tableName))
             }
-            String placeholders = String.join(",", Collections.nCopies(parameters.size(), "?"));
-            String sql = "SELECT UPPER(DEFAULTTABLENAME) AS TABLE_NAME, "
+            val placeholders = List(parameters.size) { "?" }.joinToString(",")
+            val sql = ("SELECT UPPER(DEFAULTTABLENAME) AS TABLE_NAME, "
                     + "MAX(DISPLAYNAME) AS DISPLAYNAME FROM MD_CLASS "
                     + "WHERE UPPER(DEFAULTTABLENAME) IN (" + placeholders + ") "
-                    + "GROUP BY UPPER(DEFAULTTABLENAME)";
-            Map<String, String> comments = new HashMap<>();
+                    + "GROUP BY UPPER(DEFAULTTABLENAME)")
+            val comments = HashMap<String, String>()
             try {
-                for (Map<String, Object> row : DbUtil.executeQuery(connection, sql, parameters, indicator)) {
-                    String displayName = Objects.toString(row.get("DISPLAYNAME"), "");
-                    if (!displayName.isEmpty()) {
-                        comments.put(key(row.get("TABLE_NAME")), displayName);
+                for (row in DbUtil.executeQuery(connection, sql, parameters, indicator)) {
+                    val displayName = row["DISPLAYNAME"]?.toString() ?: ""
+                    if (displayName.isNotEmpty()) {
+                        comments[key(row["TABLE_NAME"])] = displayName
                     }
                 }
-            } catch (BusinessException ignored) {
+            } catch (ignored: BusinessException) {
                 // Plain schemas may lack MD_CLASS. Keep the database's own table comments.
-                return;
+                return
             }
-            for (TableInfo table : batch) {
-                String comment = comments.get(key(table.getTableName()));
+            for (table in batch) {
+                val comment = comments[key(table.tableName)]
                 if (comment != null) {
-                    table.setComment(comment);
+                    table.setComment(comment)
                 }
             }
         }
     }
 
-    private static String key(Object tableName) {
-        return Objects.toString(tableName, "").toUpperCase(Locale.ROOT);
+    private fun key(tableName: Any?): String {
+        return (tableName?.toString() ?: "").uppercase()
     }
 }

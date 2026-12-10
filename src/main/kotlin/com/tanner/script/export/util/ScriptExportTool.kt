@@ -1,467 +1,480 @@
-package com.tanner.script.export.util;
+package com.tanner.script.export.util
 
-import com.intellij.openapi.progress.ProgressIndicator;
-import com.tanner.base.ClassLoaderUtil;
-import com.tanner.base.DbUtil;
-import com.tanner.base.SafeYamlCodec;
-import com.tanner.base.UapUtil;
-
-import java.io.File;
-import java.io.InputStream;
-import java.net.URLClassLoader;
-import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
-import java.nio.file.Path;
-import java.sql.Connection;
-import java.util.ArrayDeque;
-import java.util.ArrayList;
-import java.util.Collections;
-import java.util.Deque;
-import java.util.LinkedHashSet;
-import java.util.LinkedHashMap;
-import java.util.List;
-import java.util.Locale;
-import java.util.Map;
-import java.util.Objects;
-import java.util.Set;
+import com.intellij.openapi.progress.ProgressIndicator
+import com.tanner.base.ClassLoaderUtil
+import com.tanner.base.DbUtil
+import com.tanner.base.SafeYamlCodec
+import com.tanner.base.UapUtil
+import java.io.File
+import java.nio.charset.StandardCharsets
+import java.nio.file.Files
+import java.sql.Connection
+import java.util.Collections
 
 
-public class ScriptExportTool {
+class ScriptExportTool() {
 
-    private final static int EXPORTMODE_DELETE_THEN_INSERT = 0;
-    private final static int EXPORTMODE_INSERT = 1;
-    private final static int EXPORTMODE_DELETE = 2;
-    private String driverClass;
-    private String jdbcUrl;
-    private String userName;
-    private String pwd;
-    private String homePath;
-    private int exportMode;
-    private boolean spiltGo;
-    private Connection connection;
-    private ProgressIndicator progressIndicator;
+    private var driverClass: String? = null
+    private var jdbcUrl: String? = null
+    private var userName: String? = null
+    private var pwd: String? = null
+    private var homePath: String? = null
+    private var exportMode = 0
+    private var spiltGo = false
+    private var connection: Connection? = null
+    private var progressIndicator: ProgressIndicator? = null
 
-    public ScriptExportTool() {
-
+    constructor(
+        homePath: String?, driverClass: String?, jdbcUrl: String?, userName: String?,
+        pwd: String?, exportMode: Int, spiltGo: Boolean
+    ) : this() {
+        this.homePath = homePath
+        this.driverClass = driverClass
+        this.jdbcUrl = jdbcUrl
+        this.userName = userName
+        this.pwd = pwd
+        this.exportMode = exportMode
+        this.spiltGo = spiltGo
     }
 
-    public ScriptExportTool(String homePath, String driverClass, String jdbcUrl, String userName,
-                            String pwd, int exportMode, boolean spiltGo) {
-        this.homePath = homePath;
-        this.driverClass = driverClass;
-        this.jdbcUrl = jdbcUrl;
-        this.userName = userName;
-        this.pwd = pwd;
-        this.exportMode = exportMode;
-        this.spiltGo = spiltGo;
-    }
-
-    public void export(String exportPath, String heavyNodeCode, String lightNodeCode, String mdName,
-                       String mdModule) throws Exception {
-        export(exportPath, heavyNodeCode, lightNodeCode, mdName, mdModule, null);
-    }
-
-    public void export(String exportPath, String heavyNodeCode, String lightNodeCode, String mdName,
-                       String mdModule, ProgressIndicator indicator) throws Exception {
-        this.progressIndicator = indicator;
-        try (URLClassLoader classLoader = ClassLoaderUtil.getUapJdbcClassLoader(homePath);
-             Connection openedConnection = DbUtil.getConnection(classLoader, driverClass, jdbcUrl,
-                     userName, pwd)) {
-            this.connection = openedConnection;
-            checkCanceled();
-            exportHeavyNodeCode(exportPath, heavyNodeCode);
-            checkCanceled();
-            exportLightNodeCode(exportPath, lightNodeCode);
-            checkCanceled();
-            exportMdName(exportPath, mdName);
-            checkCanceled();
-            exportMdModule(exportPath, mdModule);
+    @JvmOverloads
+    @Throws(Exception::class)
+    fun export(
+        exportPath: String, heavyNodeCode: String?, lightNodeCode: String?, mdName: String?,
+        mdModule: String?, indicator: ProgressIndicator? = null
+    ) {
+        this.progressIndicator = indicator
+        try {
+            ClassLoaderUtil.getUapJdbcClassLoader(homePath).use { classLoader ->
+                DbUtil.getConnection(classLoader, driverClass, jdbcUrl, userName, pwd).use { openedConnection ->
+                    this.connection = openedConnection
+                    checkCanceled()
+                    exportHeavyNodeCode(exportPath, heavyNodeCode)
+                    checkCanceled()
+                    exportLightNodeCode(exportPath, lightNodeCode)
+                    checkCanceled()
+                    exportMdName(exportPath, mdName)
+                    checkCanceled()
+                    exportMdModule(exportPath, mdModule)
+                }
+            }
         } finally {
-            connection = null;
-            progressIndicator = null;
+            connection = null
+            progressIndicator = null
         }
     }
 
-    private List<String> getExportSqls(List<Map<String, String>> configList, String parma) throws Exception {
-        List<String> exportSqls = new ArrayList<>();
-        switch (exportMode) {
-            case EXPORTMODE_DELETE_THEN_INSERT:
-                exportSqls.addAll(buildDeleteSqls(configList, parma));
-                exportSqls.addAll(buildInsertSqls(configList, parma));
-                break;
-            case EXPORTMODE_INSERT:
-                exportSqls.addAll(buildInsertSqls(configList, parma));
-                break;
-            case EXPORTMODE_DELETE:
-                exportSqls.addAll(buildDeleteSqls(configList, parma));
-                break;
-            default:
-                break;
-        }
-        return exportSqls;
-    }
+    /**
+     * Connection opened by [export]; only valid while an export is running.
+     */
+    private val activeConnection: Connection
+        get() = checkNotNull(connection)
 
-    private List<String> buildDeleteSqls(List<Map<String, String>> configList, String parma) throws Exception {
-        List<String> exportSqls = new ArrayList<>();
-        for (Map<String, String> stringStringMap : configList) {
-            checkCanceled();
-            exportSqls.add(buildDeleteStatement(stringStringMap.get("sql"), parma, spiltGo));
-        }
-        return exportSqls;
-    }
-
-    static String buildDeleteStatement(String querySql, String parameter, boolean splitGo)
-            throws Exception {
-        if (querySql == null || querySql.isBlank()) {
-            throw new IllegalArgumentException("导出配置中的 SQL 不能为空");
-        }
-        int fromIndex = findSqlKeyword(querySql, "from");
-        if (fromIndex < 0) {
-            throw new IllegalArgumentException("导出配置 SQL 缺少 FROM: " + querySql);
-        }
-        String escapedParameter = "'" + Objects.toString(parameter, "")
-                .replace("'", "''") + "'";
-        String deleteSql = "delete " + replaceSqlPlaceholders(
-                querySql.substring(fromIndex), escapedParameter) + ";";
-        return splitGo ? deleteSql + "\ngo\n" : deleteSql;
-    }
-
-    private static String replaceSqlPlaceholders(String sql, String replacement) {
-        StringBuilder result = new StringBuilder(sql.length());
-        boolean inSingleQuote = false;
-        boolean inDoubleQuote = false;
-        for (int i = 0; i < sql.length(); i++) {
-            char current = sql.charAt(i);
-            if (current == '\'' && !inDoubleQuote) {
-                result.append(current);
-                if (inSingleQuote && i + 1 < sql.length() && sql.charAt(i + 1) == '\'') {
-                    result.append(sql.charAt(++i));
-                } else {
-                    inSingleQuote = !inSingleQuote;
-                }
-            } else if (current == '"' && !inSingleQuote) {
-                result.append(current);
-                inDoubleQuote = !inDoubleQuote;
-            } else if (current == '?' && !inSingleQuote && !inDoubleQuote) {
-                result.append(replacement);
-            } else {
-                result.append(current);
+    private fun getExportSqls(configList: List<Map<String, String>>, parma: String): List<String> {
+        val exportSqls = ArrayList<String>()
+        when (exportMode) {
+            EXPORTMODE_DELETE_THEN_INSERT -> {
+                exportSqls.addAll(buildDeleteSqls(configList, parma))
+                exportSqls.addAll(buildInsertSqls(configList, parma))
             }
+
+            EXPORTMODE_INSERT -> exportSqls.addAll(buildInsertSqls(configList, parma))
+            EXPORTMODE_DELETE -> exportSqls.addAll(buildDeleteSqls(configList, parma))
+            else -> {}
         }
-        return result.toString();
+        return exportSqls
     }
 
-    private static int findSqlKeyword(String sql, String keyword) {
-        String normalizedKeyword = keyword.toLowerCase(Locale.ROOT);
-        boolean inSingleQuote = false;
-        boolean inDoubleQuote = false;
-        for (int i = 0; i <= sql.length() - keyword.length(); i++) {
-            char current = sql.charAt(i);
-            if (current == '\'' && !inDoubleQuote) {
-                if (inSingleQuote && i + 1 < sql.length() && sql.charAt(i + 1) == '\'') {
-                    i++;
-                    continue;
-                }
-                inSingleQuote = !inSingleQuote;
-                continue;
-            }
-            if (current == '"' && !inSingleQuote) {
-                inDoubleQuote = !inDoubleQuote;
-                continue;
-            }
-            if (inSingleQuote || inDoubleQuote) {
-                continue;
-            }
-            int end = i + keyword.length();
-            boolean startsAtBoundary = i == 0 || !Character.isJavaIdentifierPart(sql.charAt(i - 1));
-            boolean endsAtBoundary = end == sql.length()
-                    || !Character.isJavaIdentifierPart(sql.charAt(end));
-            if (startsAtBoundary && endsAtBoundary
-                    && sql.substring(i, end).toLowerCase(Locale.ROOT)
-                    .equals(normalizedKeyword)) {
-                return i;
-            }
+    private fun buildDeleteSqls(configList: List<Map<String, String>>, parma: String): List<String> {
+        val exportSqls = ArrayList<String>()
+        for (stringStringMap in configList) {
+            checkCanceled()
+            exportSqls.add(buildDeleteStatement(stringStringMap["sql"], parma, spiltGo))
         }
-        return -1;
+        return exportSqls
     }
 
-    private List<String> buildInsertSqls(List<Map<String, String>> configList, String parma) throws Exception {
-        List<String> exportSqls = new ArrayList<>();
-        for (Map<String, String> stringStringMap : configList) {
-            checkCanceled();
-            String tableName = stringStringMap.get("tableName");
-            String querySql = stringStringMap.get("sql");
-            int count = countSqlPlaceholders(querySql);
-            List<Object> paramList = new ArrayList<>(Collections.nCopies(count, parma));
-            exportSqls.addAll(DbUtil.getInsertScripts(connection, tableName, querySql, paramList,
-                    spiltGo, progressIndicator));
+    private fun buildInsertSqls(configList: List<Map<String, String>>, parma: String): List<String> {
+        val exportSqls = ArrayList<String>()
+        for (stringStringMap in configList) {
+            checkCanceled()
+            val tableName = stringStringMap["tableName"]
+            val querySql = checkNotNull(stringStringMap["sql"])
+            val count = countSqlPlaceholders(querySql)
+            val paramList = ArrayList<Any>(Collections.nCopies(count, parma))
+            exportSqls.addAll(
+                DbUtil.getInsertScripts(
+                    activeConnection, tableName, querySql, paramList,
+                    spiltGo, progressIndicator
+                )
+            )
         }
-        return exportSqls;
+        return exportSqls
     }
 
-    private List<Object> getAllHeavyNodeCodeByParent(String heavyNodeCode) throws Exception {
-        LinkedHashSet<Object> heavyCodes = new LinkedHashSet<>();
+    private fun getAllHeavyNodeCodeByParent(heavyNodeCode: String): List<Any> {
+        val heavyCodes = LinkedHashSet<Any>()
         if (isModuleId(heavyNodeCode)) {
-            for (String moduleId : getDescendantModuleIds(heavyNodeCode)) {
-                checkCanceled();
-                List<Map<String, Object>> rows = DbUtil.executeQuery(connection,
-                        "select FUNCODE from SM_FUNCREGISTER where OWN_MODULE = ?",
-                        Collections.singletonList(moduleId));
-                rows.forEach(row -> addValue(row, "FUNCODE", heavyCodes));
+            for (moduleId in getDescendantModuleIds(heavyNodeCode)) {
+                checkCanceled()
+                val rows = DbUtil.executeQuery(
+                    activeConnection,
+                    "select FUNCODE from SM_FUNCREGISTER where OWN_MODULE = ?",
+                    listOf<Any>(moduleId)
+                )
+                rows.forEach { row -> addValue(row, "FUNCODE", heavyCodes) }
             }
         } else {
-            collectNodeCodes("SM_FUNCREGISTER", "FUNCODE", "CFUNID", "PARENT_ID",
-                    heavyNodeCode, heavyCodes);
+            collectNodeCodes(
+                "SM_FUNCREGISTER", "FUNCODE", "CFUNID", "PARENT_ID",
+                heavyNodeCode, heavyCodes
+            )
         }
-        return new ArrayList<>(heavyCodes);
+        return ArrayList(heavyCodes)
     }
 
-    private List<String> getDescendantModuleIds(String rootModuleId) throws Exception {
-        LinkedHashSet<String> moduleIds = new LinkedHashSet<>();
-        Deque<String> pending = new ArrayDeque<>();
-        pending.add(rootModuleId);
-        while (!pending.isEmpty()) {
-            checkCanceled();
-            String moduleId = pending.removeFirst();
+    private fun getDescendantModuleIds(rootModuleId: String): List<String> {
+        val moduleIds = LinkedHashSet<String>()
+        val pending = ArrayDeque<String>()
+        pending.add(rootModuleId)
+        while (pending.isNotEmpty()) {
+            checkCanceled()
+            val moduleId = pending.removeFirst()
             if (!moduleIds.add(moduleId)) {
-                continue;
+                continue
             }
-            List<Map<String, Object>> rows = DbUtil.executeQuery(connection,
-                    "select MODULEID from DAP_DAPSYSTEM where PARENTCODE = ?",
-                    Collections.singletonList(moduleId));
-            for (Map<String, Object> row : rows) {
-                String child = Objects.toString(row.get("MODULEID"), "");
-                if (!child.isBlank() && !moduleIds.contains(child)) {
-                    pending.addLast(child);
+            val rows = DbUtil.executeQuery(
+                activeConnection,
+                "select MODULEID from DAP_DAPSYSTEM where PARENTCODE = ?",
+                listOf<Any>(moduleId)
+            )
+            for (row in rows) {
+                val child = row["MODULEID"]?.toString() ?: ""
+                if (child.isNotBlank() && !moduleIds.contains(child)) {
+                    pending.addLast(child)
                 }
             }
         }
-        return new ArrayList<>(moduleIds);
+        return ArrayList(moduleIds)
     }
 
-    private void collectNodeCodes(String tableName, String codeColumn, String idColumn,
-                                  String parentColumn, String rootCode,
-                                  LinkedHashSet<Object> codes) throws Exception {
-        checkCanceled();
-        List<Map<String, Object>> roots = DbUtil.executeQuery(connection,
-                "select " + idColumn + "," + codeColumn + " from " + tableName
-                        + " where " + codeColumn + " = ?",
-                Collections.singletonList(rootCode));
-        Deque<String> pending = new ArrayDeque<>();
-        Set<String> visited = new LinkedHashSet<>();
-        for (Map<String, Object> root : roots) {
-            addValue(root, codeColumn, codes);
-            String rootId = Objects.toString(root.get(idColumn), "");
-            if (!rootId.isBlank()) {
-                pending.add(rootId);
+    private fun collectNodeCodes(
+        tableName: String, codeColumn: String, idColumn: String,
+        parentColumn: String, rootCode: String,
+        codes: LinkedHashSet<Any>
+    ) {
+        checkCanceled()
+        val roots = DbUtil.executeQuery(
+            activeConnection,
+            "select " + idColumn + "," + codeColumn + " from " + tableName
+                    + " where " + codeColumn + " = ?",
+            listOf<Any>(rootCode)
+        )
+        val pending = ArrayDeque<String>()
+        val visited = LinkedHashSet<String>()
+        for (root in roots) {
+            addValue(root, codeColumn, codes)
+            val rootId = root[idColumn]?.toString() ?: ""
+            if (rootId.isNotBlank()) {
+                pending.add(rootId)
             }
         }
-        while (!pending.isEmpty()) {
-            checkCanceled();
-            String parentId = pending.removeFirst();
+        while (pending.isNotEmpty()) {
+            checkCanceled()
+            val parentId = pending.removeFirst()
             if (!visited.add(parentId)) {
-                continue;
+                continue
             }
-            List<Map<String, Object>> children = DbUtil.executeQuery(connection,
-                    "select " + idColumn + "," + codeColumn + " from " + tableName
-                            + " where " + parentColumn + " = ? order by " + codeColumn,
-                    Collections.singletonList(parentId));
-            for (Map<String, Object> child : children) {
-                addValue(child, codeColumn, codes);
-                String childId = Objects.toString(child.get(idColumn), "");
-                if (!childId.isBlank() && !visited.contains(childId)) {
-                    pending.addLast(childId);
+            val children = DbUtil.executeQuery(
+                activeConnection,
+                "select " + idColumn + "," + codeColumn + " from " + tableName
+                        + " where " + parentColumn + " = ? order by " + codeColumn,
+                listOf<Any>(parentId)
+            )
+            for (child in children) {
+                addValue(child, codeColumn, codes)
+                val childId = child[idColumn]?.toString() ?: ""
+                if (childId.isNotBlank() && !visited.contains(childId)) {
+                    pending.addLast(childId)
                 }
             }
         }
     }
 
-    private void addValue(Map<String, Object> row, String key, Set<Object> values) {
-        Object value = row.get(key);
+    private fun addValue(row: Map<String, Any?>, key: String, values: MutableSet<Any>) {
+        val value = row[key]
         if (value != null) {
-            values.add(value);
+            values.add(value)
         }
     }
 
-    private List<Map<String, String>> readExportConfig(String yamlName) throws Exception {
-        String yamlPath = "../../../../../config/" + yamlName;
-        try (InputStream resourceAsStream = this.getClass().getResourceAsStream(yamlPath)) {
+    private fun readExportConfig(yamlName: String): List<Map<String, String>> {
+        val yamlPath = "../../../../../config/$yamlName"
+        return javaClass.getResourceAsStream(yamlPath).use { resourceAsStream ->
             if (resourceAsStream == null) {
-                throw new IllegalArgumentException("找不到导出配置: " + yamlName);
+                throw IllegalArgumentException("找不到导出配置: $yamlName")
             }
-            Object loaded = SafeYamlCodec.load(resourceAsStream);
-            if (!(loaded instanceof List<?> rows)) {
-                throw new IllegalArgumentException("导出配置根节点必须是列表: " + yamlName);
-            }
-            List<Map<String, String>> result = new ArrayList<>(rows.size());
-            for (Object row : rows) {
-                if (!(row instanceof Map<?, ?> values)) {
-                    throw new IllegalArgumentException("导出配置项必须是映射: " + yamlName);
-                }
-                Map<String, String> converted = new LinkedHashMap<>();
-                for (Map.Entry<?, ?> entry : values.entrySet()) {
-                    if (!(entry.getKey() instanceof String key)
-                            || !(entry.getValue() instanceof String value)) {
-                        throw new IllegalArgumentException(
-                                "导出配置键和值必须是字符串: " + yamlName);
+            val loaded = SafeYamlCodec.load(resourceAsStream)
+            val rows = loaded as? List<*>
+                ?: throw IllegalArgumentException("导出配置根节点必须是列表: $yamlName")
+            val result = ArrayList<Map<String, String>>(rows.size)
+            for (row in rows) {
+                val values = row as? Map<*, *>
+                    ?: throw IllegalArgumentException("导出配置项必须是映射: $yamlName")
+                val converted = LinkedHashMap<String, String>()
+                for ((key, value) in values.entries) {
+                    if (key !is String || value !is String) {
+                        throw IllegalArgumentException(
+                            "导出配置键和值必须是字符串: $yamlName"
+                        )
                     }
-                    converted.put(key, value);
+                    converted[key] = value
                 }
-                result.add(converted);
+                result.add(converted)
             }
-            return result;
+            result
         }
     }
 
-    private void exportHeavyNodeCode(String exportPath, String heavyNodeCode) throws Exception {
-        if (heavyNodeCode == null || heavyNodeCode.isEmpty()) {
-            return;
+    private fun exportHeavyNodeCode(exportPath: String, heavyNodeCode: String?) {
+        if (heavyNodeCode.isNullOrEmpty()) {
+            return
         }
-        File scriptDirectory = new File(exportPath, "heavyNodeCode");
+        val scriptDirectory = File(exportPath, "heavyNodeCode")
         if (!scriptDirectory.exists()) {
-            scriptDirectory.mkdirs();
+            scriptDirectory.mkdirs()
         }
-        List<Map<String, String>> configList = readExportConfig("heavyNodeCode.yaml");
-        List<Object> allHeavyNodeCodeByParent = getAllHeavyNodeCodeByParent(heavyNodeCode);
-        for (Object nodeCode : allHeavyNodeCodeByParent) {
-            checkCanceled();
-            File scriptFile = resolveSqlFile(scriptDirectory, Objects.toString(nodeCode, ""));
-            scriptFile.createNewFile();
-            writeSqlLines(scriptFile, getExportSqls(configList,
-                    Objects.toString(nodeCode, "")));
+        val configList = readExportConfig("heavyNodeCode.yaml")
+        val allHeavyNodeCodeByParent = getAllHeavyNodeCodeByParent(heavyNodeCode)
+        for (nodeCode in allHeavyNodeCodeByParent) {
+            checkCanceled()
+            val scriptFile = resolveSqlFile(scriptDirectory, nodeCode.toString())
+            scriptFile.createNewFile()
+            writeSqlLines(scriptFile, getExportSqls(configList, nodeCode.toString()))
         }
     }
 
-    private List<Object> getAllLightNodeCodeByParent(String lightNodeCode) throws Exception {
-        LinkedHashSet<Object> lightCodes = new LinkedHashSet<>();
+    private fun getAllLightNodeCodeByParent(lightNodeCode: String): List<Any> {
+        val lightCodes = LinkedHashSet<Any>()
         if (isModuleId(lightNodeCode)) {
-            for (String moduleId : getDescendantModuleIds(lightNodeCode)) {
-                checkCanceled();
-                List<Map<String, Object>> rows = DbUtil.executeQuery(connection,
-                        "select CODE from SM_APPREGISTER where OWN_MODULE = ?",
-                        Collections.singletonList(moduleId));
-                rows.forEach(row -> addValue(row, "CODE", lightCodes));
+            for (moduleId in getDescendantModuleIds(lightNodeCode)) {
+                checkCanceled()
+                val rows = DbUtil.executeQuery(
+                    activeConnection,
+                    "select CODE from SM_APPREGISTER where OWN_MODULE = ?",
+                    listOf<Any>(moduleId)
+                )
+                rows.forEach { row -> addValue(row, "CODE", lightCodes) }
             }
         } else {
-            collectNodeCodes("SM_APPREGISTER", "CODE", "PK_APPREGISTER", "PARENT_ID",
-                    lightNodeCode, lightCodes);
+            collectNodeCodes(
+                "SM_APPREGISTER", "CODE", "PK_APPREGISTER", "PARENT_ID",
+                lightNodeCode, lightCodes
+            )
         }
-        return new ArrayList<>(lightCodes);
+        return ArrayList(lightCodes)
     }
 
-    private boolean isModuleId(String code) throws Exception {
-        String sql = "select 1 from DAP_DAPSYSTEM where MODULEID = ?";
-        List<Map<String, Object>> list = DbUtil.executeQuery(connection, sql, Collections.singletonList(code));
-        return !list.isEmpty();
+    private fun isModuleId(code: String): Boolean {
+        val sql = "select 1 from DAP_DAPSYSTEM where MODULEID = ?"
+        val list = DbUtil.executeQuery(activeConnection, sql, listOf<Any>(code))
+        return list.isNotEmpty()
     }
 
-    private void exportLightNodeCode(String exportPath, String lightNodeCode) throws Exception {
-        if (lightNodeCode == null || lightNodeCode.isEmpty()) {
-            return;
+    private fun exportLightNodeCode(exportPath: String, lightNodeCode: String?) {
+        if (lightNodeCode.isNullOrEmpty()) {
+            return
         }
-        File scriptDirectory = new File(exportPath, "lightNodeCode");
+        val scriptDirectory = File(exportPath, "lightNodeCode")
         if (!scriptDirectory.exists()) {
-            scriptDirectory.mkdirs();
+            scriptDirectory.mkdirs()
         }
-        String version = UapUtil.getUapVersion(homePath);
-        List<Map<String, String>> configList = readExportConfig(selectLightNodeConfig(version));
-        List<Object> allLightNodeCodeByParent = getAllLightNodeCodeByParent(lightNodeCode);
-        for (Object nodeCode : allLightNodeCodeByParent) {
-            checkCanceled();
-            File scriptFile = resolveSqlFile(scriptDirectory, Objects.toString(nodeCode, ""));
-            scriptFile.createNewFile();
-            writeSqlLines(scriptFile, getExportSqls(configList,
-                    Objects.toString(nodeCode, "")));
+        val version = UapUtil.getUapVersion(homePath)
+        val configList = readExportConfig(selectLightNodeConfig(version))
+        val allLightNodeCodeByParent = getAllLightNodeCodeByParent(lightNodeCode)
+        for (nodeCode in allLightNodeCodeByParent) {
+            checkCanceled()
+            val scriptFile = resolveSqlFile(scriptDirectory, nodeCode.toString())
+            scriptFile.createNewFile()
+            writeSqlLines(scriptFile, getExportSqls(configList, nodeCode.toString()))
         }
     }
 
-    private void exportMdName(String exportPath, String mdName) throws Exception {
-        if (mdName == null || mdName.isEmpty()) {
-            return;
+    private fun exportMdName(exportPath: String, mdName: String?) {
+        if (mdName.isNullOrEmpty()) {
+            return
         }
-        File scriptDirectory = new File(exportPath, "mdName");
+        val scriptDirectory = File(exportPath, "mdName")
         if (!scriptDirectory.exists()) {
-            scriptDirectory.mkdirs();
+            scriptDirectory.mkdirs()
         }
-        List<Map<String, String>> configList = readExportConfig("mdName.yaml");
-        File scriptFile = resolveSqlFile(scriptDirectory, mdName);
-        scriptFile.createNewFile();
-        writeSqlLines(scriptFile, getExportSqls(configList, mdName));
+        val configList = readExportConfig("mdName.yaml")
+        val scriptFile = resolveSqlFile(scriptDirectory, mdName)
+        scriptFile.createNewFile()
+        writeSqlLines(scriptFile, getExportSqls(configList, mdName))
     }
 
-    private void exportMdModule(String exportPath, String mdModule) throws Exception {
-        if (mdModule == null || mdModule.isEmpty()) {
-            return;
+    private fun exportMdModule(exportPath: String, mdModule: String?) {
+        if (mdModule.isNullOrEmpty()) {
+            return
         }
-        File scriptDirectory = new File(exportPath, "mdModule");
+        val scriptDirectory = File(exportPath, "mdModule")
         if (!scriptDirectory.exists()) {
-            scriptDirectory.mkdirs();
+            scriptDirectory.mkdirs()
         }
-        List<Map<String, String>> configList = readExportConfig("mdModule.yaml");
-        File scriptFile = resolveSqlFile(scriptDirectory, mdModule);
-        scriptFile.createNewFile();
-        writeSqlLines(scriptFile, getExportSqls(configList, mdModule));
+        val configList = readExportConfig("mdModule.yaml")
+        val scriptFile = resolveSqlFile(scriptDirectory, mdModule)
+        scriptFile.createNewFile()
+        writeSqlLines(scriptFile, getExportSqls(configList, mdModule))
     }
 
-    static String selectLightNodeConfig(String version) {
-        if (version != null && version.startsWith("ncc")) {
-            String digits = version.substring(3).replaceAll("\\D", "");
-            if (digits.length() >= 4) {
-                try {
-                    if (Integer.parseInt(digits.substring(0, 4)) >= 2005) {
-                        return "lightNodeCode_ncc2005.yaml";
+    private fun checkCanceled() {
+        progressIndicator?.checkCanceled()
+    }
+
+    private fun resolveSqlFile(directory: File, name: String): File {
+        if (name.isBlank() || !name.matches(SQL_FILE_NAME_PATTERN)
+            || "." == name || ".." == name
+        ) {
+            throw IllegalArgumentException("非法导出文件名: $name")
+        }
+        val directoryPath = directory.toPath().toAbsolutePath().normalize()
+        val filePath = directoryPath.resolve("$name.sql").normalize()
+        if (filePath.parent != directoryPath) {
+            throw IllegalArgumentException("非法导出文件名: $name")
+        }
+        return filePath.toFile()
+    }
+
+    private fun writeSqlLines(file: File, lines: List<String>) {
+        val content = if (lines.isEmpty()) "" else lines.joinToString(System.lineSeparator()) + System.lineSeparator()
+        Files.writeString(file.toPath(), content, StandardCharsets.UTF_8)
+    }
+
+    companion object {
+
+        private const val EXPORTMODE_DELETE_THEN_INSERT = 0
+        private const val EXPORTMODE_INSERT = 1
+        private const val EXPORTMODE_DELETE = 2
+        private val SQL_FILE_NAME_PATTERN = Regex("[\\p{L}\\p{N}._-]+")
+        private val NON_DIGIT_PATTERN = Regex("\\D")
+
+        @JvmStatic
+        @Throws(Exception::class)
+        fun buildDeleteStatement(querySql: String?, parameter: String?, splitGo: Boolean): String {
+            if (querySql == null || querySql.isBlank()) {
+                throw IllegalArgumentException("导出配置中的 SQL 不能为空")
+            }
+            val fromIndex = findSqlKeyword(querySql, "from")
+            if (fromIndex < 0) {
+                throw IllegalArgumentException("导出配置 SQL 缺少 FROM: $querySql")
+            }
+            val escapedParameter = "'" + (parameter ?: "").replace("'", "''") + "'"
+            val deleteSql = "delete " + replaceSqlPlaceholders(
+                querySql.substring(fromIndex), escapedParameter
+            ) + ";"
+            return if (splitGo) deleteSql + "\ngo\n" else deleteSql
+        }
+
+        private fun replaceSqlPlaceholders(sql: String, replacement: String): String {
+            val result = StringBuilder(sql.length)
+            var inSingleQuote = false
+            var inDoubleQuote = false
+            var i = 0
+            while (i < sql.length) {
+                val current = sql[i]
+                if (current == '\'' && !inDoubleQuote) {
+                    result.append(current)
+                    if (inSingleQuote && i + 1 < sql.length && sql[i + 1] == '\'') {
+                        i++
+                        result.append(sql[i])
+                    } else {
+                        inSingleQuote = !inSingleQuote
                     }
-                } catch (NumberFormatException ignored) {
-                    // Use the compatible generic configuration.
-                }
-            }
-        }
-        return "lightNodeCode.yaml";
-    }
-
-    static int countSqlPlaceholders(String sql) {
-        int count = 0;
-        boolean inSingleQuote = false;
-        boolean inDoubleQuote = false;
-        for (int i = 0; i < sql.length(); i++) {
-            char current = sql.charAt(i);
-            if (current == '\'' && !inDoubleQuote) {
-                if (inSingleQuote && i + 1 < sql.length() && sql.charAt(i + 1) == '\'') {
-                    i++;
+                } else if (current == '"' && !inSingleQuote) {
+                    result.append(current)
+                    inDoubleQuote = !inDoubleQuote
+                } else if (current == '?' && !inSingleQuote && !inDoubleQuote) {
+                    result.append(replacement)
                 } else {
-                    inSingleQuote = !inSingleQuote;
+                    result.append(current)
                 }
-            } else if (current == '"' && !inSingleQuote) {
-                inDoubleQuote = !inDoubleQuote;
-            } else if (current == '?' && !inSingleQuote && !inDoubleQuote) {
-                count++;
+                i++
             }
+            return result.toString()
         }
-        return count;
-    }
 
-    private void checkCanceled() {
-        if (progressIndicator != null) {
-            progressIndicator.checkCanceled();
+        private fun findSqlKeyword(sql: String, keyword: String): Int {
+            val normalizedKeyword = keyword.lowercase()
+            var inSingleQuote = false
+            var inDoubleQuote = false
+            var i = 0
+            while (i <= sql.length - keyword.length) {
+                val current = sql[i]
+                if (current == '\'' && !inDoubleQuote) {
+                    if (inSingleQuote && i + 1 < sql.length && sql[i + 1] == '\'') {
+                        i++
+                    } else {
+                        inSingleQuote = !inSingleQuote
+                    }
+                } else if (current == '"' && !inSingleQuote) {
+                    inDoubleQuote = !inDoubleQuote
+                } else if (!inSingleQuote && !inDoubleQuote) {
+                    val end = i + keyword.length
+                    val startsAtBoundary = i == 0 || !Character.isJavaIdentifierPart(sql[i - 1])
+                    val endsAtBoundary = end == sql.length
+                            || !Character.isJavaIdentifierPart(sql[end])
+                    if (startsAtBoundary && endsAtBoundary
+                        && sql.substring(i, end).lowercase() == normalizedKeyword
+                    ) {
+                        return i
+                    }
+                }
+                i++
+            }
+            return -1
         }
-    }
 
-    private File resolveSqlFile(File directory, String name) throws Exception {
-        if (name == null || name.isBlank() || !name.matches("[\\p{L}\\p{N}._-]+")
-                || ".".equals(name) || "..".equals(name)) {
-            throw new IllegalArgumentException("非法导出文件名: " + name);
+        @JvmStatic
+        fun selectLightNodeConfig(version: String?): String {
+            if (version != null && version.startsWith("ncc")) {
+                val digits = version.substring(3).replace(NON_DIGIT_PATTERN, "")
+                if (digits.length >= 4) {
+                    try {
+                        if (digits.substring(0, 4).toInt() >= 2005) {
+                            return "lightNodeCode_ncc2005.yaml"
+                        }
+                    } catch (ignored: NumberFormatException) {
+                        // Use the compatible generic configuration.
+                    }
+                }
+            }
+            return "lightNodeCode.yaml"
         }
-        Path directoryPath = directory.toPath().toAbsolutePath().normalize();
-        Path filePath = directoryPath.resolve(name + ".sql").normalize();
-        if (!filePath.getParent().equals(directoryPath)) {
-            throw new IllegalArgumentException("非法导出文件名: " + name);
-        }
-        return filePath.toFile();
-    }
 
-    private void writeSqlLines(File file, List<String> lines) throws Exception {
-        String content = lines.isEmpty() ? "" : String.join(System.lineSeparator(), lines) + System.lineSeparator();
-        Files.writeString(file.toPath(), content, StandardCharsets.UTF_8);
+        @JvmStatic
+        fun countSqlPlaceholders(sql: String): Int {
+            var count = 0
+            var inSingleQuote = false
+            var inDoubleQuote = false
+            var i = 0
+            while (i < sql.length) {
+                val current = sql[i]
+                if (current == '\'' && !inDoubleQuote) {
+                    if (inSingleQuote && i + 1 < sql.length && sql[i + 1] == '\'') {
+                        i++
+                    } else {
+                        inSingleQuote = !inSingleQuote
+                    }
+                } else if (current == '"' && !inSingleQuote) {
+                    inDoubleQuote = !inDoubleQuote
+                } else if (current == '?' && !inSingleQuote && !inDoubleQuote) {
+                    count++
+                }
+                i++
+            }
+            return count
+        }
     }
 
 }

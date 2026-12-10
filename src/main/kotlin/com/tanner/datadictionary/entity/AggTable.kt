@@ -1,26 +1,8 @@
-package com.tanner.datadictionary.entity;
+package com.tanner.datadictionary.entity
 
-import java.util.List;
+class AggTable {
 
-public class AggTable {
-
-    private TableInfo tableInfo;
-    private List<ColumnInfo> columnInfoList;
-
-    public TableInfo getTableInfo() {
-        return tableInfo;
-    }
-
-    public void setTableInfo(TableInfo tableInfo) {
-        this.tableInfo = tableInfo;
-    }
-
-    public List<ColumnInfo> getColumnInfoList() {
-        return columnInfoList;
-    }
-
-    public void setColumnInfoList(List<ColumnInfo> columnInfoList) {
-        this.columnInfoList = columnInfoList;
-    }
+    var tableInfo: TableInfo? = null
+    var columnInfoList: List<ColumnInfo>? = null
 
 }

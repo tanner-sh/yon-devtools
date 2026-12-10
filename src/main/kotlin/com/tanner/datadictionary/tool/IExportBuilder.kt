@@ -1,11 +1,10 @@
-package com.tanner.datadictionary.tool;
+package com.tanner.datadictionary.tool
 
-import com.tanner.datadictionary.entity.AggTable;
+import com.tanner.datadictionary.entity.AggTable
 
-import java.util.List;
+interface IExportBuilder {
 
-public interface IExportBuilder {
-
-    void build(List<AggTable> aggTableList, String exportDirPath) throws Exception;
+    @Throws(Exception::class)
+    fun build(aggTableList: List<AggTable>, exportDirPath: String)
 
 }

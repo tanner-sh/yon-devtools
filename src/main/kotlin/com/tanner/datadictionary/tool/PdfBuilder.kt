@@ -1,17 +1,15 @@
-package com.tanner.datadictionary.tool;
+package com.tanner.datadictionary.tool
 
-import com.tanner.datadictionary.entity.AggTable;
+import com.tanner.datadictionary.entity.AggTable
+import java.nio.file.Path
 
-import java.nio.file.Path;
-import java.util.List;
+class PdfBuilder : IExportBuilder {
 
-public class PdfBuilder implements IExportBuilder {
-
-    @Override
-    public void build(List<AggTable> aggTableList, String exportDirPath) throws Exception {
+    @Throws(Exception::class)
+    override fun build(aggTableList: List<AggTable>, exportDirPath: String) {
         JcefPdfExporter.exportDataDictionaryPdf(
-                aggTableList,
-                Path.of(exportDirPath, "datadictionary.pdf")
-        );
+            aggTableList,
+            Path.of(exportDirPath, "datadictionary.pdf")
+        )
     }
 }

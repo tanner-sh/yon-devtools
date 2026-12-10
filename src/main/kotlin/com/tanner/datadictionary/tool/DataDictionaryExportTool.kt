@@ -1,69 +1,60 @@
-package com.tanner.datadictionary.tool;
+package com.tanner.datadictionary.tool
 
-import com.tanner.base.DbUtil;
-import com.tanner.datadictionary.engine.IEngine;
-import com.tanner.datadictionary.entity.AggTable;
-import com.tanner.datadictionary.entity.ColumnInfo;
-import com.tanner.datadictionary.entity.TableInfo;
-import com.intellij.openapi.progress.ProgressIndicator;
+import com.intellij.openapi.progress.ProgressIndicator
+import com.tanner.base.DbUtil
+import com.tanner.datadictionary.entity.AggTable
+import com.tanner.datadictionary.entity.TableInfo
+import java.sql.Connection
 
-import java.sql.Connection;
-import java.util.ArrayList;
-import java.util.List;
+class DataDictionaryExportTool() {
 
-public class DataDictionaryExportTool {
+    private lateinit var connection: Connection
+    private lateinit var progressIndicator: ProgressIndicator
 
-    private Connection connection;
-    private ProgressIndicator progressIndicator;
-
-    public DataDictionaryExportTool() {
+    constructor(connection: Connection, progressIndicator: ProgressIndicator) : this() {
+        this.connection = connection
+        this.progressIndicator = progressIndicator
     }
 
-    public DataDictionaryExportTool(Connection connection, ProgressIndicator progressIndicator) {
-        this.connection = connection;
-        this.progressIndicator = progressIndicator;
+    @Throws(Exception::class)
+    fun export(exportDirPath: String, selectedTables: List<TableInfo>, exportAs: String, needFilterDefField: Boolean) {
+        progressIndicator.text = "正在查询数据字典"
+        progressIndicator.isIndeterminate = selectedTables.isEmpty()
+        val aggTableList = buildAggTables(selectedTables, needFilterDefField)
+        progressIndicator.text = "正在组装导出数据"
+        val exportBuilder = getExportBuilder(exportAs)
+            ?: throw IllegalArgumentException("不支持的导出格式: $exportAs")
+        exportBuilder.build(aggTableList, exportDirPath)
+        progressIndicator.fraction = 1.0
     }
 
-    public void export(String exportDirPath, List<TableInfo> selectedTables, String exportAs, boolean needFilterDefField) throws Exception {
-        progressIndicator.setText("正在查询数据字典");
-        progressIndicator.setIndeterminate(selectedTables.isEmpty());
-        List<AggTable> aggTableList = buildAggTables(selectedTables, needFilterDefField);
-        progressIndicator.setText("正在组装导出数据");
-        IExportBuilder exportBuilder = getExportBuilder(exportAs);
-        if (exportBuilder == null) {
-            throw new IllegalArgumentException("不支持的导出格式: " + exportAs);
+    private fun buildAggTables(selectedTables: List<TableInfo>, needFilterDefField: Boolean): List<AggTable> {
+        val aggTableList = ArrayList<AggTable>()
+        val engine = DbUtil.getEngine(connection)
+        for (selectedTable in selectedTables) {
+            val currentIndex = selectedTables.indexOf(selectedTable) + 1
+            progressIndicator.checkCanceled()
+            progressIndicator.text = "正在查询数据字典(" + currentIndex + "/" + selectedTables.size + ")"
+            val aggTable = AggTable()
+            aggTable.tableInfo = selectedTable
+            val columnInfoList = engine.getAllColumnInfo(
+                connection, checkNotNull(selectedTable.tableName), needFilterDefField,
+                progressIndicator
+            )
+            aggTable.columnInfoList = columnInfoList
+            aggTableList.add(aggTable)
+            progressIndicator.fraction = currentIndex.toDouble() / selectedTables.size
         }
-        exportBuilder.build(aggTableList, exportDirPath);
-        progressIndicator.setFraction(1);
+        return aggTableList
     }
 
-    private List<AggTable> buildAggTables(List<TableInfo> selectedTables, boolean needFilterDefField) throws Exception {
-        List<AggTable> aggTableList = new ArrayList<>();
-        IEngine engine = DbUtil.getEngine(connection);
-        for (TableInfo selectedTable : selectedTables) {
-            int currentIndex = selectedTables.indexOf(selectedTable) + 1;
-            progressIndicator.checkCanceled();
-            progressIndicator.setText(
-                    "正在查询数据字典(" + currentIndex + "/" + selectedTables.size() + ")");
-            AggTable aggTable = new AggTable();
-            aggTable.setTableInfo(selectedTable);
-            List<ColumnInfo> columnInfoList = engine.getAllColumnInfo(
-                    connection, selectedTable.getTableName(), needFilterDefField,
-                    progressIndicator);
-            aggTable.setColumnInfoList(columnInfoList);
-            aggTableList.add(aggTable);
-            progressIndicator.setFraction((double) currentIndex / selectedTables.size());
+    private fun getExportBuilder(exportAs: String): IExportBuilder? {
+        return when (exportAs) {
+            "pdf" -> PdfBuilder()
+            "markdown" -> MarkdownBuilder()
+            "html" -> HtmlBuilder()
+            else -> null
         }
-        return aggTableList;
-    }
-
-    private IExportBuilder getExportBuilder(String exportAs) {
-        return switch (exportAs) {
-            case "pdf" -> new PdfBuilder();
-            case "markdown" -> new MarkdownBuilder();
-            case "html" -> new HtmlBuilder();
-            default -> null;
-        };
     }
 
 }

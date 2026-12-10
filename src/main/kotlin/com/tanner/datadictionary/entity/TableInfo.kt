@@ -1,42 +1,27 @@
-package com.tanner.datadictionary.entity;
+package com.tanner.datadictionary.entity
 
-import java.util.Objects;
+class TableInfo() {
 
-public class TableInfo {
+    var tableName: String? = null
+    private var commentValue: String? = null
 
-    private String tableName;
-    private String comment;
-
-    public TableInfo() {
+    constructor(tableName: String?, comment: String?) : this() {
+        this.tableName = tableName
+        this.commentValue = comment
     }
 
-    public TableInfo(String tableName, String comment) {
-        this.tableName = tableName;
-        this.comment = comment;
+    val comment: String
+        get() = commentValue ?: ""
+
+    fun setComment(comment: String?) {
+        this.commentValue = comment
     }
 
-    public String getTableName() {
-        return tableName;
-    }
-
-    public void setTableName(String tableName) {
-        this.tableName = tableName;
-    }
-
-    public String getComment() {
-        return Objects.toString(comment, "");
-    }
-
-    public void setComment(String comment) {
-        this.comment = comment;
-    }
-
-    @Override
-    public String toString() {
+    override fun toString(): String {
         return "TableInfo{" +
                 "tableName='" + tableName + '\'' +
-                ", comment='" + comment + '\'' +
-                '}';
+                ", comment='" + commentValue + '\'' +
+                '}'
     }
 
 }

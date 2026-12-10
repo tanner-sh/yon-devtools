@@ -1,153 +1,143 @@
-package com.tanner.library.action;
+package com.tanner.library.action
 
-import com.intellij.openapi.application.ApplicationManager;
-import com.intellij.openapi.command.WriteCommandAction;
-import com.intellij.openapi.progress.ProgressManager;
-import com.intellij.openapi.project.Project;
-import com.intellij.openapi.roots.OrderRootType;
-import com.intellij.openapi.roots.libraries.Library;
-import com.intellij.openapi.roots.libraries.LibraryTable;
-import com.intellij.openapi.roots.libraries.LibraryTablesRegistrar;
-import com.intellij.openapi.util.io.FileUtil;
-import com.intellij.openapi.util.text.StringUtil;
-import com.intellij.openapi.vfs.VirtualFileManager;
-import com.tanner.base.BusinessException;
-import com.tanner.base.ClassPathConstantUtil;
-import com.tanner.base.ProjectManager;
-import com.tanner.base.UapProjectEnvironment;
+import com.intellij.openapi.application.ApplicationManager
+import com.intellij.openapi.command.WriteCommandAction
+import com.intellij.openapi.progress.ProgressManager
+import com.intellij.openapi.project.Project
+import com.intellij.openapi.roots.OrderRootType
+import com.intellij.openapi.roots.libraries.Library
+import com.intellij.openapi.roots.libraries.LibraryTablesRegistrar
+import com.intellij.openapi.util.io.FileUtil
+import com.intellij.openapi.util.text.StringUtil
+import com.intellij.openapi.vfs.VirtualFileManager
+import com.tanner.base.BusinessException
+import com.tanner.base.ClassPathConstantUtil
+import com.tanner.base.ProjectManager
+import com.tanner.base.UapProjectEnvironment
+import java.io.BufferedInputStream
+import java.io.BufferedOutputStream
+import java.io.File
+import java.io.FileOutputStream
+import java.io.IOException
+import java.nio.file.Path
+import java.util.Objects
+import java.util.concurrent.atomic.AtomicReference
+import java.util.jar.JarFile
 
-import java.io.BufferedInputStream;
-import java.io.BufferedOutputStream;
-import java.io.File;
-import java.io.FileOutputStream;
-import java.io.IOException;
-import java.io.InputStream;
-import java.nio.file.Path;
-import java.util.ArrayList;
-import java.util.Enumeration;
-import java.util.HashMap;
-import java.util.List;
-import java.util.Map;
-import java.util.Objects;
-import java.util.concurrent.atomic.AtomicReference;
-import java.util.jar.JarEntry;
-import java.util.jar.JarFile;
+object LibrariesUtil {
 
-public class LibrariesUtil {
-
-    public static void setLibraries(Project project, String homePath) throws BusinessException {
+    @JvmStatic
+    @Throws(BusinessException::class)
+    fun setLibraries(project: Project?, homePath: String?) {
         //nc类路径
-        List<String> ncLibraries = ClassPathConstantUtil.getNCLibrary();
+        val ncLibraries = ClassPathConstantUtil.getNCLibrary()
         //当前工程
         //判断nchome是否存在
-        if (StringUtil.isEmptyOrSpaces(homePath)) {
-            throw new BusinessException("请先设置home路径");
+        if (homePath == null || StringUtil.isEmptyOrSpaces(homePath)) {
+            throw BusinessException("请先设置home路径")
         }
-        File homeFile = new File(homePath);
+        val homeFile = File(homePath)
         if (!homeFile.exists()) {
-            throw new BusinessException("home不存在，请检查");
+            throw BusinessException("home不存在，请检查")
         }
         /*扫描 nc home */
-        ProgressManager.checkCanceled();
+        ProgressManager.checkCanceled()
         //设置ant
-        String antPath = homePath + File.separator + "ant";
-        List<String> antUrl = scanJarAndClasses(antPath, true, false);
+        val antPath = homePath + File.separator + "ant"
+        val antUrl = scanJarAndClasses(antPath, true, false)
         //设置framework
-        String frameworkPath = homePath + File.separator + "framework";
-        List<String> frameworkList = scanJarAndClasses(frameworkPath, false, false);
+        val frameworkPath = homePath + File.separator + "framework"
+        val frameworkList = scanJarAndClasses(frameworkPath, false, false)
         //设置middleware
-        String middlewarePath = homePath + File.separator + "middleware";
-        List<String> middlewareList = scanJarAndClasses(middlewarePath, false, true);
+        val middlewarePath = homePath + File.separator + "middleware"
+        val middlewareList = scanJarAndClasses(middlewarePath, false, true)
         //扫描lang目录
-        String langPath = homePath + File.separator + "langlib";
-        List<String> langList = scanJarAndClasses(langPath, false, false);
+        val langPath = homePath + File.separator + "langlib"
+        val langList = scanJarAndClasses(langPath, false, false)
         //扫描hotwebs
-        String externalPath = homePath + File.separator + "external";
-        hotwebEspecial(project, homePath, externalPath, "nccloud", "ncchr", "fbip");//移动pub_platform到external
+        val externalPath = homePath + File.separator + "external"
+        hotwebEspecial(project, homePath, externalPath, "nccloud", "ncchr", "fbip")//移动pub_platform到external
         //扫描lib 和 external
-        String libPath = homePath + File.separator + "lib";
-        List<String> libList = scanJarAndClasses(libPath, false, false);
-        List<String> externalList = scanJarAndClasses(externalPath, true, true);
-        List<String> productList = new ArrayList<>();
-        productList.addAll(libList);
-        productList.addAll(externalList);
+        val libPath = homePath + File.separator + "lib"
+        val libList = scanJarAndClasses(libPath, false, false)
+        val externalList = scanJarAndClasses(externalPath, true, true)
+        val productList = ArrayList<String>()
+        productList.addAll(libList)
+        productList.addAll(externalList)
         //扫描ejb目录
-        String ejbPath = homePath + File.separator + "ejb";
-        List<String> ejbList = scanJarAndClasses(ejbPath, false, false);
+        val ejbPath = homePath + File.separator + "ejb"
+        val ejbList = scanJarAndClasses(ejbPath, false, false)
         //扫描resource
-        String resourcePath = homePath + File.separator + "resources";
-        List<String> resourcesList = new ArrayList<>();
-        resourcesList.add(resourcePath);
+        val resourcePath = homePath + File.separator + "resources"
+        val resourcesList = ArrayList<String>()
+        resourcesList.add(resourcePath)
         //扫描modules
-        String modulesPath = homePath + File.separator + "modules";
-        Map<String, List<String>> moduleMap = scanModules(modulesPath);
-        Map<String, List<String>> libraryPaths = new HashMap<>(moduleMap);
-        libraryPaths.put(ClassPathConstantUtil.PATH_NAME_ANT, antUrl);
-        libraryPaths.put(ClassPathConstantUtil.PATH_NAME_FRAMEWORK, frameworkList);
-        libraryPaths.put(ClassPathConstantUtil.PATH_NAME_MIDDLEWARE, middlewareList);
-        libraryPaths.put(ClassPathConstantUtil.PATH_NAME_LANG, langList);
-        libraryPaths.put(ClassPathConstantUtil.PATH_NAME_PRODUCT, productList);
-        libraryPaths.put(ClassPathConstantUtil.PATH_NAME_EJB, ejbList);
-        libraryPaths.put(ClassPathConstantUtil.PATH_NAME_RESOURCES, resourcesList);
-        ProgressManager.checkCanceled();
-        applyLibraries(project, ncLibraries, libraryPaths);
+        val modulesPath = homePath + File.separator + "modules"
+        val moduleMap = scanModules(modulesPath)
+        val libraryPaths = HashMap<String, List<String>>(moduleMap)
+        libraryPaths[ClassPathConstantUtil.PATH_NAME_ANT] = antUrl
+        libraryPaths[ClassPathConstantUtil.PATH_NAME_FRAMEWORK] = frameworkList
+        libraryPaths[ClassPathConstantUtil.PATH_NAME_MIDDLEWARE] = middlewareList
+        libraryPaths[ClassPathConstantUtil.PATH_NAME_LANG] = langList
+        libraryPaths[ClassPathConstantUtil.PATH_NAME_PRODUCT] = productList
+        libraryPaths[ClassPathConstantUtil.PATH_NAME_EJB] = ejbList
+        libraryPaths[ClassPathConstantUtil.PATH_NAME_RESOURCES] = resourcesList
+        ProgressManager.checkCanceled()
+        applyLibraries(project, ncLibraries, libraryPaths)
     }
 
-    public static void setLibrariesWithProgress(Project project, String homePath)
-            throws BusinessException {
-        AtomicReference<BusinessException> failure = new AtomicReference<>();
-        boolean completed = ProgressManager.getInstance().runProcessWithProgressSynchronously(
-                () -> {
-                    try {
-                        setLibraries(project, homePath);
-                    } catch (BusinessException exception) {
-                        failure.set(exception);
-                    }
-                }, "正在配置 UAP 类路径…", true, project);
+    @JvmStatic
+    @Throws(BusinessException::class)
+    fun setLibrariesWithProgress(project: Project?, homePath: String?) {
+        val failure = AtomicReference<BusinessException>()
+        val completed = ProgressManager.getInstance().runProcessWithProgressSynchronously(
+            Runnable {
+                try {
+                    setLibraries(project, homePath)
+                } catch (exception: BusinessException) {
+                    failure.set(exception)
+                }
+            }, "正在配置 UAP 类路径…", true, project
+        )
         if (!completed) {
-            throw new BusinessException("设置 UAP 类库已取消");
+            throw BusinessException("设置 UAP 类库已取消")
         }
-        if (failure.get() != null) {
-            throw failure.get();
-        }
+        failure.get()?.let { throw it }
     }
 
-    private static void applyLibraries(Project project, List<String> libraryNames,
-                                       Map<String, List<String>> libraryPaths)
-            throws BusinessException {
-        AtomicReference<BusinessException> failure = new AtomicReference<>();
-        Runnable applyTask = () -> {
+    @Throws(BusinessException::class)
+    private fun applyLibraries(
+        project: Project?, libraryNames: List<String>,
+        libraryPaths: Map<String, List<String>>
+    ) {
+        val failure = AtomicReference<BusinessException>()
+        val applyTask = Runnable {
             try {
-                LibraryTable.ModifiableModel model = LibraryTablesRegistrar.getInstance()
-                        .getLibraryTable(project).getModifiableModel();
-                Map<String, Library> libraryMap = new HashMap<>();
-                for (String libraryName : libraryNames) {
-                    Library library = model.getLibraryByName(libraryName);
-                    if (library == null) {
-                        library = model.createLibrary(libraryName);
-                    }
-                    libraryMap.put(libraryName, library);
+                val model = LibraryTablesRegistrar.getInstance()
+                    .getLibraryTable(checkNotNull(project)).modifiableModel
+                val libraryMap = HashMap<String, Library>()
+                for (libraryName in libraryNames) {
+                    val library = model.getLibraryByName(libraryName) ?: model.createLibrary(libraryName)
+                    libraryMap[libraryName] = library
                 }
-                for (Map.Entry<String, List<String>> entry : libraryPaths.entrySet()) {
-                    Library library = libraryMap.get(entry.getKey());
+                for ((key, value) in libraryPaths) {
+                    val library = libraryMap[key]
                     if (library != null) {
-                        setLibrary(entry.getValue(), project, library.getModifiableModel());
+                        setLibrary(value, project, library.modifiableModel)
                     }
                 }
-                WriteCommandAction.runWriteCommandAction(project, model::commit);
-                ProjectManager.getInstance().setAllModuleLibrary(project);
-            } catch (BusinessException exception) {
-                failure.set(exception);
+                WriteCommandAction.runWriteCommandAction(project, Runnable { model.commit() })
+                ProjectManager.getInstance().setAllModuleLibrary(project)
+            } catch (exception: BusinessException) {
+                failure.set(exception)
             }
-        };
-        if (ApplicationManager.getApplication().isDispatchThread()) {
-            applyTask.run();
+        }
+        if (ApplicationManager.getApplication().isDispatchThread) {
+            applyTask.run()
         } else {
-            ApplicationManager.getApplication().invokeAndWait(applyTask);
+            ApplicationManager.getApplication().invokeAndWait(applyTask)
         }
-        if (failure.get() != null) {
-            throw failure.get();
-        }
+        failure.get()?.let { throw it }
     }
 
     /**
@@ -157,35 +147,40 @@ public class LibrariesUtil {
      * @param project      project
      * @param libraryModel libraryModel
      */
-    private static void setLibrary(List<String> urlSet, Project project,
-                                   Library.ModifiableModel libraryModel) {
+    private fun setLibrary(
+        urlSet: List<String>, project: Project?,
+        libraryModel: Library.ModifiableModel
+    ) {
         //删除旧的库依赖
-        String[] classUrl = libraryModel.getUrls(OrderRootType.CLASSES);
-        String[] sourceUrl = libraryModel.getUrls(OrderRootType.SOURCES);
-        for (String url : classUrl) {
-            libraryModel.removeRoot(url, OrderRootType.CLASSES);
+        val classUrl = libraryModel.getUrls(OrderRootType.CLASSES)
+        val sourceUrl = libraryModel.getUrls(OrderRootType.SOURCES)
+        for (url in classUrl) {
+            libraryModel.removeRoot(url, OrderRootType.CLASSES)
         }
-        for (String url : sourceUrl) {
-            libraryModel.removeRoot(url, OrderRootType.SOURCES);
+        for (url in sourceUrl) {
+            libraryModel.removeRoot(url, OrderRootType.SOURCES)
         }
         //添加库依赖
-        for (String url : urlSet) {
-            ProgressManager.checkCanceled();
-            File file = new File(url);
+        for (url in urlSet) {
+            ProgressManager.checkCanceled()
+            val file = File(url)
             if (file.exists()) {
-                if (!file.getName().endsWith("classes") && !file.getName()
-                        .endsWith("resources")) {//非补丁目录,非resources目录
-                    libraryModel.addJarDirectory(VirtualFileManager.constructUrl("file", url), false);
-                    libraryModel.addJarDirectory(VirtualFileManager.constructUrl("file", url), false,
-                            OrderRootType.SOURCES);
+                if (!file.name.endsWith("classes") && !file.name
+                        .endsWith("resources")
+                ) {//非补丁目录,非resources目录
+                    libraryModel.addJarDirectory(VirtualFileManager.constructUrl("file", url), false)
+                    libraryModel.addJarDirectory(
+                        VirtualFileManager.constructUrl("file", url), false,
+                        OrderRootType.SOURCES
+                    )
                 } else {
-                    libraryModel.addRoot(VirtualFileManager.constructUrl("file", url), OrderRootType.CLASSES);
-                    libraryModel.addRoot(VirtualFileManager.constructUrl("file", url), OrderRootType.SOURCES);
+                    libraryModel.addRoot(VirtualFileManager.constructUrl("file", url), OrderRootType.CLASSES)
+                    libraryModel.addRoot(VirtualFileManager.constructUrl("file", url), OrderRootType.SOURCES)
                 }
             }
         }
         // 提交库变更
-        WriteCommandAction.runWriteCommandAction(project, libraryModel::commit);
+        WriteCommandAction.runWriteCommandAction(project, Runnable { libraryModel.commit() })
     }
 
 
@@ -196,37 +191,39 @@ public class LibrariesUtil {
      * @param libFlag  libFlag
      * @return List<String>
      */
-    private static List<String> scanJarAndClasses(String basePath, boolean libFlag,
-                                                  boolean classFlag) {
-        List<String> pathList = new ArrayList<>();
-        basePath += File.separator;
+    private fun scanJarAndClasses(
+        basePath: String, libFlag: Boolean,
+        classFlag: Boolean
+    ): List<String> {
+        val pathList = ArrayList<String>()
+        val base = basePath + File.separator
         if (classFlag) {
             //扫描classes
-            String classesPath = basePath + "classes";
-            File classesFile = new File(classesPath);
+            val classesPath = base + "classes"
+            val classesFile = File(classesPath)
             if (classesFile.exists()) {
-                pathList.add(classesPath);
+                pathList.add(classesPath)
             }
         }
         //扫描lib
-        String jarPath = basePath;
+        var jarPath = base
         if (libFlag) {
-            jarPath += "lib";
+            jarPath += "lib"
         }
-        File jarFile = new File(jarPath);
+        val jarFile = File(jarPath)
         if (jarFile.exists()) {
-            pathList.add(jarPath);
+            pathList.add(jarPath)
         }
         //这里暂时不清楚有多少个extra。目前仅仅知道在basepp/MATA-INF下有，因此暂时默认所有的private代码可能会有extra
-        String extraPath = basePath;
-        if (basePath.contains("META-INF")) {
-            extraPath += "extra";
-            File extraFile = new File(basePath);
+        var extraPath = base
+        if (base.contains("META-INF")) {
+            extraPath += "extra"
+            val extraFile = File(base)
             if (extraFile.exists()) {
-                pathList.add(extraPath);
+                pathList.add(extraPath)
             }
         }
-        return pathList;
+        return pathList
     }
 
     /**
@@ -236,69 +233,65 @@ public class LibrariesUtil {
      * @param externalPath externalPath
      * @param webServers   webServers
      */
-    private static void hotwebEspecial(Project project, String homePath, String externalPath,
-                                       String... webServers) {
-        String hotwebsPath = homePath + File.separator + "hotwebs";
-        for (String server : webServers) {
-            ProgressManager.checkCanceled();
-            File hotwebFile = new File(
-                    hotwebsPath + File.separator + server + File.separator + "WEB-INF" + File.separator
-                            + "lib");
-            File externalFile = new File(externalPath + File.separator + "lib");
+    private fun hotwebEspecial(
+        project: Project?, homePath: String, externalPath: String,
+        vararg webServers: String
+    ) {
+        val hotwebsPath = homePath + File.separator + "hotwebs"
+        for (server in webServers) {
+            ProgressManager.checkCanceled()
+            val hotwebFile = File(
+                hotwebsPath + File.separator + server + File.separator + "WEB-INF" + File.separator
+                        + "lib"
+            )
+            val externalFile = File(externalPath + File.separator + "lib")
             if (!hotwebFile.exists() || !externalFile.exists()) {
-                continue;
+                continue
             }
-            File[] files = hotwebFile.listFiles();
-            if (files == null) {
-                continue;
-            }
-            boolean isNCCloudFlag = server.equals("nccloud") || server.equals("fbip");
-            StringBuilder jarBuffer = new StringBuilder();
-            for (File file : files) {
-                ProgressManager.checkCanceled();
+            val files = hotwebFile.listFiles() ?: continue
+            val isNCCloudFlag = server == "nccloud" || server == "fbip"
+            val jarBuffer = StringBuilder()
+            for (file in files) {
+                ProgressManager.checkCanceled()
                 try {
                     //nccloud的jar需要解压提取鉴权文件
-                    if (file.getName().endsWith("jar") && !file.getName().contains("_src")) {
-                        jarBuffer.append(",").append(file.getName());
+                    if (file.name.endsWith("jar") && !file.name.contains("_src")) {
+                        jarBuffer.append(",").append(file.name)
                         if (isNCCloudFlag) {
-                            unZip(homePath, server, file);
+                            unZip(homePath, server, file)
                         }
                     }
-                    File newFile = new File(externalFile.getPath() + File.separator + file.getName());
+                    val newFile = File(externalFile.path + File.separator + file.name)
                     if (newFile.exists()) {
-                        newFile.delete();
+                        newFile.delete()
                     }
                     //jar包复制到external/lib下
-                    FileUtil.copy(file, newFile);
+                    FileUtil.copy(file, newFile)
                     //复制后删除
-                    file.delete();
-                } catch (IOException ignored) {
+                    file.delete()
+                } catch (ignored: IOException) {
 
                 }
             }
             //复制classes文件夹到external目录下
             try {
-                File fromPath = new File(hotwebsPath + File.separator + server + File.separator + "WEB-INF" + File.separator + "classes");
+                val fromPath = File(hotwebsPath + File.separator + server + File.separator + "WEB-INF" + File.separator + "classes")
                 if (fromPath.exists()) {
-                    File toPath = new File(externalPath + File.separator + "classes");
-                    FileUtil.copyFileOrDir(fromPath, toPath);
-                    for (File file : Objects.requireNonNull(fromPath.listFiles())) {
-                        FileUtil.delete(file);
+                    val toPath = File(externalPath + File.separator + "classes")
+                    FileUtil.copyFileOrDir(fromPath, toPath)
+                    for (file in Objects.requireNonNull(fromPath.listFiles())) {
+                        FileUtil.delete(file)
                     }
                 }
-            } catch (IOException ignored) {
+            } catch (ignored: IOException) {
 
             }
-            String str = jarBuffer.toString();
+            var str = jarBuffer.toString()
             if (str.startsWith(",")) {
-                str = str.substring(1);
-                switch (server) {
-                    case "nccloud":
-                        UapProjectEnvironment.getInstance(project).setNccloudJar(str);
-                        break;
-                    case "ncchr":
-                        UapProjectEnvironment.getInstance(project).setNcchrJAR(str);
-                        break;
+                str = str.substring(1)
+                when (server) {
+                    "nccloud" -> UapProjectEnvironment.getInstance(project)?.nccloudJar = str
+                    "ncchr" -> UapProjectEnvironment.getInstance(project)?.ncchrJAR = str
                 }
             }
         }
@@ -309,33 +302,36 @@ public class LibrariesUtil {
      *
      * @param jarFile jarFile
      */
-    private static void unZip(String homePath, String server, File jarFile) throws IOException {
-        Path outputRoot = Path.of(homePath, "hotwebs", server, "WEB-INF", "extend")
-                .toAbsolutePath().normalize();
-        try (JarFile jar = new JarFile(jarFile.getPath())) {
-            Enumeration<JarEntry> entries = jar.entries();
+    @Throws(IOException::class)
+    private fun unZip(homePath: String, server: String, jarFile: File) {
+        val outputRoot = Path.of(homePath, "hotwebs", server, "WEB-INF", "extend")
+            .toAbsolutePath().normalize()
+        JarFile(jarFile.path).use { jar ->
+            val entries = jar.entries()
             while (entries.hasMoreElements()) {
-                JarEntry entry = entries.nextElement();
-                if (entry.isDirectory()) {
-                    continue;
+                val entry = entries.nextElement()
+                if (entry.isDirectory) {
+                    continue
                 }
-                String name = entry.getName();
+                val name = entry.name
                 if (isConfigResource(name)) {
-                    File file = resolveExtractionTarget(outputRoot, name).toFile();
+                    val file = resolveExtractionTarget(outputRoot, name).toFile()
                     if (!file.exists()) {
-                        File parent = file.getParentFile();
-                        if (parent == null || (!parent.mkdirs() && !parent.isDirectory())) {
-                            throw new IOException("无法创建解压目录: " + parent);
+                        val parent = file.parentFile
+                        if (parent == null || (!parent.mkdirs() && !parent.isDirectory)) {
+                            throw IOException("无法创建解压目录: $parent")
                         }
                     }
-                    try (InputStream inputStream = jar.getInputStream(entry);
-                         BufferedInputStream in = new BufferedInputStream(inputStream);
-                         BufferedOutputStream out =
-                                 new BufferedOutputStream(new FileOutputStream(file))) {
-                        byte[] buffer = new byte[8192];
-                        int length;
-                        while ((length = in.read(buffer)) != -1) {
-                            out.write(buffer, 0, length);
+                    jar.getInputStream(entry).use { inputStream ->
+                        BufferedInputStream(inputStream).use { input ->
+                            BufferedOutputStream(FileOutputStream(file)).use { out ->
+                                val buffer = ByteArray(8192)
+                                var length = input.read(buffer)
+                                while (length != -1) {
+                                    out.write(buffer, 0, length)
+                                    length = input.read(buffer)
+                                }
+                            }
                         }
                     }
                 }
@@ -343,70 +339,59 @@ public class LibrariesUtil {
         }
     }
 
-    static Path resolveExtractionTarget(Path outputRoot, String entryName) throws IOException {
-        Path normalizedRoot = outputRoot.toAbsolutePath().normalize();
-        Path target = normalizedRoot.resolve(entryName.replace('\\', '/')).normalize();
+    @JvmStatic
+    @Throws(IOException::class)
+    fun resolveExtractionTarget(outputRoot: Path, entryName: String): Path {
+        val normalizedRoot = outputRoot.toAbsolutePath().normalize()
+        val target = normalizedRoot.resolve(entryName.replace('\\', '/')).normalize()
         if (!target.startsWith(normalizedRoot)) {
-            throw new IOException("JAR 条目越出目标目录: " + entryName);
+            throw IOException("JAR 条目越出目标目录: $entryName")
         }
-        return target;
+        return target
     }
 
     /**
      * 扫描nc module
      *
      * @param modulesPath modulesPath
-     * @return Map<String, List < String>>
+     * @return Map<String, List<String>>
      */
-    private static Map<String, List<String>> scanModules(String modulesPath) {
-        Map<String, List<String>> jarMap = new HashMap<>();
-        File modulesFile = new File(modulesPath);
-        File[] modules = modulesFile.listFiles();
-        if (modules == null) {
-            return jarMap;
+    private fun scanModules(modulesPath: String): Map<String, List<String>> {
+        val jarMap = HashMap<String, List<String>>()
+        val modulesFile = File(modulesPath)
+        val modules = modulesFile.listFiles() ?: return jarMap
+        val publicLibrarySet = ArrayList<String>()
+        val privateLibrarySet = ArrayList<String>()
+        val clientLibrarySet = ArrayList<String>()
+        for (module in modules) {
+            ProgressManager.checkCanceled()
+            val modulePath = module.path
+            val clientPath = modulePath + File.separator + "client"
+            val privatePath = modulePath + File.separator + "META-INF"
+            publicLibrarySet.addAll(scanJarAndClasses(modulePath, true, true))
+            privateLibrarySet.addAll(scanJarAndClasses(privatePath, true, true))
+            clientLibrarySet.addAll(scanJarAndClasses(clientPath, true, true))
         }
-        List<String> publicLibrarySet = new ArrayList<>();
-        List<String> privateLibrarySet = new ArrayList<>();
-        List<String> clientLibrarySet = new ArrayList<>();
-        for (File module : modules) {
-            ProgressManager.checkCanceled();
-            String modulePath = module.getPath();
-            String clientPath = modulePath + File.separator + "client";
-            String privatePath = modulePath + File.separator + "META-INF";
-            publicLibrarySet.addAll(scanJarAndClasses(modulePath, true, true));
-            privateLibrarySet.addAll(scanJarAndClasses(privatePath, true, true));
-            clientLibrarySet.addAll(scanJarAndClasses(clientPath, true, true));
-        }
-        jarMap.put(ClassPathConstantUtil.PATH_NAME_PUBLIC, publicLibrarySet);
-        jarMap.put(ClassPathConstantUtil.PATH_NAME_PRIVATE, privateLibrarySet);
-        jarMap.put(ClassPathConstantUtil.PATH_NAME_CLIENT, clientLibrarySet);
-        return jarMap;
+        jarMap[ClassPathConstantUtil.PATH_NAME_PUBLIC] = publicLibrarySet
+        jarMap[ClassPathConstantUtil.PATH_NAME_PRIVATE] = privateLibrarySet
+        jarMap[ClassPathConstantUtil.PATH_NAME_CLIENT] = clientLibrarySet
+        return jarMap
     }
 
 
-    private static boolean isConfigResource(String name) {
-        boolean flag = false;
+    private fun isConfigResource(name: String): Boolean {
         if (!name.startsWith("yyconfig")) {
-            return false;
+            return false
         }
-        flag = name.contains(".xml");
-        if (!flag) {
-            flag = name.contains(".json");
-        }
-        if (flag) {
-            flag = !isSystemConfig(name);
-        }
-        return flag;
+        val flag = name.contains(".xml") || name.contains(".json")
+        return flag && !isSystemConfig(name)
     }
 
-    private static boolean isSystemConfig(String name) {
-        String[] systemNames = new String[]{"yyconfig/configreader/configreader.xml", "log.xml",
-                "yyconfig/baseapi/baseapi.xml"};
-        for (String systemName : systemNames) {
-            if (name.contains(systemName)) {
-                return true;
-            }
-        }
-        return false;
+    private fun isSystemConfig(name: String): Boolean {
+        val systemNames = arrayOf(
+            "yyconfig/configreader/configreader.xml", "log.xml",
+            "yyconfig/baseapi/baseapi.xml"
+        )
+        return systemNames.any { name.contains(it) }
     }
 }

@@ -1,36 +1,41 @@
-package com.tanner.datadictionary.engine;
+package com.tanner.datadictionary.engine
 
-import com.intellij.openapi.progress.ProgressIndicator;
-import com.tanner.base.BusinessException;
-import com.tanner.datadictionary.entity.ColumnInfo;
-import com.tanner.datadictionary.entity.TableInfo;
-import org.jetbrains.annotations.Nullable;
+import com.intellij.openapi.progress.ProgressIndicator
+import com.tanner.base.BusinessException
+import com.tanner.datadictionary.entity.ColumnInfo
+import com.tanner.datadictionary.entity.TableInfo
+import java.sql.Connection
 
-import java.sql.Connection;
-import java.util.List;
+interface IEngine {
 
-public interface IEngine {
-
-    default List<TableInfo> getAllTableInfo(Connection connection, String userName,
-                                            String[] tableNamePattern)
-            throws BusinessException {
-        return getAllTableInfo(connection, userName, tableNamePattern, null);
+    @Throws(BusinessException::class)
+    fun getAllTableInfo(
+        connection: Connection, userName: String?,
+        tableNamePattern: Array<String>?
+    ): List<TableInfo> {
+        return getAllTableInfo(connection, userName, tableNamePattern, null)
     }
 
-    List<TableInfo> getAllTableInfo(Connection connection, String userName,
-                                    String[] tableNamePattern,
-                                    @Nullable ProgressIndicator indicator)
-            throws BusinessException;
+    @Throws(BusinessException::class)
+    fun getAllTableInfo(
+        connection: Connection, userName: String?,
+        tableNamePattern: Array<String>?,
+        indicator: ProgressIndicator?
+    ): List<TableInfo>
 
-    default List<ColumnInfo> getAllColumnInfo(Connection connection, String tableName,
-                                              boolean needFilterDefField)
-            throws BusinessException {
-        return getAllColumnInfo(connection, tableName, needFilterDefField, null);
+    @Throws(BusinessException::class)
+    fun getAllColumnInfo(
+        connection: Connection, tableName: String,
+        needFilterDefField: Boolean
+    ): List<ColumnInfo> {
+        return getAllColumnInfo(connection, tableName, needFilterDefField, null)
     }
 
-    List<ColumnInfo> getAllColumnInfo(Connection connection, String tableName,
-                                      boolean needFilterDefField,
-                                      @Nullable ProgressIndicator indicator)
-            throws BusinessException;
+    @Throws(BusinessException::class)
+    fun getAllColumnInfo(
+        connection: Connection, tableName: String,
+        needFilterDefField: Boolean,
+        indicator: ProgressIndicator?
+    ): List<ColumnInfo>
 
 }

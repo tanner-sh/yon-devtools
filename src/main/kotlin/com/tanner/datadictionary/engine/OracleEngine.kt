@@ -1,151 +1,148 @@
-package com.tanner.datadictionary.engine;
+package com.tanner.datadictionary.engine
 
-import com.intellij.openapi.progress.ProgressIndicator;
-import com.tanner.base.BusinessException;
-import com.tanner.base.DbUtil;
-import com.tanner.datadictionary.entity.ColumnInfo;
-import com.tanner.datadictionary.entity.TableInfo;
-import org.jetbrains.annotations.Nullable;
+import com.intellij.openapi.progress.ProgressIndicator
+import com.tanner.base.BusinessException
+import com.tanner.base.DbUtil
+import com.tanner.datadictionary.entity.ColumnInfo
+import com.tanner.datadictionary.entity.TableInfo
+import java.math.BigDecimal
+import java.sql.Connection
+import java.util.Locale
+import java.util.regex.Pattern
 
-import java.math.BigDecimal;
-import java.sql.Connection;
-import java.util.ArrayList;
-import java.util.Collections;
-import java.util.HashMap;
-import java.util.List;
-import java.util.Locale;
-import java.util.Map;
-import java.util.Objects;
-import java.util.regex.Pattern;
+class OracleEngine : IEngine {
 
-public class OracleEngine implements IEngine {
-
-    @Override
-    public List<TableInfo> getAllTableInfo(Connection connection, String userName,
-                                           String[] tableNamePattern,
-                                           @Nullable ProgressIndicator indicator)
-            throws BusinessException {
-        List<TableInfo> tableInfoList = new ArrayList<>();
-        StringBuilder querySql = new StringBuilder("select TABLE_NAME,COMMENTS from USER_TAB_COMMENTS WHERE 1=1");
-        List<Object> parameters = new ArrayList<>();
-        if (tableNamePattern != null && tableNamePattern.length > 0) {
-            querySql.append(" AND ( 1 = 2 ");
-            for (String key : tableNamePattern) {
-                querySql.append(" or upper(TABLE_NAME) LIKE ?");
-                parameters.add(key.toUpperCase(Locale.ROOT));
+    @Throws(BusinessException::class)
+    override fun getAllTableInfo(
+        connection: Connection, userName: String?,
+        tableNamePattern: Array<String>?,
+        indicator: ProgressIndicator?
+    ): List<TableInfo> {
+        val tableInfoList = ArrayList<TableInfo>()
+        val querySql = StringBuilder("select TABLE_NAME,COMMENTS from USER_TAB_COMMENTS WHERE 1=1")
+        val parameters = ArrayList<Any>()
+        if (!tableNamePattern.isNullOrEmpty()) {
+            querySql.append(" AND ( 1 = 2 ")
+            for (key in tableNamePattern) {
+                querySql.append(" or upper(TABLE_NAME) LIKE ?")
+                parameters.add(key.uppercase())
             }
-            querySql.append(" ) ");
+            querySql.append(" ) ")
         }
-        querySql.append(" ORDER BY TABLE_NAME");
-        List<Map<String, Object>> queryResult = DbUtil.executeQuery(connection,
-                querySql.toString(), parameters, indicator);
-        for (Map<String, Object> stringObjectMap : queryResult) {
-            String tableName = (String) stringObjectMap.get("TABLE_NAME");
-            tableInfoList.add(new TableInfo(tableName,
-                    (String) stringObjectMap.get("COMMENTS")));
+        querySql.append(" ORDER BY TABLE_NAME")
+        val queryResult = DbUtil.executeQuery(connection, querySql.toString(), parameters, indicator)
+        for (stringObjectMap in queryResult) {
+            val tableName = stringObjectMap["TABLE_NAME"] as String?
+            tableInfoList.add(TableInfo(tableName, stringObjectMap["COMMENTS"] as String?))
         }
-        NcTableComments.apply(connection, tableInfoList, indicator);
-        return tableInfoList;
+        NcTableComments.apply(connection, tableInfoList, indicator)
+        return tableInfoList
     }
 
-    @Override
-    public List<ColumnInfo> getAllColumnInfo(Connection connection, String tableName,
-                                             boolean needFilterDefField,
-                                             @Nullable ProgressIndicator indicator)
-            throws BusinessException {
-        List<ColumnInfo> columnInfoList = new ArrayList<>();
-        StringBuilder querySql = new StringBuilder("select COLUMN_NAME, COLUMN_ID, DATA_TYPE, NULLABLE, DATA_DEFAULT");
-        querySql.append(" from USER_TAB_COLUMNS where TABLE_NAME = ?");
-        List<Map<String, Object>> queryResult = DbUtil.executeQuery(
-                connection, querySql.toString(), Collections.singletonList(tableName), indicator);
-        for (Map<String, Object> rowMap : queryResult) {
-            ColumnInfo columnInfo = new ColumnInfo();
-            columnInfo.setColumnId(((BigDecimal) rowMap.get("COLUMN_ID")).intValue());
-            columnInfo.setColumnName((String) rowMap.get("COLUMN_NAME"));
-            columnInfo.setType((String) rowMap.get("DATA_TYPE"));
-            columnInfo.setNullAble((String) rowMap.get("NULLABLE"));
-            columnInfo.setDefaultValue((String) rowMap.get("DATA_DEFAULT"));
-            columnInfoList.add(columnInfo);
+    @Throws(BusinessException::class)
+    override fun getAllColumnInfo(
+        connection: Connection, tableName: String,
+        needFilterDefField: Boolean,
+        indicator: ProgressIndicator?
+    ): List<ColumnInfo> {
+        val columnInfoList = ArrayList<ColumnInfo>()
+        val querySql = StringBuilder("select COLUMN_NAME, COLUMN_ID, DATA_TYPE, NULLABLE, DATA_DEFAULT")
+        querySql.append(" from USER_TAB_COLUMNS where TABLE_NAME = ?")
+        val queryResult = DbUtil.executeQuery(
+            connection, querySql.toString(), listOf<Any>(tableName), indicator
+        )
+        for (rowMap in queryResult) {
+            val columnInfo = ColumnInfo()
+            columnInfo.columnId = (rowMap["COLUMN_ID"] as BigDecimal).toInt()
+            columnInfo.setColumnName(rowMap["COLUMN_NAME"] as String?)
+            columnInfo.setType(rowMap["DATA_TYPE"] as String?)
+            columnInfo.setNullAble(rowMap["NULLABLE"] as String?)
+            columnInfo.setDefaultValue(rowMap["DATA_DEFAULT"] as String?)
+            columnInfoList.add(columnInfo)
         }
         if (needFilterDefField) {//过滤自定义字段
-            Pattern pattern = Pattern.compile("^def\\d+");
-            List<ColumnInfo> filteredList = columnInfoList.stream()
-                    .filter(columnInfo -> !pattern.matcher(columnInfo.getColumnName().toLowerCase()).matches())
-                    .toList();
-            columnInfoList.clear();
-            columnInfoList.addAll(filteredList);
+            val pattern = Pattern.compile("^def\\d+")
+            columnInfoList.removeAll { columnInfo ->
+                pattern.matcher(columnInfo.columnName.lowercase(Locale.getDefault())).matches()
+            }
         }
         // 先从元数据中获取字段备注信息
-        queryResult = getColumnCommentsFromMD(connection, tableName, indicator);
-        if (!queryResult.isEmpty()) {
-            for (Map<String, Object> rowMap : queryResult) {
-                String name = (String) rowMap.get("NAME");
-                String displayname = (String) rowMap.get("DISPLAYNAME");
-                columnInfoList.stream()
-                        .filter(columnInfo -> columnInfo.getColumnName().equalsIgnoreCase(name))
-                        .forEach(columnInfo -> columnInfo.setComment(displayname));
+        val mdComments = getColumnCommentsFromMD(connection, tableName, indicator)
+        if (mdComments.isNotEmpty()) {
+            for (rowMap in mdComments) {
+                val name = rowMap["NAME"] as String?
+                val displayname = rowMap["DISPLAYNAME"] as String?
+                columnInfoList
+                    .filter { columnInfo -> columnInfo.columnName.equals(name, ignoreCase = true) }
+                    .forEach { columnInfo -> columnInfo.setComment(displayname) }
             }
         } else {
-            querySql = new StringBuilder("SELECT COLUMN_NAME, COMMENTS FROM USER_COL_COMMENTS");
-            querySql.append(" WHERE TABLE_NAME = ?");
-            queryResult = DbUtil.executeQuery(connection, querySql.toString(),
-                    Collections.singletonList(tableName), indicator);
-            for (Map<String, Object> rowMap : queryResult) {
-                String column_name = (String) rowMap.get("COLUMN_NAME");
-                String comments = (String) rowMap.get("COMMENTS");
-                columnInfoList.stream()
-                        .filter(columnInfo -> columnInfo.getColumnName().equals(column_name))
-                        .forEach(columnInfo -> columnInfo.setComment(comments));
+            val commentSql = StringBuilder("SELECT COLUMN_NAME, COMMENTS FROM USER_COL_COMMENTS")
+            commentSql.append(" WHERE TABLE_NAME = ?")
+            val commentRows = DbUtil.executeQuery(
+                connection, commentSql.toString(), listOf<Any>(tableName), indicator
+            )
+            for (rowMap in commentRows) {
+                val columnName = rowMap["COLUMN_NAME"] as String?
+                val comments = rowMap["COMMENTS"] as String?
+                columnInfoList
+                    .filter { columnInfo -> columnInfo.columnName == columnName }
+                    .forEach { columnInfo -> columnInfo.setComment(comments) }
             }
         }
         // 从元数据中获取枚举信息
-        Map<String, String> enumValues = getEnumValuesFromMD(
-                connection, tableName, indicator);
-        for (ColumnInfo columnInfo : columnInfoList) {
-            columnInfo.setEnumValue(enumValues.getOrDefault(
-                    columnInfo.getColumnName().toUpperCase(Locale.ROOT), ""));
+        val enumValues = getEnumValuesFromMD(connection, tableName, indicator)
+        for (columnInfo in columnInfoList) {
+            columnInfo.enumValue = enumValues[columnInfo.columnName.uppercase()] ?: ""
         }
-        return columnInfoList;
+        return columnInfoList
     }
 
-    private List<Map<String, Object>> getColumnCommentsFromMD(Connection connection,
-                                                              String tableName,
-                                                              @Nullable ProgressIndicator indicator) {
-        try {
-            return DbUtil.executeQuery(connection,
-                    "SELECT NAME,DISPLAYNAME FROM MD_COLUMN WHERE UPPER(TABLEID) = ?",
-                    Collections.singletonList(tableName.toUpperCase()), indicator);
-        } catch (BusinessException ignored) {
-            return Collections.emptyList();
+    private fun getColumnCommentsFromMD(
+        connection: Connection,
+        tableName: String,
+        indicator: ProgressIndicator?
+    ): List<Map<String, Any?>> {
+        return try {
+            DbUtil.executeQuery(
+                connection,
+                "SELECT NAME,DISPLAYNAME FROM MD_COLUMN WHERE UPPER(TABLEID) = ?",
+                listOf<Any>(tableName.uppercase(Locale.getDefault())), indicator
+            )
+        } catch (ignored: BusinessException) {
+            emptyList()
         }
     }
 
-    private Map<String, String> getEnumValuesFromMD(Connection connection, String tableName,
-                                                    @Nullable ProgressIndicator indicator) {
+    private fun getEnumValuesFromMD(
+        connection: Connection, tableName: String,
+        indicator: ProgressIndicator?
+    ): Map<String, String> {
         //TODO 这个sql有点问题 元数据字段不一定是和数据库字段名一致的
-        String querySql = "SELECT P.NAME AS PROPERTY_NAME, E.VALUE AS ENUM_VALUE, "
+        val querySql = ("SELECT P.NAME AS PROPERTY_NAME, E.VALUE AS ENUM_VALUE, "
                 + "E.NAME AS ENUM_NAME FROM MD_PROPERTY P "
                 + "JOIN MD_CLASS C ON C.ID = P.CLASSID "
                 + "JOIN MD_ENUMVALUE E ON E.ID = P.DATATYPE "
-                + "WHERE UPPER(C.DEFAULTTABLENAME) = ? ORDER BY P.NAME, E.VALUE";
+                + "WHERE UPPER(C.DEFAULTTABLENAME) = ? ORDER BY P.NAME, E.VALUE")
         try {
-            Map<String, List<String>> valuesByColumn = new HashMap<>();
-            for (Map<String, Object> row : DbUtil.executeQuery(connection, querySql,
-                    Collections.singletonList(tableName.toUpperCase(Locale.ROOT)), indicator)) {
-                String propertyName = Objects.toString(row.get("PROPERTY_NAME"), "");
+            val valuesByColumn = HashMap<String, MutableList<String>>()
+            for (row in DbUtil.executeQuery(
+                connection, querySql,
+                listOf<Any>(tableName.uppercase()), indicator
+            )) {
+                val propertyName = row["PROPERTY_NAME"]?.toString() ?: ""
                 if (propertyName.isBlank()) {
-                    continue;
+                    continue
                 }
-                String value = Objects.toString(row.get("ENUM_VALUE"), "");
-                String name = Objects.toString(row.get("ENUM_NAME"), "");
-                valuesByColumn.computeIfAbsent(propertyName.toUpperCase(Locale.ROOT),
-                        ignored -> new ArrayList<>()).add(value + "=" + name + ";");
+                val value = row["ENUM_VALUE"]?.toString() ?: ""
+                val name = row["ENUM_NAME"]?.toString() ?: ""
+                valuesByColumn.getOrPut(propertyName.uppercase()) { ArrayList() }.add("$value=$name;")
             }
-            Map<String, String> result = new HashMap<>();
-            valuesByColumn.forEach((key, values) -> result.put(key, String.join("\n", values)));
-            return result;
-        } catch (BusinessException ignored) {
-            return Collections.emptyMap();
+            val result = HashMap<String, String>()
+            valuesByColumn.forEach { (key, values) -> result[key] = values.joinToString("\n") }
+            return result
+        } catch (ignored: BusinessException) {
+            return emptyMap()
         }
     }
 
