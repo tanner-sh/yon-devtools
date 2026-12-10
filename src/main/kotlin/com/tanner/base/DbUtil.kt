@@ -73,7 +73,7 @@ object DbUtil {
     @Throws(BusinessException::class)
     fun getInsertScripts(
         connection: Connection,
-        tableName: String,
+        tableName: String?,
         querySql: String,
         paramList: List<Any?>?,
         spiltGo: Boolean,
