@@ -41,6 +41,7 @@ import javax.swing.Action
 import javax.swing.DefaultComboBoxModel
 import javax.swing.JButton
 import javax.swing.JComponent
+import javax.swing.JList
 import kotlin.io.path.isDirectory
 
 class YprDiscCenterDialog(private val project: Project) : DialogWrapper(project, true) {
@@ -56,17 +57,46 @@ class YprDiscCenterDialog(private val project: Project) : DialogWrapper(project,
     private val workspaceRoot: Path = Paths.get(project.basePath ?: ".")
     private val discCombo = ComboBox<String>()
     private val newDiscBtn = JButton("新建盘目录…")
-    private val openYamlBtn = JButton("在编辑器打开 product.yaml")
-    private val openOutputBtn = JButton("打开 output 目录")
+    private val openYamlBtn = JButton("编辑 product.yaml")
+    private val openStandardXmlBtn = JButton("编辑 standard.xml")
+    private val openOutputBtn = JButton("打开 output")
 
-    // Tab 1: product.yaml core metadata
+    // Tab 1: Version preset + product.yaml core metadata
+    private var suppressPresetSync = false
+    private val generationCombo = ComboBox(YprProductYamlModel.YprPlatformGeneration.entries.toTypedArray()).apply {
+        renderer = object : SimpleListCellRenderer<YprProductYamlModel.YprPlatformGeneration>() {
+            override fun customize(
+                list: JList<out YprProductYamlModel.YprPlatformGeneration>,
+                value: YprProductYamlModel.YprPlatformGeneration?,
+                index: Int,
+                selected: Boolean,
+                hasFocus: Boolean
+            ) {
+                text = value?.displayLabel.orEmpty()
+            }
+        }
+    }
+    private val linePresetCombo = ComboBox(YprProductYamlModel.YprProductLinePreset.entries.toTypedArray()).apply {
+        renderer = object : SimpleListCellRenderer<YprProductYamlModel.YprProductLinePreset>() {
+            override fun customize(
+                list: JList<out YprProductYamlModel.YprProductLinePreset>,
+                value: YprProductYamlModel.YprProductLinePreset?,
+                index: Int,
+                selected: Boolean,
+                hasFocus: Boolean
+            ) {
+                text = value?.displayLabel.orEmpty()
+            }
+        }
+    }
     private val productCodeField = JBTextField()
     private val productNameField = JBTextField()
-    private val showVersionField = JBTextField("c.V3.R6_2407")
+    private val showVersionField = JBTextField()
+    private val needMultilangCheck = JBCheckBox("生成多语元数据文件 (needMultilang，V6 默认开启)", true)
     private val descriptionField = JBTextField()
-    private val productLineCodeField = JBTextField()
-    private val domainCloudField = JBTextField()
-    private val domainField = JBTextField()
+    private val productLineCodeField = JBTextField("c")
+    private val domainCloudField = JBTextField("udm-domain")
+    private val domainField = JBTextField("udm")
     private val ymsConsoleUrlField = JBTextField()
     private val ymsConsoleEnvField = JBTextField("dev")
     private val ymsTenantIdField = JBTextField()
@@ -96,14 +126,22 @@ class YprDiscCenterDialog(private val project: Project) : DialogWrapper(project,
     )
     private val rebuildArtifactsCheck = JBCheckBox("执行制盘/补丁前重新编译并归集所选前后端制品到 package/", true)
 
-    // Tab 3: Build mode & patch args
+    // Build mode & patch args
     private val buildModeCombo = ComboBox(YprCtlMavenResolver.YprBuildMode.entries.toTypedArray()).apply {
-        renderer = SimpleListCellRenderer.create { label, mode, _ ->
-            label.text = mode?.displayLabel.orEmpty()
+        renderer = object : SimpleListCellRenderer<YprCtlMavenResolver.YprBuildMode>() {
+            override fun customize(
+                list: JList<out YprCtlMavenResolver.YprBuildMode>,
+                value: YprCtlMavenResolver.YprBuildMode?,
+                index: Int,
+                selected: Boolean,
+                hasFocus: Boolean
+            ) {
+                text = value?.displayLabel.orEmpty()
+            }
         }
     }
     private val baselineSerialField = JBTextField().apply {
-        emptyText.text = "QP 补丁必填：基线产品序列号 (baseline-product-serialNum)"
+        emptyText.text = "支持直接填序列号或完整基线盘包名（自动适配 V5 下划线 / V6 点号截取）"
     }
     private val baselineVersionField = JBTextField().apply {
         emptyText.text = "基线仓补丁 (app-patch) 必填：基线版本号"
@@ -119,7 +157,7 @@ class YprDiscCenterDialog(private val project: Project) : DialogWrapper(project,
     private var loadedConfig: YprProductYamlModel.YprProductConfig = YprProductYamlModel.YprProductConfig()
 
     init {
-        title = "YonBIP 旗舰版 — YPR 安装盘与补丁构建中心"
+        title = "YonBIP 旗舰版 — YPR 安装盘与补丁构建中心 (支持 V5 / V6 / R6)"
         setOKButtonText("保存配置并开始构建")
         initDiscSelector()
         wireUiListeners()
@@ -142,10 +180,23 @@ class YprDiscCenterDialog(private val project: Project) : DialogWrapper(project,
     private fun wireUiListeners() {
         discCombo.addActionListener { loadSelectedDiscIntoForm() }
         newDiscBtn.addActionListener { promptCreateNewDisc() }
+        generationCombo.addActionListener { applyPresetSelectionsToFields() }
+        linePresetCombo.addActionListener { applyPresetSelectionsToFields() }
+
         openYamlBtn.addActionListener {
             val discDir = currentDiscDirectory() ?: return@addActionListener
             val yamlFile = saveFormToDiscYaml(discDir)
             val vf = LocalFileSystem.getInstance().refreshAndFindFileByNioFile(yamlFile)
+            if (vf != null) {
+                close(CANCEL_EXIT_CODE)
+                FileEditorManager.getInstance(project).openFile(vf, true)
+            }
+        }
+        openStandardXmlBtn.addActionListener {
+            val discDir = currentDiscDirectory() ?: return@addActionListener
+            saveFormToDiscYaml(discDir)
+            val stdXml = ensureDiscStandardXml(discDir)
+            val vf = LocalFileSystem.getInstance().refreshAndFindFileByNioFile(stdXml)
             if (vf != null) {
                 close(CANCEL_EXIT_CODE)
                 FileEditorManager.getInstance(project).openFile(vf, true)
@@ -163,17 +214,34 @@ class YprDiscCenterDialog(private val project: Project) : DialogWrapper(project,
         updateModeFieldsState()
     }
 
+    private fun applyPresetSelectionsToFields() {
+        if (suppressPresetSync) return
+        val gen = generationCombo.selectedItem as? YprProductYamlModel.YprPlatformGeneration ?: return
+        val line = linePresetCombo.selectedItem as? YprProductYamlModel.YprProductLinePreset ?: return
+
+        productLineCodeField.text = line.code
+        if (line == YprProductYamlModel.YprProductLinePreset.CUSTOM_DEV) {
+            if (domainCloudField.text.isBlank()) domainCloudField.text = line.domainCloud
+            if (domainField.text.isBlank()) domainField.text = line.domain
+        }
+        if (gen != YprProductYamlModel.YprPlatformGeneration.CUSTOM) {
+            showVersionField.text = gen.buildShowVersion(line.code)
+            needMultilangCheck.isSelected = gen.defaultNeedMultilang
+        }
+    }
+
     override fun createCenterPanel(): JComponent {
         val tabs = JBTabbedPane().apply {
             addTab("前后端制品与构建执行", buildExecutionAndModulesTab())
-            addTab("产品盘配置 (product.yaml)", buildProductYamlTab())
-            preferredSize = Dimension(JBUI.scale(740), JBUI.scale(440))
+            addTab("产品盘配置 (V5 / V6 / product.yaml)", buildProductYamlTab())
+            preferredSize = Dimension(JBUI.scale(760), JBUI.scale(470))
         }
         return panel {
             row("当前盘目录 (disks/)：") {
                 cell(discCombo).align(AlignX.FILL).resizableColumn()
                 cell(newDiscBtn)
                 cell(openYamlBtn)
+                cell(openStandardXmlBtn)
                 cell(openOutputBtn)
             }
             row {
@@ -184,7 +252,7 @@ class YprDiscCenterDialog(private val project: Project) : DialogWrapper(project,
 
     private fun buildExecutionAndModulesTab(): JComponent {
         val tableCard = moduleCheckTable.createTitledCard("选择要纳入本次制盘或补丁的前后端制品").apply {
-            preferredSize = Dimension(JBUI.scale(700), JBUI.scale(210))
+            preferredSize = Dimension(JBUI.scale(720), JBUI.scale(215))
         }
         return panel {
             row {
@@ -199,7 +267,7 @@ class YprDiscCenterDialog(private val project: Project) : DialogWrapper(project,
                     label("补丁级别：")
                     cell(patchUsageCombo)
                 }
-                row("基线产品序列号：") {
+                row("基线序列号/盘包名：") {
                     cell(baselineSerialField).align(AlignX.FILL)
                 }
                 row("基线版本 / YPR 仓：") {
@@ -211,14 +279,22 @@ class YprDiscCenterDialog(private val project: Project) : DialogWrapper(project,
     }
 
     private fun buildProductYamlTab(): JComponent = panel {
+        group("平台版本代际与产品线预设（自动适配 V5 / V6 打包规则差异）") {
+            row("旗舰版版本代际：") {
+                cell(generationCombo).align(AlignX.FILL).resizableColumn()
+                label("产品线分类：")
+                cell(linePresetCombo)
+            }
+            row("展示版本 (showVersion)：") {
+                cell(showVersionField).align(AlignX.FILL).resizableColumn()
+                cell(needMultilangCheck)
+            }
+        }
         group("产品盘基础标识") {
             row("产品编码 (code)：") {
                 cell(productCodeField).align(AlignX.FILL).resizableColumn()
-                label("展示版本：")
-                cell(showVersionField)
-            }
-            row("产品名称 (name)：") {
-                cell(productNameField).align(AlignX.FILL)
+                label("产品名称 (name)：")
+                cell(productNameField).align(AlignX.FILL).resizableColumn()
             }
             row("产品描述：") {
                 cell(descriptionField).align(AlignX.FILL)
@@ -235,19 +311,26 @@ class YprDiscCenterDialog(private val project: Project) : DialogWrapper(project,
             }
             row("环境编码 / 租户 ID：") {
                 cell(ymsConsoleEnvField)
-                label("V7 租户 ID (TenantId)：")
+                label("技术平台租户 ID (TenantId)：")
                 cell(ymsTenantIdField).align(AlignX.FILL).resizableColumn()
             }
         }
     }
 
     override fun createActions(): Array<Action> {
-        val saveOnlyAction = object : AbstractAction("仅保存 product.yaml") {
+        val saveOnlyAction = object : AbstractAction("仅保存配置") {
             override fun actionPerformed(e: ActionEvent?) {
+                val validation = doValidate()
+                if (validation != null) {
+                    Messages.showWarningDialog(project, validation.message, "配置校验未通过")
+                    return
+                }
                 val discDir = currentDiscDirectory() ?: return
                 val saved = saveFormToDiscYaml(discDir)
+                val stdXml = ensureDiscStandardXml(discDir)
                 LocalFileSystem.getInstance().refreshAndFindFileByNioFile(saved)
-                UapNotifications.info(project, "已保存 product.yaml", saved.toString())
+                LocalFileSystem.getInstance().refreshAndFindFileByNioFile(stdXml)
+                UapNotifications.info(project, "已保存 product.yaml 与 standard.xml", saved.toString())
             }
         }
         return arrayOf(okAction, saveOnlyAction, cancelAction)
@@ -260,6 +343,14 @@ class YprDiscCenterDialog(private val project: Project) : DialogWrapper(project,
         if (productNameField.text.isNullOrBlank()) {
             return ValidationInfo("请填写产品盘名称 (product.yaml -> name)", productNameField)
         }
+        val verErr = YprProductYamlModel.validateVersionAndProductLine(
+            showVersionField.text,
+            productLineCodeField.text
+        )
+        if (verErr != null) {
+            return ValidationInfo(verErr, showVersionField)
+        }
+
         val mode = buildModeCombo.selectedItem as? YprCtlMavenResolver.YprBuildMode
             ?: YprCtlMavenResolver.YprBuildMode.PRODUCT_DISC
         val selectedCodes = collectSelectedCodes()
@@ -267,7 +358,7 @@ class YprDiscCenterDialog(private val project: Project) : DialogWrapper(project,
             return ValidationInfo("构建补丁包时请至少勾选一个前后端模块")
         }
         if (mode == YprCtlMavenResolver.YprBuildMode.QP_PATCH && baselineSerialField.text.isNullOrBlank()) {
-            return ValidationInfo("构建紧急 / QP 补丁包必须填写基线产品序列号", baselineSerialField)
+            return ValidationInfo("构建紧急 / QP 补丁包必须填写基线产品序列号或基线盘包名", baselineSerialField)
         }
         if (mode == YprCtlMavenResolver.YprBuildMode.APP_PATCH) {
             if (baselineVersionField.text.isNullOrBlank()) {
@@ -291,9 +382,12 @@ class YprDiscCenterDialog(private val project: Project) : DialogWrapper(project,
         val baselineVer = baselineVersionField.text.trim()
         val yprRepo = yprRepoDirField.text.trim().takeIf { it.isNotEmpty() }?.let { Paths.get(it) }
         val usage = (patchUsageCombo.selectedItem as? String).orEmpty().ifBlank { "EMERGENCY" }
+        val showVer = showVersionField.text.trim()
 
         val yamlPath = saveFormToDiscYaml(discDir)
+        val stdXmlPath = ensureDiscStandardXml(discDir)
         LocalFileSystem.getInstance().refreshAndFindFileByNioFile(yamlPath)
+        LocalFileSystem.getInstance().refreshAndFindFileByNioFile(stdXmlPath)
         val prodCode = productCodeField.text.trim()
         val prodName = productNameField.text.trim()
 
@@ -331,7 +425,8 @@ class YprDiscCenterDialog(private val project: Project) : DialogWrapper(project,
                     localYprRepoPath = yprRepo,
                     productCode = prodCode,
                     productName = prodName,
-                    patchUsage = usage
+                    patchUsage = usage,
+                    showVersion = showVer
                 )
                 YprCtlMavenResolver.buildJavaExecutionCommandLine(project, yprCtlJar, req)
             },
@@ -339,7 +434,7 @@ class YprDiscCenterDialog(private val project: Project) : DialogWrapper(project,
                 val discName = discDir.fileName.toString()
                 BipProcessConsoleRunner.runInRunToolWindow(
                     project = project,
-                    tabTitle = "YonBIP YPR:${mode.name} ($discName)",
+                    tabTitle = "YonBIP YPR:${mode.name} ($discName / $showVer)",
                     commandLine = javaCmd
                 ) { exitCode ->
                     val outDir = discDir.resolve("output")
@@ -348,7 +443,7 @@ class YprDiscCenterDialog(private val project: Project) : DialogWrapper(project,
                         UapNotifications.info(
                             project,
                             "旗舰版 YPR 构建成功 ($discName)",
-                            "产物已输出至 $outDir"
+                            "目标版本: $showVer  |  产物输出目录: $outDir"
                         )
                     } else {
                         UapNotifications.error(
@@ -366,7 +461,7 @@ class YprDiscCenterDialog(private val project: Project) : DialogWrapper(project,
     private fun promptCreateNewDisc() {
         val rawName = Messages.showInputDialog(
             project,
-            "请输入新产品盘目录名称（将创建在 disks/<名称>/ 下）：",
+            "请输入新产品盘目录名称（将创建在 disks/<名称>/ 下，按 c-/p-/i- 前缀自动匹配产品线）：",
             "新建旗舰版产品盘目录",
             Messages.getQuestionIcon()
         )?.trim().orEmpty()
@@ -389,16 +484,15 @@ class YprDiscCenterDialog(private val project: Project) : DialogWrapper(project,
     private fun createDefaultProductConfig(discName: String): YprProductYamlModel.YprProductConfig {
         val bipSettings = BipProjectSettings.getInstance(project)
         val state = bipSettings.state
-        return YprProductYamlModel.YprProductConfig(
-            code = discName,
-            name = discName,
-            ymsConfig = YprProductYamlModel.YprYmsConfig(
-                ymsConsoleUrl = bipSettings.effectiveYmsCloudOrigin().ifBlank { bipSettings.effectiveWorkbenchOrigin() },
-                ymsConsoleEnv = state.envCode.ifBlank { "dev" },
-                ymsConsoleAccessKey = state.accessKey,
-                ymsConsoleAccessSecret = BipCredentialStore.getAccessSecret(project)
-            )
+        val cfg = YprProductYamlModel.createPresetDiscConfig(discName, project.name)
+        cfg.ymsConfig = YprProductYamlModel.YprYmsConfig(
+            ymsConsoleUrl = bipSettings.effectiveYmsCloudOrigin().ifBlank { bipSettings.effectiveWorkbenchOrigin() },
+            ymsConsoleEnv = state.envCode.ifBlank { "dev" },
+            ymsConsoleAccessKey = state.accessKey,
+            ymsConsoleAccessSecret = BipCredentialStore.getAccessSecret(project),
+            authenticationMethod = "AKAS"
         )
+        return cfg
     }
 
     private fun loadSelectedDiscIntoForm() {
@@ -407,31 +501,57 @@ class YprDiscCenterDialog(private val project: Project) : DialogWrapper(project,
         loadedConfig = cfg
 
         val bipSettings = BipProjectSettings.getInstance(project)
-        productCodeField.text = cfg.code.ifBlank { discDir.fileName.toString() }
-        productNameField.text = cfg.name.ifBlank { productCodeField.text }
-        showVersionField.text = cfg.showVersion.ifBlank { "c.V3.R6_2407" }
-        descriptionField.text = cfg.description
-        productLineCodeField.text = cfg.productLineCode
-        domainCloudField.text = cfg.domainCloud
-        domainField.text = cfg.domain
-        ymsConsoleUrlField.text = cfg.ymsConfig.ymsConsoleUrl.ifBlank {
-            bipSettings.effectiveYmsCloudOrigin().ifBlank { bipSettings.effectiveWorkbenchOrigin() }
+        val detectedLine = YprProductYamlModel.YprProductLinePreset.fromCode(
+            cfg.productLineCode,
+            fallbackFromDiscCode = cfg.code
+        )
+        val detectedGen = YprProductYamlModel.YprPlatformGeneration.detectFromShowVersion(cfg.showVersion)
+
+        suppressPresetSync = true
+        try {
+            linePresetCombo.selectedItem = detectedLine
+            generationCombo.selectedItem = detectedGen
+            productCodeField.text = cfg.code.ifBlank { discDir.fileName.toString() }
+            productNameField.text = cfg.name.ifBlank { productCodeField.text }
+            showVersionField.text = cfg.showVersion.ifBlank { detectedGen.buildShowVersion(detectedLine.code) }
+            needMultilangCheck.isSelected = cfg.needMultilang
+            descriptionField.text = cfg.description.ifBlank { productNameField.text }
+            productLineCodeField.text = cfg.productLineCode.ifBlank { detectedLine.code }
+            domainCloudField.text = cfg.domainCloud.ifBlank { detectedLine.domainCloud }
+            domainField.text = cfg.domain.ifBlank { detectedLine.domain }
+            ymsConsoleUrlField.text = cfg.ymsConfig.ymsConsoleUrl.ifBlank {
+                bipSettings.effectiveYmsCloudOrigin().ifBlank { bipSettings.effectiveWorkbenchOrigin() }
+            }
+            ymsConsoleEnvField.text = cfg.ymsConfig.ymsConsoleEnv.ifBlank { bipSettings.state.envCode.ifBlank { "dev" } }
+            ymsTenantIdField.text = cfg.ymsConfig.ymsConsoleTenantId
+        } finally {
+            suppressPresetSync = false
         }
-        ymsConsoleEnvField.text = cfg.ymsConfig.ymsConsoleEnv.ifBlank { bipSettings.state.envCode.ifBlank { "dev" } }
-        ymsTenantIdField.text = cfg.ymsConfig.ymsConsoleTenantId
 
         refreshTableChecksFromConfig()
     }
 
     private fun saveFormToDiscYaml(discDir: Path): Path {
         val bipSettings = BipProjectSettings.getInstance(project)
+        val selectedLine = YprProductYamlModel.YprProductLinePreset.fromCode(
+            productLineCodeField.text.trim(),
+            fallbackFromDiscCode = productCodeField.text.trim()
+        )
         loadedConfig.code = productCodeField.text.trim()
         loadedConfig.name = productNameField.text.trim()
-        loadedConfig.showVersion = showVersionField.text.trim().ifBlank { "c.V3.R6_2407" }
-        loadedConfig.description = descriptionField.text.trim()
-        loadedConfig.productLineCode = productLineCodeField.text.trim()
+        loadedConfig.showVersion = showVersionField.text.trim()
+        loadedConfig.needMultilang = needMultilangCheck.isSelected
+        loadedConfig.description = descriptionField.text.trim().ifBlank { loadedConfig.name }
+        loadedConfig.productLineCode = productLineCodeField.text.trim().ifBlank { selectedLine.code }
+        loadedConfig.productLine = selectedLine.lineName
         loadedConfig.domainCloud = domainCloudField.text.trim()
+        if (loadedConfig.domainCloud == "udm-domain" && loadedConfig.domainCloudName.isBlank()) {
+            loadedConfig.domainCloudName = "客开领域"
+        }
         loadedConfig.domain = domainField.text.trim()
+        if (loadedConfig.domain == "udm" && loadedConfig.domainName.isBlank()) {
+            loadedConfig.domainName = "客开产品"
+        }
         loadedConfig.ymsConfig.ymsConsoleUrl = ymsConsoleUrlField.text.trim()
         loadedConfig.ymsConfig.ymsConsoleEnv = ymsConsoleEnvField.text.trim().ifBlank { "dev" }
         loadedConfig.ymsConfig.ymsConsoleTenantId = ymsTenantIdField.text.trim()
@@ -441,12 +561,25 @@ class YprDiscCenterDialog(private val project: Project) : DialogWrapper(project,
         if (loadedConfig.ymsConfig.ymsConsoleAccessSecret.isBlank()) {
             loadedConfig.ymsConfig.ymsConsoleAccessSecret = BipCredentialStore.getAccessSecret(project).trim()
         }
+        if (loadedConfig.ymsConfig.authenticationMethod.isBlank()) {
+            loadedConfig.ymsConfig.authenticationMethod = "AKAS"
+        }
 
         val selectedCodes = collectSelectedCodes()
         if (selectedCodes.isNotEmpty()) {
             YprProductYamlModel.mergeSelectedModulesIntoDependencies(loadedConfig, selectedCodes)
         }
         return YprProductYamlModel.saveDiscConfig(discDir, loadedConfig)
+    }
+
+    private fun ensureDiscStandardXml(discDir: Path): Path {
+        val selectedUnits = collectSelectedUnits()
+        val backendCodes = selectedUnits.filter { it.backendModule != null }.map { it.code }
+        val targetCodes = backendCodes
+            .ifEmpty { selectedUnits.map { it.code } }
+            .ifEmpty { loadedConfig.dependencies.map { it.code } }
+            .ifEmpty { listOf(productCodeField.text.trim().ifBlank { discDir.fileName.toString() }) }
+        return YprProductYamlModel.ensureStandardDeploymentXml(discDir, targetCodes)
     }
 
     private fun scanWorkspaceUnits() {

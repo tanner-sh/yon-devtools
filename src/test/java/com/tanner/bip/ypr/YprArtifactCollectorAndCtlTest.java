@@ -99,7 +99,8 @@ public class YprArtifactCollectorAndCtlTest {
                 null,
                 "",
                 "",
-                "EMERGENCY"
+                "EMERGENCY",
+                "c.5.0.2507"
         ));
         assertEquals(List.of("product", "--setting-path", settingsXml.toString()), productArgs);
 
@@ -108,18 +109,19 @@ public class YprArtifactCollectorAndCtlTest {
                 discDir,
                 settingsXml,
                 List.of("mod-be", "mod-fe"),
-                "SN-20260901",
+                "c-demo_c.6.0.2605.26080999.tar.gz",
                 "",
                 null,
                 "",
                 "",
-                "EMERGENCY"
+                "EMERGENCY",
+                "c.6.0.2605"
         ));
         assertEquals(
                 List.of(
                         "patch",
                         "--modules", "mod-be,mod-fe",
-                        "--baseline-product-serialNum", "SN-20260901",
+                        "--baseline-product-serialNum", "26080999",
                         "--patchUsage", "EMERGENCY",
                         "--setting-path", settingsXml.toString()
                 ),
@@ -133,11 +135,12 @@ public class YprArtifactCollectorAndCtlTest {
                 settingsXml,
                 List.of("mod-be"),
                 "SN-001",
-                "c.V3.R6",
+                "c.5.0.2507",
                 yprRepo,
                 "prod-code",
                 "prod-name",
-                "EMERGENCY"
+                "EMERGENCY",
+                "c.5.0.2507"
         ));
         assertTrue(appPatchArgs.contains("app-patch"));
         assertTrue(appPatchArgs.contains("--ypr-path"));

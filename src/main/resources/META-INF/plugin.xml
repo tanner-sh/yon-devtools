@@ -207,12 +207,11 @@
             <reference id="dev.application.client.create"/>
         </group>
 
-        <group description="UAP 开发辅助菜单"
+        <group description="UAP / NC6x / NCC 项目右键开发菜单"
                icon="/img/logo.svg"
-               id="dev.project.popup"
+               id="dev.classic.project.group"
                popup="true"
-               text="UAP Dev">
-            <add-to-group anchor="last" group-id="ProjectViewPopupMenu"/>
+               text="UAP / NCC">
             <reference id="dev.module.newcomponent"/>
             <reference id="dev.module.conver"/>
             <separator/>
@@ -222,17 +221,13 @@
             <separator/>
             <reference id="dev.patcher.export"/>
             <reference id="dev.debug"/>
-            <separator/>
-            <reference id="dev.bip.group"/>
         </group>
 
-        <group description="UAP 开发工具与环境配置"
+        <group description="UAP / NC6x / NCC 开发工具与环境配置"
                icon="/img/logo.svg"
-               id="dev.group"
+               id="dev.classic.group"
                popup="true"
-               text="UAP Dev">
-            <add-to-group anchor="first" group-id="ToolbarRunGroup"/>
-            <add-to-group anchor="last" group-id="ToolsMenu"/>
+               text="UAP / NCC">
             <reference id="dev.config"/>
             <reference id="dev.openuaphome"/>
             <reference id="dev.runsysconfig"/>
@@ -243,7 +238,26 @@
             <separator/>
             <reference id="dev.actionsearch"/>
             <reference id="dev.langsearch"/>
-            <separator/>
+        </group>
+
+        <group description="UAP 开发辅助菜单"
+               icon="/img/logo.svg"
+               id="dev.project.popup"
+               popup="true"
+               text="UAP Dev">
+            <add-to-group anchor="last" group-id="ProjectViewPopupMenu"/>
+            <reference id="dev.classic.project.group"/>
+            <reference id="dev.bip.group"/>
+        </group>
+
+        <group description="UAP 开发工具与环境配置"
+               icon="/img/logo.svg"
+               id="dev.group"
+               popup="true"
+               text="UAP Dev">
+            <add-to-group anchor="first" group-id="ToolbarRunGroup"/>
+            <add-to-group anchor="last" group-id="ToolsMenu"/>
+            <reference id="dev.classic.group"/>
             <reference id="dev.bip.group"/>
         </group>
     </actions>

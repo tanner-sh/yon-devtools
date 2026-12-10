@@ -38,7 +38,8 @@ object YprCtlMavenResolver {
         val localYprRepoPath: Path? = null,
         val productCode: String = "",
         val productName: String = "",
-        val patchUsage: String = "EMERGENCY"
+        val patchUsage: String = "EMERGENCY",
+        val showVersion: String = ""
     )
 
     @JvmStatic
@@ -109,7 +110,10 @@ object YprCtlMavenResolver {
 
             YprBuildMode.QP_PATCH -> {
                 val modulesArg = requireModulesCsv(request.modules)
-                val serial = request.baselineProductSerialNum.trim()
+                val serial = YprProductYamlModel.normalizeBaselineSerialNum(
+                    request.baselineProductSerialNum,
+                    request.showVersion
+                )
                 if (serial.isEmpty()) {
                     throw BusinessException("构建紧急 / QP 补丁包时必须填写基线产品序列号 (baseline-product-serialNum)")
                 }
@@ -150,9 +154,13 @@ object YprCtlMavenResolver {
                         add("--product-name")
                         add(request.productName.trim())
                     }
-                    if (request.baselineProductSerialNum.isNotBlank()) {
+                    val normalizedSerial = YprProductYamlModel.normalizeBaselineSerialNum(
+                        request.baselineProductSerialNum,
+                        request.showVersion
+                    )
+                    if (normalizedSerial.isNotEmpty()) {
                         add("--baseline-serialNum")
-                        add(request.baselineProductSerialNum.trim())
+                        add(normalizedSerial)
                     }
                     add("--patchUsage")
                     add(usage)
