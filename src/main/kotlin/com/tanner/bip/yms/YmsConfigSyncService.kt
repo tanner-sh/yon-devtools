@@ -44,8 +44,9 @@ object YmsConfigSyncService {
         localModules: List<YmsHomeDeployService.DeployedYmsModule>
     ): SyncSummary {
         val settings = BipProjectSettings.getInstance(project)
+        settings.hydrateFromVsCodeIfMissing(project)
         val state = settings.state
-        val ymsCloudOrigin = settings.effectiveYmsCloudOrigin()
+        val ymsCloudOrigin = settings.effectiveYmsCloudOrigin(project)
         if (ymsCloudOrigin.isBlank()) {
             throw BusinessException("请先在「Tools -> UAP Dev -> YonBIP 旗舰版」中配置工作台或 YMSCloud 地址")
         }
@@ -86,15 +87,15 @@ object YmsConfigSyncService {
         Files.writeString(mappingFile, PRETTY_GSON.toJson(patchedMapping), StandardCharsets.UTF_8)
         written.add(IP_NODE_MAPPING_FILE)
 
-        // 2. Pull YMS Console configuration JSONs
+        // 2. Pull YMS Console configuration JSONs (gateway route first, then direct confcenter / cookie fallback)
         if (localModules.isNotEmpty()) {
-            val configUrl = BipEndpointResolver.buildYmsConfigPullUrl(
+            val candidateUrls = BipEndpointResolver.buildYmsConfigPullCandidateUrls(
                 ymsCloudOrigin,
                 envCode,
                 localModules.map { it.name }
             )
             try {
-                val rawConfig = BipHttpClient.getWithAkSk(project, configUrl)
+                val rawConfig = fetchConsoleConfigWithFallbacks(project, candidateUrls, ymsCloudOrigin)
                 val filesMap = parseConsoleConfigResponse(rawConfig)
                 for ((fileName, jsonElement) in filesMap) {
                     Files.writeString(
@@ -125,7 +126,7 @@ object YmsConfigSyncService {
         YmsTrustStoreUtil.ensureYmsHomeCacerts(
             project = project,
             ymsHome = ymsHome,
-            httpsOrigins = listOf(settings.effectiveWorkbenchOrigin(), ymsCloudOrigin)
+            httpsOrigins = listOf(settings.effectiveWorkbenchOrigin(project), ymsCloudOrigin)
         )
 
         return SyncSummary(
@@ -265,6 +266,38 @@ object YmsConfigSyncService {
             FileEditorManager.getInstance(project).openFile(vf, true)
         }
         return target
+    }
+
+    private fun fetchConsoleConfigWithFallbacks(
+        project: Project,
+        candidateUrls: List<String>,
+        originUrl: String
+    ): String {
+        var lastError: Exception? = null
+        for (url in candidateUrls) {
+            try {
+                val body = BipHttpClient.getWithAkSk(project, url)
+                val trimmed = body.trimStart()
+                if (trimmed.startsWith("{")) {
+                    return body
+                }
+                lastError = BusinessException("接口返回非 JSON 响应: ${trimmed.take(120)}")
+            } catch (e: Exception) {
+                lastError = e
+            }
+        }
+        // Fallback to authenticated web session cookie if available
+        val firstUrl = candidateUrls.firstOrNull()
+        if (firstUrl != null) {
+            runCatching {
+                val resp = BipHttpClient.getBytesWithCookie(project, firstUrl, originUrl)
+                val text = resp.bodyAsUtf8().trimStart()
+                if (resp.statusCode in 200..299 && text.startsWith("{")) {
+                    return text
+                }
+            }
+        }
+        throw lastError ?: BusinessException("未能获取到有效的 YMS 配置中心响应")
     }
 
     private fun hasRequiredCachedConfigs(configDir: Path): Boolean =

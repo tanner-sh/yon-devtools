@@ -27,6 +27,8 @@ public class BipMavenSettingsServiceTest {
         Assert.assertTrue(xml.contains("<url>http://192.0.2.10/artifactory/repository</url>"));
         Assert.assertTrue(xml.contains("<updatePolicy>always</updatePolicy>"));
         Assert.assertTrue(xml.contains("<activeProfile>jfrog</activeProfile>"));
+        Assert.assertTrue(xml.contains("<id>maven-default-http-blocker</id>"));
+        Assert.assertTrue(xml.contains("<blocked>false</blocked>"));
         Assert.assertFalse(xml.contains("<username>"));
     }
 
@@ -96,6 +98,7 @@ public class BipMavenSettingsServiceTest {
         String clonedContent = Files.readString(yoncodeTarget, StandardCharsets.UTF_8);
         Assert.assertFalse(clonedContent.contains("<localRepository>"));
         Assert.assertTrue(clonedContent.contains("http://192.0.2.10/artifactory/repository/"));
+        Assert.assertTrue(clonedContent.contains("<id>maven-default-http-blocker</id>"));
         // Original git-tracked settings.xml must remain untouched
         Assert.assertEquals(foreignXml, Files.readString(rootSettings, StandardCharsets.UTF_8));
 

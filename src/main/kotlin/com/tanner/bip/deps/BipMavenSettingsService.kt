@@ -23,6 +23,8 @@ object BipMavenSettingsService {
 
     private val LOCAL_REPO_TAG_REGEX = Regex("<localRepository>\\s*([^<]+?)\\s*</localRepository>", RegexOption.DOT_MATCHES_ALL)
     private val REPO_URL_TAG_REGEX = Regex("<url>\\s*(https?://[^<]+?)\\s*</url>", RegexOption.IGNORE_CASE)
+    private val HTTP_REPO_URL_TAG_REGEX = Regex("<url>\\s*http://(?!0\\.0\\.0\\.0)[^<]+?\\s*</url>", RegexOption.IGNORE_CASE)
+    private const val HTTP_BLOCKER_MIRROR_ID: String = "maven-default-http-blocker"
 
     private val IGNORED_POM_SCAN_DIRS = setOf(
         ".git",
@@ -117,6 +119,7 @@ object BipMavenSettingsService {
                     if (currentlyBound == rootSettings) {
                         prepareUsableRootSettingsXml(rootSettings, yoncodeSettings).effectiveSettingsPath
                     } else {
+                        upgradeHttpBlockerMirrorInPlace(currentlyBound)
                         currentlyBound
                     }
                 }
@@ -167,8 +170,9 @@ object BipMavenSettingsService {
 
     /**
      * Checks whether `rootSettings` contains a hardcoded `<localRepository>` from another colleague's machine
-     * (e.g. `/Users/zy/...` on macOS or `D:\...` on Unix). If unreachable/unwritable, clones `rootSettings`
-     * into `.yoncode/settings.xml` with `<localRepository>` stripped so git-tracked `settings.xml` is untouched.
+     * (e.g. `/Users/zy/...` on macOS or `D:\...` on Unix), OR declares plain `http://` repositories without
+     * overriding Maven 3.8.1+/3.9+'s `maven-default-http-blocker`. Clones a sanitized copy into
+     * `.yoncode/settings.xml` so git-tracked `settings.xml` remains untouched.
      */
     @JvmStatic
     fun prepareUsableRootSettingsXml(
@@ -176,16 +180,59 @@ object BipMavenSettingsService {
         yoncodeFallbackTarget: Path
     ): SanitizedRootSettings {
         val rawXml = Files.readString(rootSettings, StandardCharsets.UTF_8)
-        val localRepoMatch = LOCAL_REPO_TAG_REGEX.find(rawXml) ?: return SanitizedRootSettings(rootSettings, null)
-        val declaredRepo = localRepoMatch.groupValues[1].trim()
-        if (isLocalRepositoryPathUsable(declaredRepo)) {
+        val localRepoMatch = LOCAL_REPO_TAG_REGEX.find(rawXml)
+        val declaredRepo = localRepoMatch?.groupValues?.get(1)?.trim()
+        val invalidLocalRepo = declaredRepo != null && !isLocalRepositoryPathUsable(declaredRepo)
+        val needsHttpUnblock = requiresHttpBlockerOverride(rawXml)
+
+        if (!invalidLocalRepo && !needsHttpUnblock) {
             return SanitizedRootSettings(rootSettings, null)
         }
 
-        val sanitizedXml = rawXml.replace(LOCAL_REPO_TAG_REGEX, "")
+        var sanitizedXml = if (invalidLocalRepo) rawXml.replace(LOCAL_REPO_TAG_REGEX, "") else rawXml
+        if (needsHttpUnblock) {
+            sanitizedXml = injectHttpBlockerMirrorOverride(sanitizedXml)
+        }
         Files.createDirectories(yoncodeFallbackTarget.parent)
         Files.writeString(yoncodeFallbackTarget, sanitizedXml, StandardCharsets.UTF_8)
-        return SanitizedRootSettings(yoncodeFallbackTarget, declaredRepo)
+        return SanitizedRootSettings(yoncodeFallbackTarget, if (invalidLocalRepo) declaredRepo else null)
+    }
+
+    internal fun requiresHttpBlockerOverride(xmlContent: String): Boolean {
+        return HTTP_REPO_URL_TAG_REGEX.containsMatchIn(xmlContent) &&
+            !xmlContent.contains(HTTP_BLOCKER_MIRROR_ID)
+    }
+
+    internal fun injectHttpBlockerMirrorOverride(xmlContent: String): String {
+        if (!requiresHttpBlockerOverride(xmlContent)) {
+            return xmlContent
+        }
+        val mirrorEntry = """
+        <mirror>
+            <id>$HTTP_BLOCKER_MIRROR_ID</id>
+            <mirrorOf>external:dont-block-http</mirrorOf>
+            <name>Allow HTTP private cloud repositories</name>
+            <url>http://0.0.0.0/</url>
+            <blocked>false</blocked>
+        </mirror>
+        """.trimIndent().prependIndent("        ")
+
+        return if (xmlContent.contains("</mirrors>")) {
+            xmlContent.replaceFirst("</mirrors>", "$mirrorEntry\n    </mirrors>")
+        } else if (xmlContent.contains("</settings>")) {
+            val block = "    <mirrors>\n$mirrorEntry\n    </mirrors>\n</settings>"
+            xmlContent.replaceFirst("</settings>", block)
+        } else {
+            xmlContent
+        }
+    }
+
+    private fun upgradeHttpBlockerMirrorInPlace(settingsFile: Path) {
+        if (!settingsFile.isRegularFile()) return
+        val raw = runCatching { Files.readString(settingsFile, StandardCharsets.UTF_8) }.getOrNull() ?: return
+        if (requiresHttpBlockerOverride(raw)) {
+            Files.writeString(settingsFile, injectHttpBlockerMirrorOverride(raw), StandardCharsets.UTF_8)
+        }
     }
 
     @JvmStatic
@@ -258,6 +305,8 @@ object BipMavenSettingsService {
             )
             Files.createDirectories(targetPath.parent)
             Files.writeString(targetPath, xml, StandardCharsets.UTF_8)
+        } else {
+            upgradeHttpBlockerMirrorInPlace(targetPath)
         }
         return targetPath
     }
@@ -337,6 +386,17 @@ object BipMavenSettingsService {
             appendLine("            </configuration>")
             appendLine("        </server>")
             appendLine("    </servers>")
+            if (normalizedDomain.startsWith("http://", ignoreCase = true)) {
+                appendLine("    <mirrors>")
+                appendLine("        <mirror>")
+                appendLine("            <id>$HTTP_BLOCKER_MIRROR_ID</id>")
+                appendLine("            <mirrorOf>external:dont-block-http</mirrorOf>")
+                appendLine("            <name>Allow HTTP private cloud repositories</name>")
+                appendLine("            <url>http://0.0.0.0/</url>")
+                appendLine("            <blocked>false</blocked>")
+                appendLine("        </mirror>")
+                appendLine("    </mirrors>")
+            }
             appendLine("</settings>")
         }
     }

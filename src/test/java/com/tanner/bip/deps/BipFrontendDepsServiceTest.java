@@ -1,5 +1,6 @@
 package com.tanner.bip.deps;
 
+import com.tanner.bip.yms.action.StartBipFrontendDevAction;
 import org.junit.Assert;
 import org.junit.Rule;
 import org.junit.Test;
@@ -94,5 +95,75 @@ public class BipFrontendDepsServiceTest {
         Assert.assertTrue("fnm XDG v26 bin dir should be discovered", idx26 >= 0);
         Assert.assertTrue("v26.14.0 should rank ahead of v20.11.1", idx26 < idx20);
         Assert.assertTrue("v20.11.1 should rank ahead of v9.11.2", idx20 < idx9);
+    }
+
+    @Test
+    public void distinguishesModuleCodeFromDomainKeyFiltersBannerScriptsAndPrefersDebugForMdf() throws Exception {
+        Path root = temp.newFolder("fe-multi").toPath();
+
+        // MDF project where package.json name == domainKey == BE code, while module.xml has distinct `-fe` code
+        Path mdfDir = Files.createDirectories(root.resolve("i-fi-demo-fe"));
+        Files.writeString(
+                mdfDir.resolve("package.json"),
+                """
+                {
+                  "name": "i-fi-demo",
+                  "domainKey": "i-fi-demo",
+                  "scripts": {
+                    "_debug-s_": ">>> debug start >>>",
+                    "debug": "concurrently debug:extend debug:server",
+                    "start": "node server.js",
+                    "build": "npm run build:server && npm run build:extend"
+                  },
+                  "dependencies": { "@mdf/create-app": "15.7" }
+                }
+                """,
+                StandardCharsets.UTF_8
+        );
+        Files.writeString(
+                mdfDir.resolve("module.xml"),
+                "<module name=\"i-fi-demo-fe\" description=\"FE\"><nginx_mode>mdf</nginx_mode></module>",
+                StandardCharsets.UTF_8
+        );
+
+        // YNF project using yds-scripts and nginx_mode=ucf
+        Path ynfDir = Files.createDirectories(root.resolve("ynf-i-fi-demo"));
+        Files.writeString(
+                ynfDir.resolve("package.json"),
+                """
+                {
+                  "name": "ynf-i-fi-demo",
+                  "scripts": { "start": "yds-scripts start", "build": "yds-scripts build" },
+                  "devDependencies": { "yds-scripts": "latest" }
+                }
+                """,
+                StandardCharsets.UTF_8
+        );
+        Files.writeString(
+                ynfDir.resolve("module.xml"),
+                "<module name=\"ynf-i-fi-demo\"><nginx_mode>ucf</nginx_mode></module>",
+                StandardCharsets.UTF_8
+        );
+
+        List<BipFrontendProjectScanner.FeProjectInfo> projects = BipFrontendProjectScanner.scanWorkspace(root, 4);
+        Assert.assertEquals(2, projects.size());
+
+        BipFrontendProjectScanner.FeProjectInfo mdf = projects.stream()
+                .filter(p -> p.getModuleCode().equals("i-fi-demo-fe"))
+                .findFirst()
+                .orElseThrow();
+        Assert.assertEquals("i-fi-demo", mdf.getDomainKey());
+        Assert.assertEquals(BipFrontendProjectScanner.FeFramework.MDF, mdf.getFramework());
+        Assert.assertFalse(mdf.getScripts().contains("_debug-s_"));
+        Assert.assertEquals(
+                "debug",
+                StartBipFrontendDevAction.Companion.pickDefaultDevScript$uap_dev(mdf.getScripts(), mdf.getFramework())
+        );
+
+        BipFrontendProjectScanner.FeProjectInfo ynf = projects.stream()
+                .filter(p -> p.getModuleCode().equals("ynf-i-fi-demo"))
+                .findFirst()
+                .orElseThrow();
+        Assert.assertEquals(BipFrontendProjectScanner.FeFramework.YNF, ynf.getFramework());
     }
 }

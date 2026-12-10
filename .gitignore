@@ -1,6 +1,7 @@
 .gradle
 .gradle-user-home/
 .intellijPlatform/
+.kotlin/
 build/
 !gradle/wrapper/gradle-wrapper.jar
 !**/src/main/**/build/

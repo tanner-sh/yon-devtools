@@ -11,8 +11,25 @@ object BipCredentialStore {
     private const val SUBSYSTEM = "uap-dev.yonbip"
 
     @JvmStatic
-    fun getAccessSecret(project: Project): String =
-        PasswordSafe.instance.getPassword(attributes(project, "accessSecret")).orEmpty()
+    fun getAccessSecret(project: Project): String {
+        val stored = PasswordSafe.instance.getPassword(attributes(project, "accessSecret")).orEmpty()
+        if (stored.isNotBlank()) {
+            return stored
+        }
+        val vsConfig = BipProjectSettings.readVsCodeYdsConfig(project) ?: return ""
+        if (vsConfig.accessSecret.isBlank()) {
+            return ""
+        }
+        val state = BipProjectSettings.getInstance(project).state
+        if (state.accessKey.isBlank() || state.accessKey.trim() == vsConfig.accessKey) {
+            if (state.accessKey.isBlank() && vsConfig.accessKey.isNotBlank()) {
+                state.accessKey = vsConfig.accessKey
+            }
+            setAccessSecret(project, vsConfig.accessKey, vsConfig.accessSecret)
+            return vsConfig.accessSecret
+        }
+        return ""
+    }
 
     @JvmStatic
     fun setAccessSecret(project: Project, accessKey: String, accessSecret: String) {

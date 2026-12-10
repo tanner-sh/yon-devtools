@@ -126,4 +126,71 @@ public class YprProductYamlModelTest {
         assertEquals("c.5.0.2507", guessed.getShowVersion());
         assertFalse(guessed.getNeedMultilang());
     }
+
+    @Test
+    public void migratesLegacyDiskApplicationPropertiesAndRendersV1CompatibleProperties() throws Exception {
+        Path ws = tempFolder.newFolder("legacy_disk_ws").toPath();
+        Files.createDirectories(ws.resolve("disk/setup/deploy"));
+        Files.writeString(
+                ws.resolve("disk/application.properties"),
+                """
+                yms.console.url=http://192.0.2.10/confcenter/
+                yms.console.env=dev
+                yms.console.accessKey=ak-demo
+                yms.console.accessSecret=sk-demo
+                productLine=c
+                productLineName=客开产品
+                domain=udm-domain
+                domainName=客开领域
+                subDomain=udm
+                subDomainName=客开产品
+                productName=i-fi-demo
+                productCode=i-fi-demo
+                address=/
+                majorVersion=V3
+                version=R6_2407
+                innerCode=0403062407
+                description=测试盘
+                """,
+                StandardCharsets.UTF_8
+        );
+        Files.writeString(
+                ws.resolve("disk/setup/deploy/standard.xml"),
+                """
+                <?xml version="1.0" encoding="UTF-8"?>
+                <deployments>
+                  <deployment name="i-fi-demo" description="i-fi-demo">
+                    <baseImage>java:jdk21-alpine</baseImage>
+                    <cmd>/app/bin/server run</cmd>
+                    <modules><module name="i-fi-demo" description="i-fi-demo"/></modules>
+                  </deployment>
+                </deployments>
+                """,
+                StandardCharsets.UTF_8
+        );
+
+        Path discDir = YprProductYamlModel.ensureDiscLayout(ws, "i-fi-demo", null);
+        YprProductYamlModel.YprProductConfig cfg = YprProductYamlModel.loadDiscConfig(discDir);
+        assertEquals("i-fi-demo", cfg.getCode());
+        assertEquals("c.V3.R6_2407", cfg.getShowVersion());
+        assertEquals("c", cfg.getProductLineCode());
+        assertEquals("客开产品", cfg.getProductLine());
+        assertEquals("udm-domain", cfg.getDomainCloud());
+        assertEquals("udm", cfg.getDomain());
+        assertNull(YprProductYamlModel.validateVersionAndProductLine(cfg.getShowVersion(), cfg.getProductLineCode()));
+
+        // Verify disk/setup/deploy/standard.xml was copied with jdk21-alpine preserved
+        String stdXml = Files.readString(discDir.resolve("setup/deploy/standard.xml"), StandardCharsets.UTF_8);
+        assertTrue(stdXml.contains("java:jdk21-alpine"));
+
+        // Verify dual application.properties generation with yms.config.path when setup/yms.json exists
+        Path ymsJson = discDir.resolve("setup/yms.json");
+        Files.writeString(ymsJson, "{}", StandardCharsets.UTF_8);
+        YprProductYamlModel.saveDiscConfig(discDir, cfg);
+        String renderedProps = Files.readString(discDir.resolve("application.properties"), StandardCharsets.UTF_8);
+        assertTrue(renderedProps.contains("yms.config.path="));
+        assertTrue(renderedProps.contains("majorVersion=V3"));
+        assertTrue(renderedProps.contains("version=R6_2407"));
+        assertTrue(renderedProps.contains("innerCode=0403062407"));
+    }
 }

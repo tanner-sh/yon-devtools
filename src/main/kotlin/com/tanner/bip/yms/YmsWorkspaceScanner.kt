@@ -115,7 +115,9 @@ object YmsWorkspaceScanner {
 
         if (isYmsMicroservice) {
             val parsedModuleInfo = moduleXml?.let { parseModuleXmlFile(it) }
-            val modName = parsedModuleInfo?.first?.takeIf { it.isNotBlank() } ?: artifactId
+                ?: parseYmsPluginConfigurationFromPom(root)
+            val fallbackName = extractBuildFinalName(root).ifBlank { artifactId.removeSuffix("-bootstrap") }
+            val modName = parsedModuleInfo?.first?.takeIf { it.isNotBlank() } ?: fallbackName.ifBlank { artifactId }
             val ctxPath = parsedModuleInfo?.second?.takeIf { it.isNotBlank() } ?: "/$modName"
             val topParent = findTopmostPomParent(workspaceRoot, dir)
             microservices.add(
@@ -179,6 +181,65 @@ object YmsWorkspaceScanner {
         } catch (_: Exception) {
             null
         }
+    }
+
+    @JvmStatic
+    fun parseYmsPluginConfigurationFromPomXml(pomXmlContent: String): Pair<String, String>? {
+        val doc = parseXmlSafely(pomXmlContent) ?: return null
+        val root = doc.documentElement ?: return null
+        return parseYmsPluginConfigurationFromPom(root)
+    }
+
+    internal fun parseYmsPluginConfigurationFromPom(root: org.w3c.dom.Element): Pair<String, String>? {
+        val buildEl = directChildElement(root, "build") ?: return null
+        val pluginsContainers = listOfNotNull(
+            directChildElement(buildEl, "plugins"),
+            directChildElement(buildEl, "pluginManagement")?.let { directChildElement(it, "plugins") }
+        )
+        for (pluginsEl in pluginsContainers) {
+            val children = pluginsEl.childNodes
+            for (i in 0 until children.length) {
+                val pluginEl = children.item(i) as? org.w3c.dom.Element ?: continue
+                if (pluginEl.tagName != "plugin") continue
+                val pluginArtifactId = directChildText(pluginEl, "artifactId")
+                if (pluginArtifactId != "yms-module-simplify-maven-plugin" &&
+                    pluginArtifactId != "yms-module-maven-plugin"
+                ) {
+                    continue
+                }
+                val configEl = directChildElement(pluginEl, "configuration") ?: continue
+                val modName = directChildText(configEl, "moduleName")
+                val rawCtx = directChildText(configEl, "contextPath")
+                if (modName.isNotEmpty() || rawCtx.isNotEmpty()) {
+                    val effectiveName = modName.ifBlank { extractBuildFinalName(root) }
+                    val effectiveCtx = when {
+                        rawCtx.isNotEmpty() -> if (rawCtx.startsWith("/")) rawCtx else "/$rawCtx"
+                        effectiveName.isNotEmpty() -> "/$effectiveName"
+                        else -> "/"
+                    }
+                    if (effectiveName.isNotEmpty()) {
+                        return effectiveName to effectiveCtx
+                    }
+                }
+            }
+        }
+        return null
+    }
+
+    private fun extractBuildFinalName(root: org.w3c.dom.Element): String {
+        val buildEl = directChildElement(root, "build") ?: return ""
+        return directChildText(buildEl, "finalName")
+    }
+
+    private fun directChildElement(parent: org.w3c.dom.Element, tagName: String): org.w3c.dom.Element? {
+        val nodes = parent.childNodes
+        for (i in 0 until nodes.length) {
+            val node = nodes.item(i)
+            if (node is org.w3c.dom.Element && node.tagName == tagName) {
+                return node
+            }
+        }
+        return null
     }
 
     private fun directChildText(parent: org.w3c.dom.Element, tagName: String): String {

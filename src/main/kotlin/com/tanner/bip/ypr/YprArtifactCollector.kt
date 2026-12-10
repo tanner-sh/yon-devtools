@@ -4,6 +4,8 @@ import com.intellij.execution.configurations.GeneralCommandLine
 import com.intellij.openapi.progress.ProgressIndicator
 import com.intellij.openapi.project.Project
 import com.tanner.base.BusinessException
+import com.tanner.bip.client.BipEndpointResolver
+import com.tanner.bip.client.BipHttpClient
 import com.tanner.bip.config.BipProjectSettings
 import com.tanner.bip.deps.BipFrontendDepsService
 import com.tanner.bip.deps.BipFrontendProjectScanner
@@ -54,9 +56,19 @@ object YprArtifactCollector {
         // Sync root/module database scripts if present
         val scriptCandidates = linkedSetOf<Path>()
         scriptCandidates.add(workspaceRoot.resolve("scripts/db"))
-        backendModules.forEach {
-            scriptCandidates.add(it.rootParentPomDir.resolve("scripts/db"))
-            scriptCandidates.add(it.moduleDir.resolve("scripts/db"))
+        scriptCandidates.add(workspaceRoot.resolve("sql"))
+        backendModules.forEach { ms ->
+            scriptCandidates.add(ms.rootParentPomDir.resolve("scripts/db"))
+            scriptCandidates.add(ms.moduleDir.resolve("scripts/db"))
+            // Also stage per-module DB scripts under package/<moduleName>/db/<moduleName>/ (official YPR layout)
+            val moduleScriptsDir = listOf(
+                ms.moduleDir.resolve("scripts"),
+                ms.rootParentPomDir.resolve("scripts")
+            ).firstOrNull { it.resolve("db/DBDescribe.xml").isRegularFile() || it.resolve("DBDescribe.xml").isRegularFile() }
+            if (moduleScriptsDir != null) {
+                val targetModDb = discDirectory.resolve("package").resolve(ms.moduleName).resolve("db").resolve(ms.moduleName)
+                syncDatabaseScripts(moduleScriptsDir, targetModDb)
+            }
         }
         for (dbDir in scriptCandidates) {
             if (dbDir.isDirectory()) {
@@ -64,8 +76,47 @@ object YprArtifactCollector {
             }
         }
 
+        // Pre-fetch YMS config JSON into setup/yms.json so v1 iuap-ypr-ctl works against V5/V6 confcenter v2
+        val backendNames = backendModules.map { it.moduleName }.distinct()
+        prefetchDiscYmsJson(project, discDirectory, backendNames, indicator)
+
         purgeDsStoreFiles(discDirectory.resolve("package"))
         purgeDsStoreFiles(discDirectory.resolve("scripts"))
+    }
+
+    /**
+     * Pre-fetches the merged YMS config center JSON (`yonbip_config.json`, `yms_middleware.json`, `module_config.json`)
+     * into `<discDirectory>/setup/yms.json` and updates `application.properties` with `yms.config.path=...`.
+     * Best-effort: never aborts offline builds if the server is unreachable.
+     */
+    @JvmStatic
+    fun prefetchDiscYmsJson(
+        project: Project,
+        discDirectory: Path,
+        backendModuleNames: List<String>,
+        indicator: ProgressIndicator? = null
+    ): Path? {
+        if (backendModuleNames.isEmpty()) return null
+        val settings = BipProjectSettings.getInstance(project)
+        if (!settings.isPlatformConfigured(project)) return null
+        val origin = settings.effectiveYmsCloudOrigin(project)
+        val envCode = settings.state.envCode.ifBlank { "dev" }
+        val candidates = BipEndpointResolver.buildYmsConfigPullCandidateUrls(origin, envCode, backendModuleNames)
+
+        indicator?.text = "正在拉取平台 YMS 出盘配置 (setup/yms.json)…"
+        for (url in candidates) {
+            val raw = runCatching { BipHttpClient.getWithAkSk(project, url) }.getOrNull()
+            if (raw != null && raw.trimStart().startsWith("{") && !raw.contains("\"error_message\"")) {
+                val ymsJsonPath = discDirectory.resolve(YprProductYamlModel.LOCAL_YMS_JSON_REL)
+                Files.createDirectories(ymsJsonPath.parent)
+                Files.writeString(ymsJsonPath, raw, StandardCharsets.UTF_8)
+                // Re-sync application.properties so yms.config.path points to setup/yms.json
+                val cfg = YprProductYamlModel.loadDiscConfig(discDirectory)
+                YprProductYamlModel.saveDiscConfig(discDirectory, cfg)
+                return ymsJsonPath
+            }
+        }
+        return null
     }
 
     @JvmStatic
@@ -131,7 +182,8 @@ object YprArtifactCollector {
     ) {
         val registryUrl = BipProjectSettings.getInstance(project).effectiveNpmRegistryUrl(project)
         for ((index, fe) in frontendProjects.withIndex()) {
-            indicator?.text = "正在构建前端工程 (${index + 1}/${frontendProjects.size}): ${fe.name}…"
+            val fePkgCode = fe.moduleCode.ifBlank { fe.name }
+            indicator?.text = "正在构建前端工程 (${index + 1}/${frontendProjects.size}): $fePkgCode…"
             BipFrontendDepsService.upsertProjectNpmrc(fe.directory, registryUrl)
 
             val buildCmd = when {
@@ -141,10 +193,10 @@ object YprArtifactCollector {
                     project = project
                 )
                 fe.directory.resolve("build.js").isRegularFile() -> buildNodeBuildJsCommandLine(project, fe.directory)
-                else -> throw BusinessException("前端工程 ${fe.name} 未定义 npm build 脚本且不存在 build.js")
+                else -> throw BusinessException("前端工程 $fePkgCode 未定义 npm build 脚本且不存在 build.js")
             }
-            runProcessOrThrow("构建前端工程 ${fe.name}", buildCmd, indicator)
-            packageFrontendBuildOutput(fe.directory, fe.domainKey.ifBlank { fe.name }, discDirectory)
+            runProcessOrThrow("构建前端工程 $fePkgCode", buildCmd, indicator)
+            packageFrontendBuildOutput(fe.directory, fePkgCode, discDirectory, fe.domainKey)
         }
     }
 
@@ -160,22 +212,27 @@ object YprArtifactCollector {
     }
 
     @JvmStatic
+    @JvmOverloads
     @Throws(BusinessException::class)
     fun packageFrontendBuildOutput(
         feDirectory: Path,
         appCode: String,
-        discDirectory: Path
+        discDirectory: Path,
+        domainKey: String = ""
     ): Path {
         val cleanCode = appCode.trim()
         if (cleanCode.isEmpty()) {
             throw BusinessException("前端应用编码不能为空")
         }
-        val outputBuildDir = locateFrontendDistDir(feDirectory, cleanCode)
+        val outputBuildDir = locateFrontendDistDir(feDirectory)
             ?: throw BusinessException("未在前端工程 $feDirectory 下找到构建输出目录 (dist / build / yonyoucloud-buildproduct)")
 
         val targetAppDir = discDirectory.resolve("package").resolve(cleanCode)
         Files.createDirectories(targetAppDir)
         val zipPath = targetAppDir.resolve("$cleanCode.zip")
+
+        val isYonyouBuildProduct = outputBuildDir.fileName?.toString() == "yonyoucloud-buildproduct"
+        val effectiveDomain = domainKey.trim().ifEmpty { cleanCode.removeSuffix("-fe") }
 
         ZipOutputStream(Files.newOutputStream(zipPath), StandardCharsets.UTF_8).use { zos ->
             val addedEntries = HashSet<String>()
@@ -196,17 +253,18 @@ object YprArtifactCollector {
                 }
             })
 
-            // 2. Ensure package.json at root if not already inside outputBuildDir
+            // 2. Ensure package.json at root if not a yonyoucloud-buildproduct bundle
             val pkgJson = feDirectory.resolve("package.json")
-            if (pkgJson.isRegularFile() && addedEntries.add("package.json")) {
+            if (!isYonyouBuildProduct && pkgJson.isRegularFile() && addedEntries.add("package.json")) {
                 zos.putNextEntry(ZipEntry("package.json"))
                 Files.copy(pkgJson, zos)
                 zos.closeEntry()
             }
 
-            // 3. Ensure module.xml at root
+            // 3. Ensure module.xml at root (required by both v1 and v2 YPR ctl extractors)
             val existingModuleXml = listOf(
                 outputBuildDir.resolve("module.xml"),
+                outputBuildDir.resolve(effectiveDomain).resolve("module.xml"),
                 feDirectory.resolve("module.xml"),
                 feDirectory.resolve("yonyoucloud-buildproduct/module.xml")
             ).firstOrNull { it.isRegularFile() }
@@ -280,9 +338,10 @@ object YprArtifactCollector {
         }
     }
 
-    private fun locateFrontendDistDir(feDir: Path, appCode: String): Path? {
+    private fun locateFrontendDistDir(feDir: Path): Path? {
+        // Note: yonyoucloud-buildproduct (created by MDF build.js / ynpm-tool) must be zipped as root
+        // so its internal `<domainKey>/module.xml` and `<domainKey>/version/private_version.json` layout is preserved.
         val candidates = listOf(
-            feDir.resolve("yonyoucloud-buildproduct").resolve(appCode),
             feDir.resolve("yonyoucloud-buildproduct"),
             feDir.resolve("dist"),
             feDir.resolve("build")

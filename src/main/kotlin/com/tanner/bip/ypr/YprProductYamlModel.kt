@@ -11,6 +11,7 @@ import java.io.StringWriter
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.nio.file.Path
+import java.nio.file.StandardCopyOption
 import java.util.Properties
 import javax.xml.parsers.DocumentBuilderFactory
 import javax.xml.transform.OutputKeys
@@ -30,8 +31,11 @@ object YprProductYamlModel {
     const val DISKS_ROOT_DIR_NAME: String = "disks"
     const val PRODUCT_YAML_FILE_NAME: String = "product.yaml"
     const val LEGACY_PROPERTIES_FILE_NAME: String = "product.properties"
+    const val LEGACY_APP_PROPERTIES_FILE_NAME: String = "application.properties"
     const val LEGACY_DISK_APP_PROPERTIES_REL: String = "disk/application.properties"
+    const val LEGACY_DISK_STANDARD_XML_REL: String = "disk/setup/deploy/standard.xml"
     const val STANDARD_DEPLOY_XML_REL: String = "setup/deploy/standard.xml"
+    const val LOCAL_YMS_JSON_REL: String = "setup/yms.json"
 
     private val OLD_VERSION_MARKERS = listOf(
         "R2_2302", "R1_2212", "R5_2312", "R1_2211",
@@ -370,15 +374,49 @@ object YprProductYamlModel {
             keys.firstNotNullOfOrNull { k -> props.getProperty(k)?.trim()?.takeIf { it.isNotEmpty() } }.orEmpty()
 
         val code = prop("code", "productCode", "product.code")
-        val linePreset = YprProductLinePreset.fromCode(
-            prop("productLineCode", "product.productLineCode"),
-            fallbackFromDiscCode = code
-        )
+        // In disk/application.properties, `productLine=c` is the 1-char code and `productLineName=客开产品` is the display name!
+        val rawProductLine = prop("productLine")
+        val explicitLineCode = prop("productLineCode", "product.productLineCode").ifBlank {
+            rawProductLine.takeIf { it.lowercase() in setOf("c", "p", "i") }.orEmpty()
+        }
+        val linePreset = YprProductLinePreset.fromCode(explicitLineCode, fallbackFromDiscCode = code)
+
+        val majorVer = prop("majorVersion", "product.majorVersion")
         val rawVer = prop("showVersion", "product.showVersion", "version")
         val normalizedVer = when {
             rawVer.isBlank() -> "${linePreset.code}.5.0.2507"
             rawVer.startsWith("YonBIP2") || rawVer.count { it == '.' } >= 2 -> rawVer
+            majorVer.isNotBlank() -> "${linePreset.code}.$majorVer.$rawVer"
             else -> "${linePreset.code}.$rawVer"
+        }
+
+        val hasSubDomainFormat = prop("subDomain", "subDomainName", "productLineName").isNotBlank()
+        val resolvedProductLineName = if (hasSubDomainFormat) {
+            prop("productLineName").ifBlank { linePreset.lineName }
+        } else {
+            prop("productLineName", "productLine", "product.productLine")
+                .takeIf { it.lowercase() !in setOf("c", "p", "i") }
+                ?: linePreset.lineName
+        }
+        val resolvedDomainCloud = if (hasSubDomainFormat) {
+            prop("domainCloud", "domain").ifBlank { linePreset.domainCloud }
+        } else {
+            prop("domainCloud", "product.domainCloud").ifBlank { linePreset.domainCloud }
+        }
+        val resolvedDomainCloudName = if (hasSubDomainFormat) {
+            prop("domainCloudName", "domainName").ifBlank { linePreset.domainCloudName }
+        } else {
+            prop("domainCloudName", "product.domainCloudName").ifBlank { linePreset.domainCloudName }
+        }
+        val resolvedDomain = if (hasSubDomainFormat) {
+            prop("subDomain").ifBlank { linePreset.domain }
+        } else {
+            prop("domain", "product.domain", "subDomain").ifBlank { linePreset.domain }
+        }
+        val resolvedDomainName = if (hasSubDomainFormat) {
+            prop("subDomainName").ifBlank { linePreset.domainName }
+        } else {
+            prop("domainName", "product.domainName", "subDomainName").ifBlank { linePreset.domainName }
         }
 
         val moduleCodes = prop("dependencies", "modules", "product.modules")
@@ -392,11 +430,11 @@ object YprProductYamlModel {
                 name = prop("module.$mod.name").ifBlank { mod },
                 type = prop("module.$mod.type").ifBlank { "APPLICATION" },
                 productLine = linePreset.code,
-                productLineName = linePreset.lineName,
-                domain = linePreset.domainCloud,
-                domainName = linePreset.domainCloudName,
-                subDomain = linePreset.domain,
-                subDomainName = linePreset.domainName,
+                productLineName = resolvedProductLineName,
+                domain = resolvedDomainCloud,
+                domainName = resolvedDomainCloudName,
+                subDomain = resolvedDomain,
+                subDomainName = resolvedDomainName,
                 orderBy = idx,
                 installFlag = true
             )
@@ -408,11 +446,11 @@ object YprProductYamlModel {
             description = prop("description", "product.description"),
             showVersion = normalizedVer,
             productLineCode = linePreset.code,
-            productLine = prop("productLine", "product.productLine").ifBlank { linePreset.lineName },
-            domainCloud = prop("domainCloud", "product.domainCloud").ifBlank { linePreset.domainCloud },
-            domainCloudName = prop("domainCloudName", "product.domainCloudName").ifBlank { linePreset.domainCloudName },
-            domain = prop("domain", "product.domain").ifBlank { linePreset.domain },
-            domainName = prop("domainName", "product.domainName").ifBlank { linePreset.domainName },
+            productLine = resolvedProductLineName,
+            domainCloud = resolvedDomainCloud,
+            domainCloudName = resolvedDomainCloudName,
+            domain = resolvedDomain,
+            domainName = resolvedDomainName,
             address = prop("address", "product.address").ifBlank { "/" },
             needMultilang = isAfter2605(normalizedVer),
             ymsConfig = YprYmsConfig(
@@ -427,14 +465,85 @@ object YprProductYamlModel {
     }
 
     /**
+     * Renders `application.properties` compatible with `com.yonyou.iuap:iuap-ypr-ctl:1.0-SNAPSHOT`
+     * alongside `product.yaml` (`iuap-ypr-ctl-v2`), so both v1 and v2 YPR engines run seamlessly.
+     */
+    @JvmStatic
+    @JvmOverloads
+    fun toLegacyApplicationProperties(config: YprProductConfig, localYmsJsonPath: Path? = null): String {
+        val lineCode = config.productLineCode.trim().ifEmpty { "c" }
+        val linePreset = YprProductLinePreset.fromCode(lineCode, config.code)
+        val (majorVer, milestoneVer, innerCode) = splitVersionAndInnerCode(config.showVersion, lineCode)
+
+        return buildString {
+            appendLine("# Auto-generated by UAP Dev (synchronized with product.yaml)")
+            if (localYmsJsonPath != null) {
+                val normalizedPath = localYmsJsonPath.toAbsolutePath().toString().replace("\\", "\\\\")
+                appendLine("yms.config.path=$normalizedPath")
+            }
+            if (config.ymsConfig.ymsConsoleUrl.isNotBlank()) {
+                appendLine("yms.console.url=${config.ymsConfig.ymsConsoleUrl.trim()}")
+                appendLine("yms.console.env=${config.ymsConfig.ymsConsoleEnv.ifBlank { "dev" }}")
+                appendLine("yms.console.accessKey=${config.ymsConfig.ymsConsoleAccessKey.trim()}")
+                appendLine("yms.console.accessSecret=${config.ymsConfig.ymsConsoleAccessSecret.trim()}")
+            }
+            appendLine("productLine=$lineCode")
+            appendLine("productLineName=${config.productLine.ifBlank { linePreset.lineName }}")
+            appendLine("domain=${config.domainCloud.ifBlank { linePreset.domainCloud.ifBlank { "udm-domain" } }}")
+            appendLine("domainName=${config.domainCloudName.ifBlank { linePreset.domainCloudName.ifBlank { "客开领域" } }}")
+            appendLine("subDomain=${config.domain.ifBlank { linePreset.domain.ifBlank { "udm" } }}")
+            appendLine("subDomainName=${config.domainName.ifBlank { linePreset.domainName.ifBlank { "客开产品" } }}")
+            appendLine("productCode=${config.code}")
+            appendLine("productName=${config.name.ifBlank { config.code }}")
+            appendLine("address=${config.address.ifBlank { "/" }}")
+            appendLine("majorVersion=$majorVer")
+            appendLine("version=$milestoneVer")
+            appendLine("innerCode=$innerCode")
+            appendLine("description=${config.description.ifBlank { config.name.ifBlank { config.code } }}")
+        }
+    }
+
+    internal fun splitVersionAndInnerCode(showVersion: String, productLineCode: String): Triple<String, String, String> {
+        val linePrefixNum = when (productLineCode.lowercase()) {
+            "p" -> "03"
+            "i" -> "05"
+            else -> "04"
+        }
+        val stripped = showVersion.trim().removePrefix("$productLineCode.")
+        val segments = stripped.split(".")
+        return when {
+            stripped.startsWith("V3.R6_2407") || showVersion.contains("R6_2407") ->
+                Triple("V3", "R6_2407", "${linePrefixNum}03062407")
+            stripped.startsWith("V3.R5_2312") || showVersion.contains("R5_2312") ->
+                Triple("V3", "R5_2312", "${linePrefixNum}03052312")
+            segments.size == 3 && segments[0].all { it.isDigit() } && segments[1].all { it.isDigit() } -> {
+                // e.g. 5.0.2507 -> majorVersion="5.0", version="2507", innerCode="0405002507"
+                val majNum = segments[0].padStart(2, '0')
+                val minNum = segments[1].padStart(2, '0')
+                val mile = segments[2]
+                val mileDigits = mile.filter { it.isDigit() }.takeLast(4).padStart(4, '0')
+                Triple("${segments[0]}.${segments[1]}", mile, "$linePrefixNum$majNum$minNum$mileDigits")
+            }
+            segments.size >= 2 -> {
+                val maj = segments.first()
+                val ver = segments.drop(1).joinToString(".")
+                Triple(maj, ver, "${linePrefixNum}03062407")
+            }
+            else -> Triple("V3", stripped.ifEmpty { "R6_2407" }, "${linePrefixNum}03062407")
+        }
+    }
+
+    /**
      * Generates or incrementally updates `disks/<discName>/setup/deploy/standard.xml` so every
      * custom-development (`c.*`) backend/application module has a valid `<deployment>` descriptor
      * when `iuap-ypr-ctl-v2` invokes `YPRUtils.getStandXmlByApp`.
      */
     @JvmStatic
+    @JvmOverloads
     fun ensureStandardDeploymentXml(
         discDir: Path,
-        moduleCodes: Collection<String>
+        moduleCodes: Collection<String>,
+        showVersion: String? = null
     ): Path {
         val xmlPath = discDir.resolve(STANDARD_DEPLOY_XML_REL)
         Files.createDirectories(xmlPath.parent)
@@ -442,7 +551,7 @@ object YprProductYamlModel {
             .ifEmpty { listOf(discDir.fileName?.toString().orEmpty().ifEmpty { "app" }) }
 
         if (!xmlPath.isRegularFile()) {
-            Files.writeString(xmlPath, renderStandardDeploymentXml(cleanModules), StandardCharsets.UTF_8)
+            Files.writeString(xmlPath, renderStandardDeploymentXml(cleanModules, showVersion), StandardCharsets.UTF_8)
             return xmlPath
         }
 
@@ -468,7 +577,7 @@ object YprProductYamlModel {
                 return xmlPath
             }
             val fragmentDoc = factory.newDocumentBuilder()
-                .parse(InputSource(StringReader(renderStandardDeploymentXml(missing))))
+                .parse(InputSource(StringReader(renderStandardDeploymentXml(missing, showVersion))))
             val newDeployments = fragmentDoc.documentElement.getElementsByTagName("deployment")
             for (i in 0 until newDeployments.length) {
                 val imported = doc.importNode(newDeployments.item(i), true)
@@ -488,22 +597,30 @@ object YprProductYamlModel {
     }
 
     @JvmStatic
-    fun renderStandardDeploymentXml(moduleCodes: Collection<String>): String {
+    @JvmOverloads
+    fun renderStandardDeploymentXml(
+        moduleCodes: Collection<String>,
+        showVersion: String? = null
+    ): String {
         val codes = moduleCodes.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        val useLegacyJdk8 = showVersion != null && OLD_VERSION_MARKERS.any { showVersion.contains(it) }
+        val baseImage = if (useLegacyJdk8) "java:8-jdk-alpine-Slim" else "java:jdk21-alpine"
+        val startCmd = if (useLegacyJdk8) "java -jar \$CATALINA_OPTS \$JAVA_OPTS /app/yms.jar" else "/app/bin/server run"
+        val healthPath = if (useLegacyJdk8) "/extend/healthycheck" else "/_yms/ready"
         return buildString {
             appendLine("""<?xml version="1.0" encoding="UTF-8"?>""")
             appendLine("<deployments>")
             for (code in codes) {
                 appendLine("""    <deployment name="$code" description="$code">""")
-                appendLine("        <baseImage>java:8-jdk-alpine-Slim</baseImage>")
+                appendLine("        <baseImage>$baseImage</baseImage>")
                 appendLine("        <cpus>2</cpus>")
-                appendLine("        <mem>8192</mem>")
+                appendLine("        <mem>4096</mem>")
                 appendLine("        <minCpus>1</minCpus>")
                 appendLine("        <minMem>2048</minMem>")
-                appendLine("        <cmd>java -jar \$CATALINA_OPTS \$JAVA_OPTS /app/yms.jar</cmd>")
+                appendLine("        <cmd>$startCmd</cmd>")
                 appendLine("        <healthChecks>")
                 appendLine("            <protocol>TCP</protocol>")
-                appendLine("            <path>/extend/healthycheck</path>")
+                appendLine("            <path>$healthPath</path>")
                 appendLine("            <gracePeriodSeconds>180</gracePeriodSeconds>")
                 appendLine("            <intervalSeconds>20</intervalSeconds>")
                 appendLine("            <port>8080</port>")
@@ -564,10 +681,13 @@ object YprProductYamlModel {
         val yamlPath = discDir.resolve(PRODUCT_YAML_FILE_NAME)
         if (!yamlPath.isRegularFile()) {
             val legacyInDisc = discDir.resolve(LEGACY_PROPERTIES_FILE_NAME)
+            val appPropsInDisc = discDir.resolve(LEGACY_APP_PROPERTIES_FILE_NAME)
             val legacyRootDisk = workspaceRoot.resolve(LEGACY_DISK_APP_PROPERTIES_REL)
             val initialConfig = when {
                 legacyInDisc.isRegularFile() ->
                     migrateFromProperties(Files.readString(legacyInDisc, StandardCharsets.UTF_8))
+                appPropsInDisc.isRegularFile() ->
+                    migrateFromProperties(Files.readString(appPropsInDisc, StandardCharsets.UTF_8))
                 legacyRootDisk.isRegularFile() ->
                     migrateFromProperties(Files.readString(legacyRootDisk, StandardCharsets.UTF_8))
                 else ->
@@ -575,9 +695,14 @@ object YprProductYamlModel {
             }
             saveDiscConfig(discDir, initialConfig)
         }
+        val legacyRootStdXml = workspaceRoot.resolve(LEGACY_DISK_STANDARD_XML_REL)
+        val targetStdXml = discDir.resolve(STANDARD_DEPLOY_XML_REL)
+        if (!targetStdXml.isRegularFile() && legacyRootStdXml.isRegularFile()) {
+            Files.copy(legacyRootStdXml, targetStdXml, StandardCopyOption.REPLACE_EXISTING)
+        }
         val currentCfg = loadDiscConfig(discDir)
         val appCodes = currentCfg.dependencies.map { it.code }.ifEmpty { listOf(currentCfg.code.ifBlank { cleanName }) }
-        ensureStandardDeploymentXml(discDir, appCodes)
+        ensureStandardDeploymentXml(discDir, appCodes, currentCfg.showVersion)
         return discDir
     }
 
@@ -610,6 +735,10 @@ object YprProductYamlModel {
         if (legacyProps.isRegularFile()) {
             return migrateFromProperties(Files.readString(legacyProps, StandardCharsets.UTF_8))
         }
+        val appProps = discDir.resolve(LEGACY_APP_PROPERTIES_FILE_NAME)
+        if (appProps.isRegularFile()) {
+            return migrateFromProperties(Files.readString(appProps, StandardCharsets.UTF_8))
+        }
         val fallbackName = discDir.fileName?.toString().orEmpty()
         return createPresetDiscConfig(fallbackName)
     }
@@ -619,6 +748,9 @@ object YprProductYamlModel {
         Files.createDirectories(discDir)
         val yamlPath = discDir.resolve(PRODUCT_YAML_FILE_NAME)
         Files.writeString(yamlPath, toYaml(config), StandardCharsets.UTF_8)
+        val localYmsJson = discDir.resolve(LOCAL_YMS_JSON_REL).takeIf { it.isRegularFile() }
+        val appPropsPath = discDir.resolve(LEGACY_APP_PROPERTIES_FILE_NAME)
+        Files.writeString(appPropsPath, toLegacyApplicationProperties(config, localYmsJson), StandardCharsets.UTF_8)
         return yamlPath
     }
 

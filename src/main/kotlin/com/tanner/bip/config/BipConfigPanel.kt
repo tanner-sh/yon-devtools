@@ -100,7 +100,7 @@ class BipConfigPanel(private val project: Project) : Disposable {
     val yprCtlCustomJarField = UapUiComponents.createFileBrowseField(
         project = project,
         chooserTitle = "选择本地离线 iuap-ypr-ctl.jar",
-        emptyText = "选填，留空自动从项目 Maven 私服按需拉取 iuap-ypr-ctl-v2",
+        emptyText = "选填，留空自动从用友 Maven 仓库按需拉取 iuap-ypr-ctl",
         allowedExtensions = setOf("jar")
     )
     val manualCookieField = JBPasswordField().apply {
@@ -370,7 +370,9 @@ class BipConfigPanel(private val project: Project) : Disposable {
     fun reset() {
         suppressModifyTracking = true
         try {
-            val s = BipProjectSettings.getInstance(project).state
+            val settings = BipProjectSettings.getInstance(project)
+            settings.hydrateFromVsCodeIfMissing(project)
+            val s = settings.state
             workbenchUrlField.text = s.workbenchUrl
             ymsCloudUrlField.text = s.ymsCloudUrl
             yprUrlField.text = s.yprUrl

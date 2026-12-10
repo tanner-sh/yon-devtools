@@ -4,6 +4,7 @@ import org.junit.Assert;
 import org.junit.Test;
 
 import java.util.Arrays;
+import java.util.List;
 
 public class BipEndpointResolverTest {
 
@@ -42,14 +43,34 @@ public class BipEndpointResolverTest {
 
     @Test
     public void buildsConfigPullAndNodeMappingUrls() {
-        String configUrl = BipEndpointResolver.buildYmsConfigPullUrl(
+        List<String> candidates = BipEndpointResolver.buildYmsConfigPullCandidateUrls(
                 "https://yms.example.com/",
                 "dev",
                 Arrays.asList("yonbip-fi-erm", "yonbip-fi-pub")
         );
+        Assert.assertEquals(2, candidates.size());
         Assert.assertEquals(
-                "https://yms.example.com/api/v2/config/new/file?env=dev&version=2.0.0&c_isolate=default&apps=yonbip-fi-erm%2Cyonbip-fi-pub",
-                configUrl
+                "https://yms.example.com/iuap-yms-manage/confcenter/api/v2/config/new/file?env=dev&version=2.0.0&c_isolate=default&apps=yonbip-fi-erm%2Cyonbip-fi-pub",
+                candidates.get(0)
+        );
+        Assert.assertEquals(
+                "https://yms.example.com/confcenter/api/v2/config/new/file?env=dev&version=2.0.0&c_isolate=default&apps=yonbip-fi-erm%2Cyonbip-fi-pub",
+                candidates.get(1)
+        );
+        Assert.assertEquals(
+                candidates.get(0),
+                BipEndpointResolver.buildYmsConfigPullUrl(
+                        "https://yms.example.com/",
+                        "dev",
+                        Arrays.asList("yonbip-fi-erm", "yonbip-fi-pub")
+                )
+        );
+        Assert.assertEquals(
+                "https://yms.example.com/iuap-yms-manage/confcenter/web/v2/config/new/file?env=dev",
+                BipEndpointResolver.translateEndpointUrl(
+                        "https://yms.example.com/iuap-yms-manage/confcenter/api/v2/config/new/file?env=dev",
+                        BipEndpointResolver.AuthMode.COOKIE
+                )
         );
 
         String mappingUrl = BipEndpointResolver.buildIpNodeMappingUrl("https://yms.example.com", "test");

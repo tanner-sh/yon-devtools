@@ -146,5 +146,78 @@ public class YprArtifactCollectorAndCtlTest {
         assertTrue(appPatchArgs.contains("--ypr-path"));
         assertTrue(appPatchArgs.contains(yprRepo.toString()));
         assertTrue(appPatchArgs.contains("--product-code"));
+
+        // Verify legacy v1 (com.yonyou.iuap:iuap-ypr-ctl:1.0-SNAPSHOT) Spring Shell CLI args & mvn shim
+        Path v1JarPath = YprCtlMavenResolver.computeLocalRepoJarPath(m2, "1.0-SNAPSHOT", YprCtlMavenResolver.ARTIFACT_ID_V1);
+        assertEquals(
+                Paths.get("/Users/demo/.m2/repository/com/yonyou/iuap/iuap-ypr-ctl/1.0-SNAPSHOT/iuap-ypr-ctl-1.0-SNAPSHOT.jar"),
+                v1JarPath
+        );
+        List<String> v1ProductArgs = YprCtlMavenResolver.buildCliArguments(new YprCtlMavenResolver.YprCtlRequest(
+                YprCtlMavenResolver.YprBuildMode.PRODUCT_DISC,
+                discDir,
+                settingsXml,
+                List.of(),
+                "",
+                "",
+                null,
+                "",
+                "",
+                "EMERGENCY",
+                "c.5.0.2507"
+        ), true);
+        assertEquals(List.of("product"), v1ProductArgs);
+
+        List<String> v1PatchArgs = YprCtlMavenResolver.buildCliArguments(new YprCtlMavenResolver.YprCtlRequest(
+                YprCtlMavenResolver.YprBuildMode.QP_PATCH,
+                discDir,
+                settingsXml,
+                List.of("mod-be"),
+                "c-demo_c.5.0.2507_20261210180000.tar.gz",
+                "",
+                null,
+                "",
+                "",
+                "EMERGENCY",
+                "c.5.0.2507"
+        ), true);
+        assertEquals(List.of("patch", "--baseline-product-serialNum", "20261210180000"), v1PatchArgs);
+    }
+
+    @Test
+    public void packagesMdfBuildProductPreservingDomainKeySubtreeAndRootModuleXml() throws Exception {
+        Path discDir = tempFolder.newFolder("disc-mdf").toPath();
+        Path mdfFeDir = tempFolder.newFolder("i-fi-demo-fe").toPath();
+        Files.writeString(
+                mdfFeDir.resolve("package.json"),
+                "{\"name\":\"i-fi-demo\",\"domainKey\":\"i-fi-demo\"}",
+                StandardCharsets.UTF_8
+        );
+        Files.writeString(
+                mdfFeDir.resolve("module.xml"),
+                "<module name=\"i-fi-demo-fe\"><nginx_mode>mdf</nginx_mode></module>",
+                StandardCharsets.UTF_8
+        );
+        Path bpDomain = Files.createDirectories(mdfFeDir.resolve("yonyoucloud-buildproduct/i-fi-demo/20261210"));
+        Path bpVer = Files.createDirectories(mdfFeDir.resolve("yonyoucloud-buildproduct/i-fi-demo/version"));
+        Files.copy(mdfFeDir.resolve("module.xml"), mdfFeDir.resolve("yonyoucloud-buildproduct/i-fi-demo/module.xml"));
+        Files.writeString(bpVer.resolve("private_version.json"), "{\"version\":\"20261210\"}", StandardCharsets.UTF_8);
+        Files.writeString(bpDomain.resolve("index.js"), "console.log('mdf');", StandardCharsets.UTF_8);
+
+        Path feZip = YprArtifactCollector.packageFrontendBuildOutput(mdfFeDir, "i-fi-demo-fe", discDir, "i-fi-demo");
+        assertEquals(discDir.resolve("package/i-fi-demo-fe/i-fi-demo-fe.zip"), feZip);
+
+        Set<String> entries = new HashSet<>();
+        try (ZipInputStream zis = new ZipInputStream(Files.newInputStream(feZip), StandardCharsets.UTF_8)) {
+            ZipEntry entry;
+            while ((entry = zis.getNextEntry()) != null) {
+                entries.add(entry.getName());
+            }
+        }
+        assertTrue(entries.contains("i-fi-demo/module.xml"));
+        assertTrue(entries.contains("i-fi-demo/version/private_version.json"));
+        assertTrue(entries.contains("i-fi-demo/20261210/index.js"));
+        assertTrue(entries.contains("module.xml"));
+        assertFalse(entries.contains("package.json"));
     }
 }

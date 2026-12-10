@@ -59,30 +59,36 @@ class BipProjectSettings : PersistentStateComponent<BipProjectSettings.State> {
         myState = state
     }
 
-    fun effectiveWorkbenchOrigin(): String =
-        BipEndpointResolver.normalizeOrigin(myState.workbenchUrl)
+    fun effectiveWorkbenchOrigin(project: Project? = null): String {
+        val own = BipEndpointResolver.normalizeOrigin(myState.workbenchUrl)
+        if (own.isNotBlank() || project == null) return own
+        hydrateFromVsCodeIfMissing(project)
+        return BipEndpointResolver.normalizeOrigin(myState.workbenchUrl)
+    }
 
-    fun effectiveYmsCloudOrigin(): String =
-        BipEndpointResolver.resolveYmsCloudOrigin(myState.workbenchUrl, myState.ymsCloudUrl)
+    fun effectiveYmsCloudOrigin(project: Project? = null): String {
+        val own = BipEndpointResolver.resolveYmsCloudOrigin(myState.workbenchUrl, myState.ymsCloudUrl)
+        if (own.isNotBlank() || project == null) return own
+        hydrateFromVsCodeIfMissing(project)
+        return BipEndpointResolver.resolveYmsCloudOrigin(myState.workbenchUrl, myState.ymsCloudUrl)
+    }
 
-    fun effectiveYprOrigin(): String =
-        BipEndpointResolver.resolveYprOrigin(myState.workbenchUrl, myState.ymsCloudUrl, myState.yprUrl)
+    fun effectiveYprOrigin(project: Project? = null): String {
+        val own = BipEndpointResolver.resolveYprOrigin(myState.workbenchUrl, myState.ymsCloudUrl, myState.yprUrl)
+        if (own.isNotBlank() || project == null) return own
+        hydrateFromVsCodeIfMissing(project)
+        return BipEndpointResolver.resolveYprOrigin(myState.workbenchUrl, myState.ymsCloudUrl, myState.yprUrl)
+    }
 
     fun effectiveMavenRepoDomain(project: Project? = null): String {
         val explicit = myState.mavenRepoDomain.trim()
-        val wbOrigin = effectiveWorkbenchOrigin().ifBlank {
-            project?.let { readVsCodeYdsConfig(it)?.workbenchUrl }
-                ?.let(BipEndpointResolver::normalizeOrigin).orEmpty()
-        }
+        val wbOrigin = effectiveWorkbenchOrigin(project)
         return deriveEffectiveMavenRepoDomain(explicit, wbOrigin)
     }
 
     fun effectiveNpmRegistryUrl(project: Project? = null): String {
         val explicit = myState.npmRegistryUrl.trim()
-        val wbOrigin = effectiveWorkbenchOrigin().ifBlank {
-            project?.let { readVsCodeYdsConfig(it)?.workbenchUrl }
-                ?.let(BipEndpointResolver::normalizeOrigin).orEmpty()
-        }
+        val wbOrigin = effectiveWorkbenchOrigin(project)
         return deriveEffectiveNpmRegistryUrl(explicit, wbOrigin)
     }
 
@@ -100,8 +106,35 @@ class BipProjectSettings : PersistentStateComponent<BipProjectSettings.State> {
         return Paths.get(basePath.ifEmpty { "." }, "yms-home").normalize()
     }
 
+    fun hydrateFromVsCodeIfMissing(project: Project): Boolean {
+        val vs = readVsCodeYdsConfig(project) ?: return false
+        var changed = false
+        if (myState.workbenchUrl.isBlank() && vs.workbenchUrl.isNotBlank()) {
+            myState.workbenchUrl = vs.workbenchUrl
+            changed = true
+        }
+        if (myState.ymsCloudUrl.isBlank() && vs.ymsCloudUrl.isNotBlank()) {
+            myState.ymsCloudUrl = vs.ymsCloudUrl
+            changed = true
+        }
+        if (myState.yprUrl.isBlank() && vs.yprUrl.isNotBlank()) {
+            myState.yprUrl = vs.yprUrl
+            changed = true
+        }
+        if (myState.envCode.isBlank() && vs.envCode.isNotBlank()) {
+            myState.envCode = vs.envCode
+            changed = true
+        }
+        if (myState.accessKey.isBlank() && vs.accessKey.isNotBlank()) {
+            myState.accessKey = vs.accessKey
+            changed = true
+        }
+        return changed
+    }
+
     fun isPlatformConfigured(project: Project): Boolean {
-        return effectiveWorkbenchOrigin().isNotBlank() &&
+        hydrateFromVsCodeIfMissing(project)
+        return effectiveWorkbenchOrigin(project).isNotBlank() &&
             myState.accessKey.isNotBlank() &&
             BipCredentialStore.getAccessSecret(project).isNotBlank()
     }
@@ -110,7 +143,7 @@ class BipProjectSettings : PersistentStateComponent<BipProjectSettings.State> {
         const val DEFAULT_SERVER_PORT: Int = 62871
         const val DEFAULT_MAVEN_REPO_DOMAIN: String = "https://repo.yyrd.com"
         const val DEFAULT_NPM_REGISTRY_URL: String = "https://repo.yyrd.com/artifactory/api/npm/ynpm-all/"
-        const val DEFAULT_YPR_CTL_VERSION: String = "1.0.0-RELEASE"
+        const val DEFAULT_YPR_CTL_VERSION: String = "1.0-SNAPSHOT"
 
         private val PUBLIC_CLOUD_HOST_SUFFIXES = listOf(
             ".yonyoucloud.com",

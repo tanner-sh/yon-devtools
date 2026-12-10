@@ -410,6 +410,8 @@ class YprDiscCenterDialog(private val project: Project) : DialogWrapper(project,
                         indicator = indicator
                     )
                 } else {
+                    val beNames = selectedUnits.mapNotNull { it.backendModule?.moduleName }.distinct()
+                    YprArtifactCollector.prefetchDiscYmsJson(project, discDir, beNames, indicator)
                     YprArtifactCollector.purgeDsStoreFiles(discDir.resolve("package"))
                     YprArtifactCollector.purgeDsStoreFiles(discDir.resolve("scripts"))
                 }
@@ -483,10 +485,11 @@ class YprDiscCenterDialog(private val project: Project) : DialogWrapper(project,
 
     private fun createDefaultProductConfig(discName: String): YprProductYamlModel.YprProductConfig {
         val bipSettings = BipProjectSettings.getInstance(project)
+        bipSettings.hydrateFromVsCodeIfMissing(project)
         val state = bipSettings.state
         val cfg = YprProductYamlModel.createPresetDiscConfig(discName, project.name)
         cfg.ymsConfig = YprProductYamlModel.YprYmsConfig(
-            ymsConsoleUrl = bipSettings.effectiveYmsCloudOrigin().ifBlank { bipSettings.effectiveWorkbenchOrigin() },
+            ymsConsoleUrl = bipSettings.effectiveYmsCloudOrigin(project).ifBlank { bipSettings.effectiveWorkbenchOrigin(project) },
             ymsConsoleEnv = state.envCode.ifBlank { "dev" },
             ymsConsoleAccessKey = state.accessKey,
             ymsConsoleAccessSecret = BipCredentialStore.getAccessSecret(project),
@@ -520,7 +523,7 @@ class YprDiscCenterDialog(private val project: Project) : DialogWrapper(project,
             domainCloudField.text = cfg.domainCloud.ifBlank { detectedLine.domainCloud }
             domainField.text = cfg.domain.ifBlank { detectedLine.domain }
             ymsConsoleUrlField.text = cfg.ymsConfig.ymsConsoleUrl.ifBlank {
-                bipSettings.effectiveYmsCloudOrigin().ifBlank { bipSettings.effectiveWorkbenchOrigin() }
+                bipSettings.effectiveYmsCloudOrigin(project).ifBlank { bipSettings.effectiveWorkbenchOrigin(project) }
             }
             ymsConsoleEnvField.text = cfg.ymsConfig.ymsConsoleEnv.ifBlank { bipSettings.state.envCode.ifBlank { "dev" } }
             ymsTenantIdField.text = cfg.ymsConfig.ymsConsoleTenantId
@@ -579,7 +582,7 @@ class YprDiscCenterDialog(private val project: Project) : DialogWrapper(project,
             .ifEmpty { selectedUnits.map { it.code } }
             .ifEmpty { loadedConfig.dependencies.map { it.code } }
             .ifEmpty { listOf(productCodeField.text.trim().ifBlank { discDir.fileName.toString() }) }
-        return YprProductYamlModel.ensureStandardDeploymentXml(discDir, targetCodes)
+        return YprProductYamlModel.ensureStandardDeploymentXml(discDir, targetCodes, showVersionField.text.trim())
     }
 
     private fun scanWorkspaceUnits() {
@@ -605,7 +608,7 @@ class YprDiscCenterDialog(private val project: Project) : DialogWrapper(project,
                     )
                 }
                 for (fe in feList) {
-                    val code = fe.domainKey.ifBlank { fe.name }
+                    val code = fe.moduleCode.ifBlank { fe.name }
                     val rel = runCatching { workspaceRoot.relativize(fe.directory).toString() }
                         .getOrDefault(fe.directory.fileName.toString())
                     result.add(

@@ -12,6 +12,22 @@ object BipEndpointResolver {
     }
 
     private val VERSIONED_PATHS: Map<String, Pair<String, String>> = mapOf(
+        "/iuap-yms-manage/confcenter/api/v2/config/new/file" to (
+            "/iuap-yms-manage/confcenter/api/v2/config/new/file" to
+                "/iuap-yms-manage/confcenter/web/v2/config/new/file"
+            ),
+        "/iuap-yms-manage/confcenter/web/v2/config/new/file" to (
+            "/iuap-yms-manage/confcenter/api/v2/config/new/file" to
+                "/iuap-yms-manage/confcenter/web/v2/config/new/file"
+            ),
+        "/confcenter/api/v2/config/new/file" to (
+            "/confcenter/api/v2/config/new/file" to
+                "/iuap-yms-manage/confcenter/web/v2/config/new/file"
+            ),
+        "/api/v2/config/new/file" to (
+            "/iuap-yms-manage/confcenter/api/v2/config/new/file" to
+                "/iuap-yms-manage/confcenter/web/v2/config/new/file"
+            ),
         "/iuap-yms-manage/yks-service/v1/res-pool-manager/conf/getConfigData" to (
             "/iuap-yms-manage/yks-service/v1/res-pool-manager/conf/getConfigData" to
                 "/iuap-yms-manage/yks-service/v3/res-pool-manager/conf/getConfigData"
@@ -79,10 +95,41 @@ object BipEndpointResolver {
 
     @JvmStatic
     fun buildYmsConfigPullUrl(ymsCloudOrigin: String, envCode: String, moduleNames: List<String>): String {
+        return buildYmsConfigPullCandidateUrls(ymsCloudOrigin, envCode, moduleNames).first()
+    }
+
+    /**
+     * Returns ordered candidate URLs for pulling YMS config center JSON files:
+     * 1. Gateway route (`/iuap-yms-manage/confcenter/api/v2/config/new/file`) which preserves `Host` header
+     *    for `YYCToken` signature verification across both private-cloud OpenResty and public YMSCloud.
+     * 2. Direct route (`/confcenter/api/v2/config/new/file`) for dedicated confcenter deployments.
+     */
+    @JvmStatic
+    fun buildYmsConfigPullCandidateUrls(
+        ymsCloudOrigin: String,
+        envCode: String,
+        moduleNames: List<String>
+    ): List<String> {
+        val rawTrimmed = ymsCloudOrigin.trim().trimEnd('/')
         val base = normalizeOrigin(ymsCloudOrigin)
         val env = URLEncoder.encode(envCode.ifBlank { "dev" }, StandardCharsets.UTF_8)
         val apps = URLEncoder.encode(moduleNames.joinToString(","), StandardCharsets.UTF_8)
-        return "$base/api/v2/config/new/file?env=$env&version=2.0.0&c_isolate=default&apps=$apps"
+        val query = "env=$env&version=2.0.0&c_isolate=default&apps=$apps"
+
+        if (rawTrimmed.endsWith("/iuap-yms-manage/confcenter", ignoreCase = true) ||
+            rawTrimmed.endsWith("/confcenter", ignoreCase = true)
+        ) {
+            val schemeAdjusted = if (rawTrimmed.startsWith("http://", true) || rawTrimmed.startsWith("https://", true)) {
+                rawTrimmed
+            } else {
+                "https://$rawTrimmed"
+            }
+            return listOf("$schemeAdjusted/api/v2/config/new/file?$query")
+        }
+        return listOf(
+            "$base/iuap-yms-manage/confcenter/api/v2/config/new/file?$query",
+            "$base/confcenter/api/v2/config/new/file?$query"
+        )
     }
 
     @JvmStatic

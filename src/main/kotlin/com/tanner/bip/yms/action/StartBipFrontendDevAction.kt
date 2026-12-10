@@ -45,7 +45,7 @@ class StartBipFrontendDevAction : AnAction() {
                 }
                 if (feProjects.size == 1) {
                     val only = feProjects.first()
-                    val preferredScript = pickDefaultDevScript(only.scripts)
+                    val preferredScript = pickDefaultDevScript(only.scripts, only.framework)
                     if (preferredScript != null) {
                         launchFrontendScript(project, only, preferredScript)
                         return@run
@@ -87,9 +87,9 @@ class StartBipFrontendDevAction : AnAction() {
 
         private fun refreshScripts() {
             val selected = projectCombo.selectedItem as? BipFrontendProjectScanner.FeProjectInfo ?: return
-            val ordered = orderScriptsForDev(selected.scripts)
+            val ordered = orderScriptsForDev(selected.scripts, selected.framework)
             scriptCombo.model = DefaultComboBoxModel(ordered.toTypedArray())
-            val preferred = pickDefaultDevScript(selected.scripts)
+            val preferred = pickDefaultDevScript(selected.scripts, selected.framework)
             if (preferred != null) {
                 scriptCombo.selectedItem = preferred
             }
@@ -119,14 +119,34 @@ class StartBipFrontendDevAction : AnAction() {
 
     companion object {
         private val DEV_SCRIPT_PRIORITY = listOf("dev", "start", "serve", "debug", "watch")
+        private val MDF_DEV_SCRIPT_PRIORITY = listOf("debug", "dev", "start", "serve", "watch")
 
-        internal fun pickDefaultDevScript(scripts: Set<String>): String? {
-            return DEV_SCRIPT_PRIORITY.firstOrNull { it in scripts }
+        @JvmOverloads
+        internal fun pickDefaultDevScript(
+            scripts: Set<String>,
+            framework: BipFrontendProjectScanner.FeFramework? = null
+        ): String? {
+            val priority = if (framework == BipFrontendProjectScanner.FeFramework.MDF) {
+                MDF_DEV_SCRIPT_PRIORITY
+            } else {
+                DEV_SCRIPT_PRIORITY
+            }
+            return priority.firstOrNull { it in scripts }
         }
 
-        internal fun orderScriptsForDev(scripts: Set<String>): List<String> {
-            val prioritized = DEV_SCRIPT_PRIORITY.filter { it in scripts }
-            val rest = scripts.filter { it !in prioritized }.sorted()
+        @JvmOverloads
+        internal fun orderScriptsForDev(
+            scripts: Set<String>,
+            framework: BipFrontendProjectScanner.FeFramework? = null
+        ): List<String> {
+            val priority = if (framework == BipFrontendProjectScanner.FeFramework.MDF) {
+                MDF_DEV_SCRIPT_PRIORITY
+            } else {
+                DEV_SCRIPT_PRIORITY
+            }
+            val clean = scripts.filter { !it.startsWith("_") }
+            val prioritized = priority.filter { it in clean }
+            val rest = clean.filter { it !in prioritized }.sorted()
             return prioritized + rest
         }
 

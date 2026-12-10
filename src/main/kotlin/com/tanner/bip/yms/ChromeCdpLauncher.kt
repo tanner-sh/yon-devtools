@@ -74,7 +74,7 @@ object ChromeCdpLauncher {
         targetUrlOverride: String? = null
     ): LaunchOutcome {
         val bipSettings = BipProjectSettings.getInstance(project)
-        val workbenchOrigin = bipSettings.effectiveWorkbenchOrigin()
+        val workbenchOrigin = bipSettings.effectiveWorkbenchOrigin(project)
         if (workbenchOrigin.isBlank()) {
             throw BusinessException("请先在「Tools -> UAP Dev -> YonBIP 旗舰版」中配置旗舰版工作台地址")
         }

@@ -4,23 +4,35 @@ import com.intellij.execution.configurations.GeneralCommandLine
 import com.intellij.openapi.progress.ProgressIndicator
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.util.SystemInfo
+import com.intellij.util.EnvironmentUtil
 import com.tanner.base.BusinessException
 import com.tanner.bip.config.BipProjectSettings
 import com.tanner.bip.deps.BipMavenRunner
 import com.tanner.bip.deps.BipMavenSettingsService
 import com.tanner.bip.deps.BipProcessConsoleRunner
+import java.io.File
+import java.nio.charset.StandardCharsets
+import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.Paths
+import java.nio.file.attribute.PosixFilePermission
+import java.util.jar.JarFile
 import kotlin.io.path.isRegularFile
 
 /**
- * Resolves `com.yonyou.iuap:iuap-ypr-ctl-v2` directly from the project's configured Yonyou Maven
- * Artifactory (or custom local JAR override) without bundling or extracting any SDK from YonCodeIDE.
+ * Resolves `com.yonyou.iuap:iuap-ypr-ctl` (`1.0-SNAPSHOT` from Yonyou's public `iUAP-Snapshots` repository)
+ * or `com.yonyou.iuap:iuap-ypr-ctl-v2` (from project Artifactory or custom local JAR override)
+ * without bundling or extracting any SDK from YonCodeIDE.
  */
 object YprCtlMavenResolver {
 
     const val GROUP_ID: String = "com.yonyou.iuap"
-    const val ARTIFACT_ID: String = "iuap-ypr-ctl-v2"
+    const val ARTIFACT_ID_V2: String = "iuap-ypr-ctl-v2"
+    const val ARTIFACT_ID_V1: String = "iuap-ypr-ctl"
+    const val ARTIFACT_ID: String = ARTIFACT_ID_V2
+    const val YONYOU_PUBLIC_SNAPSHOTS_REPO: String =
+        "yonyou-snapshots::::https://repo.yyrd.com/artifactory/iUAP-Snapshots/"
+    private const val V1_START_CLASS_MARKER: String = "CommandClientApplication"
 
     enum class YprBuildMode(val displayLabel: String) {
         PRODUCT_DISC("完整旗舰版安装盘 (product)"),
@@ -43,11 +55,32 @@ object YprCtlMavenResolver {
     )
 
     @JvmStatic
-    fun computeLocalRepoJarPath(localMavenRepo: Path, version: String): Path {
+    @JvmOverloads
+    fun computeLocalRepoJarPath(
+        localMavenRepo: Path,
+        version: String,
+        artifactId: String = ARTIFACT_ID_V2
+    ): Path {
         val cleanVer = version.trim().ifEmpty { BipProjectSettings.DEFAULT_YPR_CTL_VERSION }
         return localMavenRepo
-            .resolve("com/yonyou/iuap/$ARTIFACT_ID/$cleanVer/$ARTIFACT_ID-$cleanVer.jar")
+            .resolve("com/yonyou/iuap/$artifactId/$cleanVer/$artifactId-$cleanVer.jar")
             .normalize()
+    }
+
+    @JvmStatic
+    fun isLegacyV1YprCtlJar(yprCtlJar: Path): Boolean {
+        if (!yprCtlJar.isRegularFile()) return false
+        return try {
+            JarFile(yprCtlJar.toFile()).use { jf ->
+                val attrs = jf.manifest?.mainAttributes ?: return false
+                val startClass = attrs.getValue("Start-Class").orEmpty()
+                val implTitle = attrs.getValue("Implementation-Title").orEmpty()
+                startClass.contains(V1_START_CLASS_MARKER) ||
+                    (implTitle == ARTIFACT_ID_V1 && !startClass.contains("ypr.ctl.Main"))
+            }
+        } catch (_: Exception) {
+            false
+        }
     }
 
     @JvmStatic
@@ -66,50 +99,78 @@ object YprCtlMavenResolver {
             return jar
         }
 
-        val version = state.yprCtlVersion.trim().ifEmpty { BipProjectSettings.DEFAULT_YPR_CTL_VERSION }
-        val localRepo = BipMavenRunner.resolveLocalMavenRepository(project)
-        val expectedJar = computeLocalRepoJarPath(localRepo, version)
-        if (expectedJar.isRegularFile()) {
-            return expectedJar
+        // Check project-local disk/iuap-ypr-ctl.jar if the project committed or placed one locally
+        val workDir = Paths.get(project.basePath ?: ".")
+        val projectLocalJar = workDir.resolve("disk/iuap-ypr-ctl.jar")
+        if (projectLocalJar.isRegularFile()) {
+            return projectLocalJar
         }
 
-        indicator?.text = "正在从用友 Maven 私服按需拉取制盘内核 $ARTIFACT_ID:$version …"
-        val settingsXml = BipMavenSettingsService.ensureAndBindProjectMavenSettings(project, overwriteExisting = false)
-        val workDir = Paths.get(project.basePath ?: ".")
-        val cmd = BipMavenRunner.buildMavenCommandLine(
-            project = project,
-            workingDirectory = workDir,
-            arguments = listOf(
-                "dependency:get",
-                "-Dartifact=$GROUP_ID:$ARTIFACT_ID:$version:jar",
-                "-Dtransitive=false"
-            ),
-            explicitSettingsXml = settingsXml
-        )
-        val output = BipProcessConsoleRunner.runCapturing(cmd, indicator, timeoutMs = 5 * 60 * 1000)
-        if (output.exitCode != 0 || !expectedJar.isRegularFile()) {
-            val tail = (output.stdoutLines + output.stderrLines).takeLast(20).joinToString("\n")
-            throw BusinessException(
-                "从 Maven 私服拉取 $GROUP_ID:$ARTIFACT_ID:$version 失败。若处于离线环境，可在旗舰版设置页手动指定本地 iuap-ypr-ctl JAR 路径。\n$tail"
-            )
+        val configuredVer = state.yprCtlVersion.trim().ifEmpty { BipProjectSettings.DEFAULT_YPR_CTL_VERSION }
+        val localRepo = BipMavenRunner.resolveLocalMavenRepository(project)
+
+        // Check local Maven cache first (both v2 and official v1 1.0-SNAPSHOT)
+        val candidates = buildList {
+            if (configuredVer == "1.0-SNAPSHOT") {
+                add(ARTIFACT_ID_V1 to "1.0-SNAPSHOT")
+                add(ARTIFACT_ID_V2 to "1.0.0-RELEASE")
+            } else {
+                add(ARTIFACT_ID_V2 to configuredVer)
+                add(ARTIFACT_ID_V1 to "1.0-SNAPSHOT")
+            }
         }
-        return expectedJar
+        for ((artId, ver) in candidates) {
+            val cached = computeLocalRepoJarPath(localRepo, ver, artId)
+            if (cached.isRegularFile()) {
+                return cached
+            }
+        }
+
+        val settingsXml = BipMavenSettingsService.ensureAndBindProjectMavenSettings(project, overwriteExisting = false)
+        var lastTail = ""
+        for ((artId, ver) in candidates) {
+            val expectedJar = computeLocalRepoJarPath(localRepo, ver, artId)
+            indicator?.text = "正在从用友 Maven 仓库按需拉取制盘内核 $artId:$ver …"
+            val args = buildList {
+                add("dependency:get")
+                add("-Dartifact=$GROUP_ID:$artId:$ver:jar")
+                add("-Dtransitive=false")
+                if (artId == ARTIFACT_ID_V1) {
+                    add("-DremoteRepositories=$YONYOU_PUBLIC_SNAPSHOTS_REPO")
+                }
+            }
+            val cmd = BipMavenRunner.buildMavenCommandLine(
+                project = project,
+                workingDirectory = workDir,
+                arguments = args,
+                explicitSettingsXml = settingsXml
+            )
+            val output = BipProcessConsoleRunner.runCapturing(cmd, indicator, timeoutMs = 5 * 60 * 1000)
+            if (output.exitCode == 0 && expectedJar.isRegularFile()) {
+                return expectedJar
+            }
+            lastTail = (output.stdoutLines + output.stderrLines).takeLast(20).joinToString("\n")
+        }
+
+        throw BusinessException(
+            "从 Maven 仓库拉取旗舰版制盘工具 ($ARTIFACT_ID_V1 / $ARTIFACT_ID_V2) 失败。若处于纯内网离线环境，可在旗舰版设置页手动指定本地 iuap-ypr-ctl JAR 路径。\n$lastTail"
+        )
     }
 
     @JvmStatic
+    @JvmOverloads
     @Throws(BusinessException::class)
-    fun buildCliArguments(request: YprCtlRequest): List<String> {
+    fun buildCliArguments(request: YprCtlRequest, legacyV1Jar: Boolean = false): List<String> {
         val settingsPathStr = request.settingsXmlPath.toAbsolutePath().toString()
         val usage = request.patchUsage.trim().ifEmpty { "EMERGENCY" }
         return when (request.mode) {
-            YprBuildMode.PRODUCT_DISC -> listOf(
-                "product",
-                "--setting-path",
-                settingsPathStr
-            )
+            YprBuildMode.PRODUCT_DISC -> if (legacyV1Jar) {
+                listOf("product")
+            } else {
+                listOf("product", "--setting-path", settingsPathStr)
+            }
 
             YprBuildMode.QP_PATCH -> {
-                val modulesArg = requireModulesCsv(request.modules)
                 val serial = YprProductYamlModel.normalizeBaselineSerialNum(
                     request.baselineProductSerialNum,
                     request.showVersion
@@ -117,17 +178,22 @@ object YprCtlMavenResolver {
                 if (serial.isEmpty()) {
                     throw BusinessException("构建紧急 / QP 补丁包时必须填写基线产品序列号 (baseline-product-serialNum)")
                 }
-                listOf(
-                    "patch",
-                    "--modules",
-                    modulesArg,
-                    "--baseline-product-serialNum",
-                    serial,
-                    "--patchUsage",
-                    usage,
-                    "--setting-path",
-                    settingsPathStr
-                )
+                if (legacyV1Jar) {
+                    listOf("patch", "--baseline-product-serialNum", serial)
+                } else {
+                    val modulesArg = requireModulesCsv(request.modules)
+                    listOf(
+                        "patch",
+                        "--modules",
+                        modulesArg,
+                        "--baseline-product-serialNum",
+                        serial,
+                        "--patchUsage",
+                        usage,
+                        "--setting-path",
+                        settingsPathStr
+                    )
+                }
             }
 
             YprBuildMode.APP_PATCH -> {
@@ -162,10 +228,12 @@ object YprCtlMavenResolver {
                         add("--baseline-serialNum")
                         add(normalizedSerial)
                     }
-                    add("--patchUsage")
-                    add(usage)
-                    add("--setting-path")
-                    add(settingsPathStr)
+                    if (!legacyV1Jar) {
+                        add("--patchUsage")
+                        add(usage)
+                        add("--setting-path")
+                        add(settingsPathStr)
+                    }
                 }
             }
         }
@@ -186,17 +254,65 @@ object YprCtlMavenResolver {
             throw BusinessException("JDK 可执行文件不存在: $javaBin")
         }
 
-        val cliArgs = buildCliArguments(request)
+        val isV1 = isLegacyV1YprCtlJar(yprCtlJar)
+        val cliArgs = buildCliArguments(request, legacyV1Jar = isV1)
         val fullParams = buildList {
             add("-Dfile.encoding=UTF-8")
             add("-jar")
             add(yprCtlJar.toAbsolutePath().toString())
             addAll(cliArgs)
         }
+
+        // Create a project-isolated mvn shim inside <discDir>/.yoncode-bin so internal `mvn` calls spawned by
+        // iuap-ypr-ctl automatically bind the project's `.yoncode/settings.xml` and ignore stale _remote.repositories
+        // without touching global ~/.m2/settings.xml or user PATH.
+        val shimDir = runCatching {
+            val realMvn = BipMavenRunner.resolveMavenExecutable(project, request.discDirectory)
+            ensureDiscMavenShim(request.discDirectory, realMvn, request.settingsXmlPath)
+        }.getOrNull()
+
+        val pathEntries = buildList {
+            shimDir?.let { add(it.toAbsolutePath().toString()) }
+            add(javaHome.resolve("bin").toAbsolutePath().toString())
+            EnvironmentUtil.getValue("PATH")?.split(File.pathSeparator)?.filter { it.isNotBlank() }?.let { addAll(it) }
+            System.getenv("PATH")?.split(File.pathSeparator)?.filter { it.isNotBlank() }?.let { addAll(it) }
+            if (!SystemInfo.isWindows) {
+                add("/opt/homebrew/bin")
+                add("/usr/local/bin")
+            }
+        }.distinct()
+
         return GeneralCommandLine(javaBin.toAbsolutePath().toString())
             .withWorkDirectory(request.discDirectory.toFile())
             .withParameters(fullParams)
             .withEnvironment("JAVA_HOME", javaHome.toAbsolutePath().toString())
+            .withEnvironment("PATH", pathEntries.joinToString(File.pathSeparator))
+    }
+
+    internal fun ensureDiscMavenShim(discDirectory: Path, realMvnExecutable: Path, settingsXml: Path): Path {
+        val shimDir = discDirectory.resolve(".yoncode-bin")
+        Files.createDirectories(shimDir)
+        val realMvnStr = realMvnExecutable.toAbsolutePath().toString()
+        val settingsStr = settingsXml.toAbsolutePath().toString()
+        val trackingFlag = "-Daether.enhancedLocalRepository.trackingFilename=_disabled_"
+
+        if (SystemInfo.isWindows) {
+            val cmdShim = shimDir.resolve("mvn.cmd")
+            val content = "@echo off\r\n\"$realMvnStr\" $trackingFlag -s \"$settingsStr\" %*\r\n"
+            Files.writeString(cmdShim, content, StandardCharsets.UTF_8)
+        } else {
+            val shShim = shimDir.resolve("mvn")
+            val content = "#!/bin/sh\nexec \"$realMvnStr\" $trackingFlag -s \"$settingsStr\" \"$@\"\n"
+            Files.writeString(shShim, content, StandardCharsets.UTF_8)
+            runCatching {
+                val perms = Files.getPosixFilePermissions(shShim).toMutableSet()
+                perms.add(PosixFilePermission.OWNER_EXECUTE)
+                perms.add(PosixFilePermission.GROUP_EXECUTE)
+                perms.add(PosixFilePermission.OTHERS_EXECUTE)
+                Files.setPosixFilePermissions(shShim, perms)
+            }
+        }
+        return shimDir
     }
 
     private fun requireModulesCsv(modules: List<String>): String {

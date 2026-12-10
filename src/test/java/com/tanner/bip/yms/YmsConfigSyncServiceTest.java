@@ -112,4 +112,47 @@ public class YmsConfigSyncServiceTest {
         Assert.assertEquals("yonbip-fi-erm", info.getFirst());
         Assert.assertEquals("/yonbip-fi-erm", info.getSecond());
     }
+
+    @Test
+    public void scansYmsSimplifyPluginBootstrapModuleNameAndRootContextWithoutModuleXml() throws Exception {
+        Path ws = temp.newFolder("be-simplify-ws").toPath();
+        Path beParent = Files.createDirectories(ws.resolve("i-fi-demo-be"));
+        Files.writeString(
+                beParent.resolve("pom.xml"),
+                "<project><packaging>pom</packaging><artifactId>i-fi-demo</artifactId><version>1.0.0</version></project>",
+                StandardCharsets.UTF_8
+        );
+
+        Path bootstrapDir = Files.createDirectories(beParent.resolve("dev-i-fi-demo-bootstrap"));
+        Files.writeString(
+                bootstrapDir.resolve("pom.xml"),
+                """
+                <project>
+                  <parent><artifactId>i-fi-demo</artifactId><version>1.0.0</version></parent>
+                  <artifactId>i-fi-demo-bootstrap</artifactId>
+                  <packaging>war</packaging>
+                  <build>
+                    <plugins>
+                      <plugin>
+                        <groupId>com.yonyou.iuap</groupId>
+                        <artifactId>yms-module-simplify-maven-plugin</artifactId>
+                        <configuration>
+                          <moduleName>i-fi-demo</moduleName>
+                          <contextPath>/</contextPath>
+                        </configuration>
+                      </plugin>
+                    </plugins>
+                  </build>
+                </project>
+                """,
+                StandardCharsets.UTF_8
+        );
+
+        YmsWorkspaceScanner.WorkspaceScanResult scan = YmsWorkspaceScanner.scan(ws, 5);
+        Assert.assertEquals(1, scan.getMicroservices().size());
+        YmsWorkspaceScanner.YmsMicroserviceProject ms = scan.getMicroservices().get(0);
+        Assert.assertEquals("i-fi-demo", ms.getModuleName());
+        Assert.assertEquals("/", ms.getContextPath());
+        Assert.assertEquals(beParent, ms.getRootParentPomDir());
+    }
 }
