@@ -57,6 +57,47 @@ public class TableModelUtilTest {
         assertEquals("b-module", selection.excludedModules());
     }
 
+    @Test
+    public void refreshMergePreservesUnappliedSelectionsAndAppliesDefaultsToNewModules() throws Exception {
+        Path home = temporaryFolder.getRoot().toPath();
+        createModule(home, "a-module");
+        createModule(home, "b-module");
+
+        DefaultTableModel unappliedMust = new DefaultTableModel(
+                new Object[][]{
+                        {1, false, "a-module"},
+                        {2, false, "b-module"}
+                },
+                new Object[]{"序号", "选中", "模块名称"});
+        DefaultTableModel unappliedStart = new DefaultTableModel(
+                new Object[][]{
+                        {1, false, "a-module"},
+                        {2, true, "b-module"}
+                },
+                new Object[]{"序号", "启动", "模块名称"});
+
+        // Simulate a newly added module on disk while saved config still had a-module as must
+        createModule(home, "c-new-module");
+        TableModelUtil.ModuleTableData fresh = TableModelUtil.loadModuleData(
+                home.toString(), "a-module,c-new-module", "b-module");
+
+        TableModelUtil.ModuleTableData merged = TableModelUtil.mergeUnappliedSelections(
+                fresh,
+                TableModelUtil.snapshotTableSelections(unappliedMust),
+                TableModelUtil.snapshotTableSelections(unappliedStart)
+        );
+
+        assertEquals(3, merged.mustRows().size());
+        // Existing modules preserve unapplied false/true overrides instead of reverting to saved config
+        assertFalse((Boolean) merged.mustRows().get(0)[1]);
+        assertFalse((Boolean) merged.selectedRows().get(0)[1]);
+        assertFalse((Boolean) merged.mustRows().get(1)[1]);
+        assertTrue((Boolean) merged.selectedRows().get(1)[1]);
+        // Newly discovered module receives default saved/system selection
+        assertTrue((Boolean) merged.mustRows().get(2)[1]);
+        assertTrue((Boolean) merged.selectedRows().get(2)[1]);
+    }
+
     private static void createModule(Path home, String name) throws Exception {
         Path metadata = home.resolve("modules").resolve(name).resolve("META-INF");
         Files.createDirectories(metadata);

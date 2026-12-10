@@ -10,6 +10,7 @@ import com.intellij.testFramework.fixtures.BasePlatformTestCase;
 import com.intellij.ui.components.JBPasswordField;
 import com.tanner.actionsearch.MyChooseByNameItemProvider;
 import com.tanner.actionsearch.NccActionItem;
+import com.tanner.base.UapProjectEnvironment;
 import com.tanner.dbdriver.entity.DatabaseDriverInfo;
 import com.tanner.dbdriver.entity.DriverInfo;
 import com.tanner.devconfig.DevConfigDialog;
@@ -18,9 +19,13 @@ import com.tanner.devconfig.UapDevConfigurable;
 import com.tanner.devconfig.ui.UapDataSourceComponent;
 import com.tanner.devconfig.util.DataSourceUtil;
 import com.tanner.langsearch.LangSearchPanel;
+import com.tanner.prop.entity.DataSourceMeta;
 import com.tanner.script.export.dlg.ScriptExportDlg;
 
 import javax.swing.JComponent;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -153,5 +158,94 @@ public class UapNativeUiComponentsTest extends BasePlatformTestCase {
         assertTrue(MyChooseByNameItemProvider.matches(item, "应收"));
         assertTrue(MyChooseByNameItemProvider.matches(item, "saveaction"));
         assertFalse(MyChooseByNameItemProvider.matches(item, "nonexistent"));
+    }
+
+    public void testDataSourceMutationsStayInMemoryUntilApplyAndDoNotWriteOnCancel() throws Exception {
+        Path tempHome = Files.createTempDirectory("uap-ds-defer-test");
+        Path binDir = Files.createDirectories(tempHome.resolve("ierp/bin"));
+        byte[] originalPropBytes = "<root><dataSource><dataSourceName>nc65</dataSourceName></dataSource></root>"
+                .getBytes(StandardCharsets.UTF_8);
+        Path propFile = binDir.resolve("prop.xml");
+        Files.write(propFile, originalPropBytes);
+
+        UapProjectEnvironment environment = UapProjectEnvironment.getInstance(getProject());
+        String previousHome = environment.getUapHomePath();
+        environment.setUapHomePath("");
+
+        UapDevConfigPanel panel = new UapDevConfigPanel(getProject(), true);
+        try {
+            environment.setUapHomePath(tempHome.toString());
+            panel.homeField().setText(tempHome.toString());
+            UapDataSourceComponent ds = panel.getDataSourceComponent();
+            ds.markDataSourcesLoaded(tempHome.toString(), originalPropBytes);
+
+            DriverInfo mysqlDriver = new DriverInfo();
+            mysqlDriver.setDriverType("MySQL8");
+            mysqlDriver.setDriverClass("com.mysql.cj.jdbc.Driver");
+            mysqlDriver.setDriverUrl("jdbc:mysql://127.0.0.1:3306/ncc");
+            DatabaseDriverInfo dbType = new DatabaseDriverInfo();
+            dbType.setDatabaseType("MYSQL");
+            dbType.setDatabase(new DriverInfo[]{mysqlDriver});
+            DataSourceUtil.fillCombo(ds.databaseTypeBox(), new DatabaseDriverInfo[]{dbType}, ds);
+
+            DataSourceMeta prodMeta = new DataSourceMeta();
+            prodMeta.setDataSourceName("nc65");
+            prodMeta.setDatabaseType("MYSQL");
+            prodMeta.setDriverClassName("com.mysql.cj.jdbc.Driver");
+            prodMeta.setDatabaseUrl("jdbc:mysql://127.0.0.1:3306/nc65");
+            prodMeta.setUser("root");
+            prodMeta.setPassword("secret");
+            DataSourceUtil.fillCombo(ds.databaseBox(), new DataSourceMeta[]{prodMeta}, ds);
+
+            // Merely selecting/inspecting a datasource should NOT mark settings dirty
+            ds.databaseBox().setSelectedIndex(-1);
+            ds.databaseBox().setSelectedIndex(0);
+            assertFalse("Inspecting an existing datasource should not mark panel dirty", panel.isModified());
+
+            // Copy, promote to design, mark base, and remove must stay in-memory without touching prop.xml
+            ds.copyDataSourceInMemory("nc65_copy");
+            assertTrue("Copying datasource must mark panel modified", panel.isModified());
+            ds.markSelectedAsBaseInMemory();
+            ds.promoteSelectedToDesignInMemory();
+            assertEquals("design", ds.databaseBox().getSelectedItem());
+            ds.removeDataSourceInMemory("nc65_copy");
+
+            org.junit.Assert.assertArrayEquals(
+                    "prop.xml on disk must remain untouched before Apply/OK (Cancel safe)",
+                    originalPropBytes,
+                    Files.readAllBytes(propFile)
+            );
+        } finally {
+            Disposer.dispose(panel);
+            environment.setUapHomePath(previousHome);
+            com.intellij.openapi.util.io.FileUtil.delete(tempHome.toFile());
+        }
+    }
+
+    public void testClearingNcHomePersistsEmptyPathInsteadOfFakeSave() throws Exception {
+        UapProjectEnvironment environment = UapProjectEnvironment.getInstance(getProject());
+        String previousHome = environment.getUapHomePath();
+        String previousVersion = environment.getUapVersion();
+        environment.setUapHomePath("/tmp/previously-configured-nchome");
+        environment.setUapVersion("ncc2105");
+
+        UapDevConfigPanel panel = new UapDevConfigPanel(getProject(), true);
+        try {
+            assertEquals("/tmp/previously-configured-nchome", panel.homeField().getText());
+            panel.homeField().setText("");
+            assertTrue("Clearing a configured NC Home must mark panel modified", panel.isModified());
+
+            assertEquals(UapDevConfigPanel.SaveOutcome.CLEARED_HOME, panel.saveAll());
+            assertEquals("", environment.getUapHomePath());
+            assertEquals("", environment.getUapVersion());
+            assertFalse(panel.isModified());
+
+            // Saving again when already blank is a true no-op
+            assertEquals(UapDevConfigPanel.SaveOutcome.NO_OP, panel.saveAll());
+        } finally {
+            Disposer.dispose(panel);
+            environment.setUapHomePath(previousHome);
+            environment.setUapVersion(previousVersion);
+        }
     }
 }

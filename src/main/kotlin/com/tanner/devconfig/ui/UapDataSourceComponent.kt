@@ -97,8 +97,12 @@ class UapDataSourceComponent @JvmOverloads constructor(
     }
 
     private val connectionChangeListeners = mutableListOf<() -> Unit>()
+    private val mutationListeners = mutableListOf<() -> Unit>()
     private val loadingStateListeners = mutableListOf<(Boolean) -> Unit>()
     private val loadStatusListeners = mutableListOf<(String?, Boolean) -> Unit>()
+
+    private var populatingFields = false
+    private var currentFieldsModified = false
 
     val component: JPanel
 
@@ -188,9 +192,25 @@ class UapDataSourceComponent @JvmOverloads constructor(
         dbBox.addItemListener { event ->
             if (event.stateChange == ItemEvent.SELECTED) {
                 val dsName = dbBox.selectedItem as? String
-                if (!dsName.isNullOrBlank() && dsMetaMap.containsKey(dsName)) {
-                    currMeta = dsMetaMap[dsName]
-                    DataSourceUtil.fillDataSourceMeta(this)
+                if (!isDataSourceLoading && !populatingFields && currentFieldsModified) {
+                    val previousMeta = currMeta
+                    if (previousMeta != null && dsMetaMap[previousMeta.dataSourceName] === previousMeta) {
+                        try {
+                            DataSourceUtil.syncCurrDataSourceValue(this)
+                        } catch (_: BusinessException) {
+                            // Keep user in-flight values if current selection had incomplete driver/url
+                        }
+                    }
+                }
+                populatingFields = true
+                try {
+                    if (!dsName.isNullOrBlank() && dsMetaMap.containsKey(dsName)) {
+                        currMeta = dsMetaMap[dsName]
+                        DataSourceUtil.fillDataSourceMeta(this)
+                    }
+                    currentFieldsModified = false
+                } finally {
+                    populatingFields = false
                 }
                 refreshCompactSummary()
                 fireConnectionChanged()
@@ -200,18 +220,31 @@ class UapDataSourceComponent @JvmOverloads constructor(
         dbTypeBox.addItemListener { event ->
             if (event.stateChange == ItemEvent.SELECTED) {
                 onSelectedDatabaseTypeChanged()
+                if (!populatingFields && !isDataSourceLoading) {
+                    currentFieldsModified = true
+                    fireMutated()
+                }
             }
         }
 
         dbTypeBox.addPropertyChangeListener("model") {
             if (!isDataSourceLoading && currMeta == null && dbTypeBox.selectedItem != null) {
-                onSelectedDatabaseTypeChanged()
+                populatingFields = true
+                try {
+                    onSelectedDatabaseTypeChanged()
+                } finally {
+                    populatingFields = false
+                }
             }
         }
 
         driverBox.addItemListener { event ->
             if (event.stateChange == ItemEvent.SELECTED) {
                 onSelectedDriverChanged()
+                if (!populatingFields && !isDataSourceLoading) {
+                    currentFieldsModified = true
+                    fireMutated()
+                }
             }
         }
 
@@ -219,6 +252,10 @@ class UapDataSourceComponent @JvmOverloads constructor(
             override fun textChanged(e: DocumentEvent) {
                 refreshCompactSummary()
                 fireConnectionChanged()
+                if (!populatingFields && !isDataSourceLoading) {
+                    currentFieldsModified = true
+                    fireMutated()
+                }
             }
         }
         listOf(hostText, portText, dbNameText, oidText, userText, pwdText).forEach {
@@ -290,6 +327,10 @@ class UapDataSourceComponent @JvmOverloads constructor(
 
     private fun fireConnectionChanged() {
         connectionChangeListeners.forEach { it.invoke() }
+    }
+
+    private fun fireMutated() {
+        mutationListeners.forEach { it.invoke() }
     }
 
     private fun runActionWithFeedback(anchor: JComponent, block: () -> Unit) {
@@ -394,20 +435,33 @@ class UapDataSourceComponent @JvmOverloads constructor(
         )?.trim().orEmpty()
 
         if (newName.isEmpty()) return
+        copyDataSourceInMemory(newName)
+        UapNotifications.showInlineBalloon(copyBtn, "已复制数据源：$newName（点击应用后保存）", MessageType.INFO)
+    }
 
+    @Throws(BusinessException::class)
+    fun copyDataSourceInMemory(newName: String) {
+        DataSourceUtil.ensureDataSourceLoaded(this)
+        val current = currMeta ?: throw BusinessException("请先选择要复制的数据源")
         DataSourceUtil.syncCurrDataSourceValue(this)
         val newMeta = (current.clone() as DataSourceMeta).apply {
             isBase = false
             dataSourceName = newName
         }
         dsMetaMap[newName] = newMeta
-        dbBox.addItem(newName)
-        dbBox.selectedItem = newName
-        currMeta = newMeta
-        devChx.isSelected = newName == "design"
-        baseChx.isSelected = false
-        DataSourceUtil.saveDesignDataSourceMeta(this)
-        UapNotifications.showInlineBalloon(copyBtn, "已复制数据源：$newName", MessageType.INFO)
+        populatingFields = true
+        try {
+            dbBox.addItem(newName)
+            dbBox.selectedItem = newName
+            currMeta = newMeta
+            DataSourceUtil.fillDataSourceMeta(this)
+            currentFieldsModified = false
+        } finally {
+            populatingFields = false
+        }
+        refreshCompactSummary()
+        fireConnectionChanged()
+        fireMutated()
     }
 
     @Throws(BusinessException::class)
@@ -426,19 +480,35 @@ class UapDataSourceComponent @JvmOverloads constructor(
         }
         val confirmed = MessageDialogBuilder.yesNo(
             "删除数据源",
-            "确定要删除数据源 \"$dsName\" 吗？此操作将直接写回 prop.xml。"
-        ).yesText("删除").noText("取消").asWarning().ask(component)
+            "确定要移除数据源 \"$dsName\" 吗？点击“应用”或“确定”后将正式写入 prop.xml。"
+        ).yesText("移除").noText("取消").asWarning().ask(component)
         if (!confirmed) return
 
+        removeDataSourceInMemory(dsName)
+        UapNotifications.showInlineBalloon(delBtn, "已移除数据源：$dsName（点击应用后保存）", MessageType.INFO)
+    }
+
+    @Throws(BusinessException::class)
+    fun removeDataSourceInMemory(dsName: String) {
+        DataSourceUtil.ensureDataSourceLoaded(this)
+        if (dsName == "design") {
+            throw BusinessException("开发数据源 (design) 不能删除")
+        }
+        val count = dbBox.itemCount
+        if (count <= 1) {
+            throw BusinessException("至少需要保留一个数据源")
+        }
         var nextIndex = dbBox.selectedIndex
         if (nextIndex == count - 1) {
             nextIndex -= 1
         }
-        dbBox.removeItem(dsName)
-        dbBox.selectedIndex = nextIndex
+        currentFieldsModified = false
         dsMetaMap.remove(dsName)
-        DataSourceUtil.saveDesignDataSourceMeta(this)
-        UapNotifications.showInlineBalloon(delBtn, "已删除数据源：$dsName", MessageType.INFO)
+        dbBox.removeItem(dsName)
+        if (nextIndex >= 0 && nextIndex < dbBox.itemCount) {
+            dbBox.selectedIndex = nextIndex
+        }
+        fireMutated()
     }
 
     @Throws(BusinessException::class)
@@ -450,6 +520,15 @@ class UapDataSourceComponent @JvmOverloads constructor(
             UapNotifications.showInlineBalloon(setDevBtn, "当前已经是开发数据源 (design)", MessageType.INFO)
             return
         }
+        promoteSelectedToDesignInMemory()
+        UapNotifications.showInlineBalloon(setDevBtn, "已将 \"$dsName\" 同步至开发库 design（点击应用后保存）", MessageType.INFO)
+    }
+
+    @Throws(BusinessException::class)
+    fun promoteSelectedToDesignInMemory() {
+        DataSourceUtil.ensureDataSourceLoaded(this)
+        val dsName = dbBox.selectedItem as? String
+        if (dbBox.selectedIndex < 0 || dsName.isNullOrBlank() || dsName == "design") return
         DataSourceUtil.syncCurrDataSourceValue(this)
         val source = dsMetaMap[dsName] ?: return
         val cloned = (source.clone() as DataSourceMeta).apply {
@@ -458,12 +537,21 @@ class UapDataSourceComponent @JvmOverloads constructor(
         }
         val hadDesign = dsMetaMap.containsKey("design")
         dsMetaMap["design"] = cloned
-        if (!hadDesign) {
-            dbBox.insertItemAt("design", 0)
+        currentFieldsModified = false
+        populatingFields = true
+        try {
+            if (!hadDesign) {
+                dbBox.insertItemAt("design", 0)
+            }
+            dbBox.selectedItem = "design"
+            currMeta = cloned
+            DataSourceUtil.fillDataSourceMeta(this)
+        } finally {
+            populatingFields = false
         }
-        dbBox.selectedItem = "design"
-        DataSourceUtil.saveDesignDataSourceMeta(this)
-        UapNotifications.showInlineBalloon(setDevBtn, "已将 \"$dsName\" 同步为开发数据源 (design)", MessageType.INFO)
+        refreshCompactSummary()
+        fireConnectionChanged()
+        fireMutated()
     }
 
     @Throws(BusinessException::class)
@@ -474,11 +562,21 @@ class UapDataSourceComponent @JvmOverloads constructor(
             UapNotifications.showInlineBalloon(setBaseBtn, "开发数据源 (design) 不能设为基准库", MessageType.WARNING)
             return
         }
+        markSelectedAsBaseInMemory()
+        UapNotifications.showInlineBalloon(setBaseBtn, "已将 \"${current.dataSourceName}\" 设为基准库（点击应用后保存）", MessageType.INFO)
+    }
+
+    @Throws(BusinessException::class)
+    fun markSelectedAsBaseInMemory() {
+        DataSourceUtil.ensureDataSourceLoaded(this)
+        val current = currMeta ?: throw BusinessException("请先选择数据源")
+        if (current.isDesign) {
+            throw BusinessException("开发数据源 (design) 不能设为基准库")
+        }
         dsMetaMap.values.forEach { meta -> meta.isBase = (meta === current) }
         baseChx.isSelected = true
         devChx.isSelected = false
-        DataSourceUtil.saveDesignDataSourceMeta(this)
-        UapNotifications.showInlineBalloon(setBaseBtn, "已将 \"${current.dataSourceName}\" 设为基准库", MessageType.INFO)
+        fireMutated()
     }
 
     // --- Public lifecycle & convenience methods ---
@@ -492,6 +590,10 @@ class UapDataSourceComponent @JvmOverloads constructor(
 
     fun addConnectionChangeListener(listener: () -> Unit) {
         connectionChangeListeners.add(listener)
+    }
+
+    fun addMutationListener(listener: () -> Unit) {
+        mutationListeners.add(listener)
     }
 
     fun addLoadingStateListener(listener: (Boolean) -> Unit) {
@@ -524,9 +626,16 @@ class UapDataSourceComponent @JvmOverloads constructor(
         return loadVersionCounter.incrementAndGet()
     }
 
+    fun cancelPendingLoad() {
+        beginDataSourceLoad()
+        loadingState.set(false)
+    }
+
     override fun markDataSourcesLoaded(homePath: String?, propXml: ByteArray?) {
         loadedHome = homePath
         loadedXmlBytes = propXml
+        currentFieldsModified = false
+        isDataSourceLoading = false
         refreshCompactSummary()
     }
 
@@ -578,6 +687,7 @@ class UapDataSourceComponent @JvmOverloads constructor(
             loadVersionCounter.incrementAndGet()
             loadingState.set(false)
             connectionChangeListeners.clear()
+            mutationListeners.clear()
             loadingStateListeners.clear()
             loadStatusListeners.clear()
         }

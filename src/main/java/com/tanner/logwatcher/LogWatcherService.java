@@ -14,19 +14,21 @@ import java.nio.charset.Charset;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
+import java.util.Queue;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.ConcurrentLinkedQueue;
-import java.util.Queue;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 
 public class LogWatcherService implements Disposable {
+
+    static final int MAX_PENDING_LINES = 5000;
 
     private final String[] logFileNames = {"nc-log.log"};
     private volatile boolean disposed;
@@ -36,7 +38,9 @@ public class LogWatcherService implements Disposable {
     private final Charset charset = Charset.forName("GB2312");
     private final List<Tailer> tailers = new ArrayList<>();
     private final Set<Path> watchedFiles = ConcurrentHashMap.newKeySet();
-    private final ConcurrentLinkedQueue<String> pendingOutput = new ConcurrentLinkedQueue<>();
+    private final Object outputLock = new Object();
+    private final ArrayDeque<String> pendingOutput = new ArrayDeque<>();
+    private long droppedLines;
     private final ScheduledExecutorService scanner = Executors.newSingleThreadScheduledExecutor(
             runnable -> {
                 Thread thread = new Thread(runnable, "uap-log-watcher-scanner");
@@ -179,7 +183,13 @@ public class LogWatcherService implements Disposable {
         if (message == null || disposed) {
             return;
         }
-        pendingOutput.offer(message);
+        synchronized (outputLock) {
+            if (pendingOutput.size() >= MAX_PENDING_LINES) {
+                pendingOutput.pollFirst();
+                droppedLines++;
+            }
+            pendingOutput.addLast(message);
+        }
     }
 
     public void setPaused(boolean paused) {
@@ -192,10 +202,10 @@ public class LogWatcherService implements Disposable {
 
     private void flushPendingOutput() {
         ConsoleView currentConsole = consoleView;
-        if (currentConsole == null || disposed || paused || pendingOutput.isEmpty()) {
+        if (currentConsole == null || disposed || paused) {
             return;
         }
-        String text = drainMessages(pendingOutput, 500);
+        String text = drainBufferedBatch(500);
         if (text.isEmpty()) {
             return;
         }
@@ -207,6 +217,35 @@ public class LogWatcherService implements Disposable {
                     }
                 }
         );
+    }
+
+    String drainBufferedBatch(int limit) {
+        synchronized (outputLock) {
+            if (pendingOutput.isEmpty() && droppedLines == 0) {
+                return "";
+            }
+            StringBuilder batch = new StringBuilder();
+            if (droppedLines > 0) {
+                batch.append("[提示] 暂停或高吞吐期间已省略 ")
+                        .append(droppedLines)
+                        .append(" 行旧日志\n");
+                droppedLines = 0;
+            }
+            batch.append(drainMessages(pendingOutput, limit));
+            return batch.toString();
+        }
+    }
+
+    int pendingLineCount() {
+        synchronized (outputLock) {
+            return pendingOutput.size();
+        }
+    }
+
+    long droppedLineCount() {
+        synchronized (outputLock) {
+            return droppedLines;
+        }
     }
 
     static String drainMessages(Queue<String> messages, int limit) {
@@ -238,7 +277,10 @@ public class LogWatcherService implements Disposable {
         scanner.shutdown();
         outputTask.cancel(false);
         outputDispatcher.shutdownNow();
-        pendingOutput.clear();
+        synchronized (outputLock) {
+            pendingOutput.clear();
+            droppedLines = 0;
+        }
         consoleView = null;
     }
 

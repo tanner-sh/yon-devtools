@@ -19,10 +19,12 @@ import java.io.InputStream;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
-import java.util.Set;
+import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 
 public class TableModelUtil {
 
@@ -100,6 +102,44 @@ public class TableModelUtil {
     }
 
     public record ModuleTableData(List<Object[]> mustRows, List<Object[]> selectedRows) {
+    }
+
+    public static Map<String, Boolean> snapshotTableSelections(TableModel model) {
+        Map<String, Boolean> selections = new HashMap<>(model.getRowCount());
+        for (int row = 0; row < model.getRowCount(); row++) {
+            Object name = model.getValueAt(row, 2);
+            if (name != null) {
+                selections.put(String.valueOf(name), Boolean.TRUE.equals(model.getValueAt(row, 1)));
+            }
+        }
+        return selections;
+    }
+
+    public static ModuleTableData mergeUnappliedSelections(
+            ModuleTableData freshData,
+            Map<String, Boolean> mustSelections,
+            Map<String, Boolean> startSelections) {
+        if ((mustSelections == null || mustSelections.isEmpty())
+                && (startSelections == null || startSelections.isEmpty())) {
+            return freshData;
+        }
+        List<Object[]> mergedMust = new ArrayList<>(freshData.mustRows().size());
+        for (Object[] row : freshData.mustRows()) {
+            String moduleName = String.valueOf(row[2]);
+            boolean checked = mustSelections != null && mustSelections.containsKey(moduleName)
+                    ? mustSelections.get(moduleName)
+                    : Boolean.TRUE.equals(row[1]);
+            mergedMust.add(new Object[]{row[0], checked, row[2]});
+        }
+        List<Object[]> mergedSel = new ArrayList<>(freshData.selectedRows().size());
+        for (Object[] row : freshData.selectedRows()) {
+            String moduleName = String.valueOf(row[2]);
+            boolean checked = startSelections != null && startSelections.containsKey(moduleName)
+                    ? startSelections.get(moduleName)
+                    : Boolean.TRUE.equals(row[1]);
+            mergedSel.add(new Object[]{row[0], checked, row[2]});
+        }
+        return new ModuleTableData(mergedMust, mergedSel);
     }
 
     /**

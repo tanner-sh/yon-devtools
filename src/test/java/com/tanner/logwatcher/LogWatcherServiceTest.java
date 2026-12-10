@@ -77,4 +77,26 @@ public class LogWatcherServiceTest {
         assertEquals("one\ntwo\n", LogWatcherService.drainMessages(messages, 2));
         assertEquals("three\n", LogWatcherService.drainMessages(messages, 2));
     }
+
+    @Test
+    public void boundsPendingLogBufferWhenPausedAndReportsOmittedLineCountOnDrain() {
+        LogWatcherService watcher = new LogWatcherService();
+        try {
+            watcher.setPaused(true);
+            int total = LogWatcherService.MAX_PENDING_LINES + 250;
+            for (int i = 0; i < total; i++) {
+                watcher.appendLog("line-" + i);
+            }
+            assertEquals(LogWatcherService.MAX_PENDING_LINES, watcher.pendingLineCount());
+            assertEquals(250L, watcher.droppedLineCount());
+
+            watcher.setPaused(false);
+            String firstBatch = watcher.drainBufferedBatch(3);
+            org.junit.Assert.assertTrue(firstBatch.startsWith("[提示] 暂停或高吞吐期间已省略 250 行旧日志\n"));
+            org.junit.Assert.assertTrue(firstBatch.contains("line-250\nline-251\nline-252\n"));
+            assertEquals(0L, watcher.droppedLineCount());
+        } finally {
+            watcher.dispose();
+        }
+    }
 }

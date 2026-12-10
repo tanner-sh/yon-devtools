@@ -104,6 +104,12 @@ class UapDevConfigPanel(
         )
     )
 
+    enum class SaveOutcome {
+        NO_OP,
+        CLEARED_HOME,
+        SAVED
+    }
+
     val component: JPanel
     var isLibSynced: Boolean = false
 
@@ -193,15 +199,20 @@ class UapDevConfigPanel(
 
         homeBrowseField.textField.document.addDocumentListener(object : DocumentAdapter() {
             override fun textChanged(event: DocumentEvent) {
-                dataSourceComponent.beginDataSourceLoad()
+                dataSourceComponent.cancelPendingLoad()
                 invalidateModules()
                 isLibSynced = false
                 markDirtyIfInteractive()
-                homeReloadTimer.restart()
+                if (homeBrowseField.text.isBlank()) {
+                    homeReloadTimer.stop()
+                    dataSourceComponent.reloadAsync()
+                } else {
+                    homeReloadTimer.restart()
+                }
             }
         })
 
-        dataSourceComponent.addConnectionChangeListener { markDirtyIfInteractive() }
+        dataSourceComponent.addMutationListener { markDirtyIfInteractive() }
         dataSourceComponent.addLoadingStateListener { loading ->
             if (!loading) {
                 dirtyFlag = isHomePathChanged()
@@ -294,6 +305,17 @@ class UapDevConfigPanel(
         }
         mustTablePanel.setBusy(true)
         selTablePanel.setBusy(true)
+        val preserveUnapplied = isModulesInitialized
+        val currentMustSelections = if (preserveUnapplied) {
+            TableModelUtil.snapshotTableSelections(mustTablePanel.model)
+        } else {
+            emptyMap()
+        }
+        val currentStartSelections = if (preserveUnapplied) {
+            TableModelUtil.snapshotTableSelections(selTablePanel.model)
+        } else {
+            emptyMap()
+        }
         val mustModules = env.must_modules
         val excludedModules = env.ex_modules
 
@@ -301,7 +323,12 @@ class UapDevConfigPanel(
             var result: TableModelUtil.ModuleTableData? = null
             var failure: Exception? = null
             try {
-                result = TableModelUtil.loadModuleData(homePath, mustModules, excludedModules)
+                val freshData = TableModelUtil.loadModuleData(homePath, mustModules, excludedModules)
+                result = if (preserveUnapplied) {
+                    TableModelUtil.mergeUnappliedSelections(freshData, currentMustSelections, currentStartSelections)
+                } else {
+                    freshData
+                }
             } catch (e: Exception) {
                 failure = e
             }
@@ -315,8 +342,13 @@ class UapDevConfigPanel(
                         return@invokeLater
                     }
                     if (result != null) {
-                        mustTablePanel.replaceRows(result.mustRows())
-                        selTablePanel.replaceRows(result.selectedRows())
+                        suppressModifyTracking = true
+                        try {
+                            mustTablePanel.replaceRows(result.mustRows())
+                            selTablePanel.replaceRows(result.selectedRows())
+                        } finally {
+                            suppressModifyTracking = false
+                        }
                         isModulesInitialized = true
                     }
                 } finally {
@@ -339,10 +371,13 @@ class UapDevConfigPanel(
     fun isModified(): Boolean = !dataSourceComponent.isDataSourceLoading && (dirtyFlag || isHomePathChanged())
 
     fun reset() {
+        invalidateModules()
         suppressModifyTracking = true
         try {
             val environment = UapProjectEnvironment.getInstance(project)
             homeBrowseField.text = environment?.uapHomePath.orEmpty()
+            mustTablePanel.clearRows()
+            selTablePanel.clearRows()
             dirtyFlag = false
         } finally {
             suppressModifyTracking = false
@@ -350,8 +385,6 @@ class UapDevConfigPanel(
         dataSourceComponent.reloadAsync()
         if (tabbedPane.selectedIndex == 1) {
             loadModulesAsync(force = true)
-        } else {
-            invalidateModules()
         }
     }
 
@@ -370,17 +403,35 @@ class UapDevConfigPanel(
     }
 
     @Throws(BusinessException::class)
-    fun saveAll() {
+    fun saveAll(): SaveOutcome {
         val homePath = homeBrowseField.text.trim()
+        val environment = UapProjectEnvironment.getInstance(project)
         if (homePath.isEmpty()) {
+            val hadSavedHome = if (environment != null && !environment.uapHomePath.isNullOrBlank()) {
+                environment.uapHomePath = ""
+                environment.uapVersion = ""
+                true
+            } else {
+                false
+            }
+            dataSourceComponent.beginDataSourceLoad()
+            suppressModifyTracking = true
+            try {
+                mustTablePanel.clearRows()
+                selTablePanel.clearRows()
+            } finally {
+                suppressModifyTracking = false
+            }
+            invalidateModules()
+            isLibSynced = false
             dirtyFlag = false
-            return
+            return if (hadSavedHome) SaveOutcome.CLEARED_HOME else SaveOutcome.NO_OP
         }
+
         DataSourceUtil.ensureDataSourceLoaded(dataSourceComponent)
         val homeChanged = isHomePathChanged()
         DataSourceUtil.saveDesignDataSourceMeta(dataSourceComponent)
 
-        val environment = UapProjectEnvironment.getInstance(project)
         if (environment != null) {
             environment.uapHomePath = homePath
             environment.uapVersion = UapUtil.getUapVersion(homePath)
@@ -402,13 +453,19 @@ class UapDevConfigPanel(
             TableModelUtil.saveModuleConfig(project, mustTablePanel.model, selTablePanel.model)
         }
         dirtyFlag = false
+        return SaveOutcome.SAVED
     }
 
     @Throws(ConfigurationException::class)
     fun applyFromConfigurable() {
         try {
-            saveAll()
-            UapNotifications.info(project, "UAP 配置已保存", "NC Home 与数据源配置已应用")
+            when (saveAll()) {
+                SaveOutcome.SAVED ->
+                    UapNotifications.info(project, "UAP 配置已保存", "NC Home 与数据源配置已应用")
+                SaveOutcome.CLEARED_HOME ->
+                    UapNotifications.info(project, "UAP 配置已清空", "已解除当前项目的 NC Home 绑定")
+                SaveOutcome.NO_OP -> Unit
+            }
         } catch (e: BusinessException) {
             throw ConfigurationException(e.message ?: "保存 UAP 配置失败")
         }
