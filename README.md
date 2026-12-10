@@ -18,7 +18,7 @@
 - 底部 `Yon DevTools` 工具窗口：日志实时监控与多语资源包检索直跳
 
 ### 2. YonBIP 旗舰版开发（零全局污染）
-- 项目级 Maven（`.yoncode/settings.xml`）与前端 `.npmrc` 依赖托管及源码同步
+- 项目级 Maven（`.yon-devtools/maven/settings.xml`）与前端 `.npmrc` 依赖托管及源码同步
 - 本地 YMS 微服务一键部署、远端配置与 SSL 证书同步及 IDEA 原生 Debug 调试
 - 前端本地开发服务（MDF / YNF `npm run debug/dev`）隔离控制台一键启动
 - 独立 Chrome 实例拉起并通过 CDP 自动注入 `rdbga` 路由 Cookie 打开联调工作台

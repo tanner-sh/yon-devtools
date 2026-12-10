@@ -5,7 +5,11 @@ import com.intellij.openapi.actionSystem.CommonDataKeys
 import com.intellij.openapi.fileChooser.FileChooser
 import com.intellij.openapi.fileChooser.FileChooserDescriptor
 import com.intellij.openapi.fileChooser.FileChooserDescriptorFactory
+import com.intellij.openapi.fileEditor.FileDocumentManager
 import com.intellij.openapi.fileEditor.OpenFileDescriptor
+import com.intellij.openapi.module.ModuleManager
+import com.intellij.openapi.project.Project
+import com.intellij.openapi.roots.CompilerModuleExtension
 import com.intellij.openapi.ui.DialogPanel
 import com.intellij.openapi.ui.DialogWrapper
 import com.intellij.openapi.ui.MessageDialogBuilder
@@ -13,7 +17,9 @@ import com.intellij.openapi.ui.TextFieldWithBrowseButton
 import com.intellij.openapi.ui.ValidationInfo
 import com.intellij.openapi.util.io.FileUtil
 import com.intellij.openapi.vfs.LocalFileSystem
+import com.intellij.openapi.vfs.VfsUtil
 import com.intellij.openapi.vfs.VirtualFile
+import com.intellij.task.ProjectTaskManager
 import com.intellij.ui.ListSpeedSearch
 import com.intellij.ui.OnePixelSplitter
 import com.intellij.ui.ToolbarDecorator
@@ -30,6 +36,7 @@ import com.intellij.ui.dsl.builder.panel
 import com.intellij.util.ui.JBUI
 import com.intellij.util.ui.UIUtil
 import com.tanner.base.UapProjectEnvironment
+import com.tanner.base.YonDevToolsPaths
 import com.tanner.ui.UapBackgroundTasks
 import com.tanner.ui.UapNotifications
 import com.tanner.ui.UapUiComponents
@@ -62,6 +69,7 @@ class PatcherDialog(private val event: AnActionEvent) : DialogWrapper(event.proj
     private val uapVersionField = JBTextField()
     private val serverNameField = JBTextField("nccloud")
 
+    private val autoCompileCheckBox = JBCheckBox("导出前自动增量编译", true)
     private val srcFlagCheckBox = JBCheckBox("包含 Java 源文件", true)
     private val cloudFlagCheckBox = JBCheckBox("Cloud 前端补丁模式")
     private val needDeployCheckBox = JBCheckBox("生成中间件部署信息")
@@ -148,6 +156,7 @@ class PatcherDialog(private val event: AnActionEvent) : DialogWrapper(event.proj
 
             group("导出选项") {
                 row {
+                    cell(autoCompileCheckBox)
                     cell(srcFlagCheckBox)
                     cell(needDeployCheckBox)
                     cell(needClearSwingCache)
@@ -263,16 +272,16 @@ class PatcherDialog(private val event: AnActionEvent) : DialogWrapper(event.proj
 
     private fun loadDefaults() {
         val environment = UapProjectEnvironment.getInstance(event.project)
-        var lastPatcherPath = environment?.lastPatcherPath
+        val defaultDir = YonDevToolsPaths.resolveDefaultExportDir(
+            environment?.lastPatcherPath,
+            environment?.mostRecentExportPath()
+        )
         var userName = environment?.developer
         val version = environment?.uapVersion.orEmpty()
-        if (lastPatcherPath.isNullOrBlank() || !File(lastPatcherPath).exists()) {
-            lastPatcherPath = System.getProperty("user.home")
-        }
         if (userName.isNullOrBlank()) {
             userName = System.getProperty("user.name", "developer")
         }
-        savePathField.text = FileUtil.toSystemDependentName(lastPatcherPath.orEmpty())
+        savePathField.text = FileUtil.toSystemDependentName(defaultDir.toString())
         developerField.text = userName
         uapVersionField.text = version
         if (version == "fbip81") {
@@ -344,6 +353,60 @@ class PatcherDialog(private val event: AnActionEvent) : DialogWrapper(event.proj
             }
         }
 
+        if (autoCompileCheckBox.isSelected && project != null && !project.isDisposed) {
+            FileDocumentManager.getInstance().saveAllDocuments()
+            isOKActionEnabled = false
+            ProjectTaskManager.getInstance(project)
+                .compile(*selectedFiles)
+                .onSuccess { result ->
+                    if (dialogDisposed || project.isDisposed) {
+                        return@onSuccess
+                    }
+                    if (result.isAborted) {
+                        isOKActionEnabled = true
+                        return@onSuccess
+                    }
+                    if (result.hasErrors()) {
+                        isOKActionEnabled = true
+                        UapNotifications.error(project, "增量编译未通过", "请先修复编译错误后再导出补丁")
+                        return@onSuccess
+                    }
+                    refreshCompilerOutputs(project)
+                    runExportTask(project, util, output, replaceExisting, exportPath, developerName, versionText)
+                }
+                .onError { err ->
+                    if (!dialogDisposed) {
+                        isOKActionEnabled = true
+                        UapNotifications.error(
+                            project,
+                            "增量编译异常",
+                            err.message ?: "自动编译未能完成，请手动编译模块后重试"
+                        )
+                    }
+                }
+        } else {
+            runExportTask(project, util, output, replaceExisting, exportPath, developerName, versionText)
+        }
+    }
+
+    private fun refreshCompilerOutputs(project: Project) {
+        val outputDirs = ModuleManager.getInstance(project).modules.mapNotNull { mod ->
+            CompilerModuleExtension.getInstance(mod)?.compilerOutputPath
+        }
+        if (outputDirs.isNotEmpty()) {
+            VfsUtil.markDirtyAndRefresh(false, true, true, *outputDirs.toTypedArray())
+        }
+    }
+
+    private fun runExportTask(
+        project: Project?,
+        util: ExportPatcherUtil,
+        output: Path,
+        replaceExisting: Boolean,
+        exportPath: String,
+        developerName: String,
+        versionText: String
+    ) {
         UapBackgroundTasks.run(
             project = project,
             title = "正在打包导出 UAP 补丁…",
@@ -378,7 +441,7 @@ class PatcherDialog(private val event: AnActionEvent) : DialogWrapper(event.proj
         super.dispose()
     }
 
-    override fun getDimensionServiceKey(): String = "uap.patcher.export.dialog.v3"
+    override fun getDimensionServiceKey(): String = "yon.devtools.uap.patcher.export.dialog"
 
     override fun getPreferredFocusedComponent(): JComponent = patcherNameField
 

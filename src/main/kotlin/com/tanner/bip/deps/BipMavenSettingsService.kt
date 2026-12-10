@@ -3,6 +3,7 @@ package com.tanner.bip.deps
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.util.SystemInfo
 import com.intellij.openapi.util.text.StringUtil
+import com.tanner.base.YonDevToolsPaths
 import com.tanner.bip.config.BipCredentialStore
 import com.tanner.bip.config.BipProjectSettings
 import java.nio.charset.StandardCharsets
@@ -18,8 +19,8 @@ import kotlin.io.path.isRegularFile
 
 object BipMavenSettingsService {
 
-    const val RELATIVE_SETTINGS_DIR: String = ".yoncode"
-    const val SETTINGS_FILE_NAME: String = "settings.xml"
+    const val RELATIVE_SETTINGS_PATH: String = "${YonDevToolsPaths.WORK_DIR_NAME}/maven/${YonDevToolsPaths.SETTINGS_XML_NAME}"
+    const val SETTINGS_FILE_NAME: String = YonDevToolsPaths.SETTINGS_XML_NAME
 
     private val LOCAL_REPO_TAG_REGEX = Regex("<localRepository>\\s*([^<]+?)\\s*</localRepository>", RegexOption.DOT_MATCHES_ALL)
     private val REPO_URL_TAG_REGEX = Regex("<url>\\s*(https?://[^<]+?)\\s*</url>", RegexOption.IGNORE_CASE)
@@ -29,25 +30,6 @@ object BipMavenSettingsService {
     private const val YONYOU_PUBLIC_REPO_URL: String = "https://repo.yyrd.com/artifactory/yonyou-public/"
     private const val YONYOU_REMOTE_CACHE_ID: String = "maven-yonyou-remote-cache"
     private const val YONYOU_REMOTE_CACHE_URL: String = "https://repo.yyrd.com/artifactory/maven-yonyou-remote-cache/"
-
-    private val IGNORED_POM_SCAN_DIRS = setOf(
-        ".git",
-        ".idea",
-        ".vscode",
-        ".yoncode",
-        "node_modules",
-        "target",
-        "build",
-        "dist",
-        "yms-home",
-        "web-home",
-        "disks",
-        "disk",
-        "docs",
-        "sql",
-        "yonyoucloud-buildproduct",
-        "NGINX_OSS"
-    )
 
     data class SanitizedRootSettings(
         val effectiveSettingsPath: Path,
@@ -62,12 +44,14 @@ object BipMavenSettingsService {
 
         val basePath = project.basePath ?: "."
         val root = Paths.get(basePath)
+        val managedSettings = YonDevToolsPaths.projectMavenSettingsPath(root)
         val rootSettings = root.resolve(SETTINGS_FILE_NAME)
-        val yoncodeSettings = root.resolve(RELATIVE_SETTINGS_DIR).resolve(SETTINGS_FILE_NAME)
+        val legacyYoncodeSettings = YonDevToolsPaths.legacyYoncodeSettingsPath(root)
         return when {
-            yoncodeSettings.isRegularFile() -> yoncodeSettings
+            managedSettings.isRegularFile() -> managedSettings
             rootSettings.isRegularFile() -> rootSettings
-            else -> yoncodeSettings
+            legacyYoncodeSettings.isRegularFile() -> legacyYoncodeSettings
+            else -> managedSettings
         }
     }
 
@@ -89,7 +73,7 @@ object BipMavenSettingsService {
                 override fun preVisitDirectory(dir: Path, attrs: BasicFileAttributes): FileVisitResult {
                     if (dir != workspaceRoot) {
                         val name = dir.fileName?.toString().orEmpty()
-                        if (name.startsWith(".") || name in IGNORED_POM_SCAN_DIRS) {
+                        if (name.startsWith(".") || name in YonDevToolsPaths.IGNORED_WORKSPACE_DIRS) {
                             return FileVisitResult.SKIP_SUBTREE
                         }
                         val pom = dir.resolve("pom.xml")
@@ -114,29 +98,49 @@ object BipMavenSettingsService {
         val basePath = project.basePath ?: throw IllegalStateException("未找到项目根目录")
         val root = Paths.get(basePath)
         val rootSettings = root.resolve(SETTINGS_FILE_NAME)
-        val yoncodeSettings = root.resolve(RELATIVE_SETTINGS_DIR).resolve(SETTINGS_FILE_NAME)
+        val managedSettings = YonDevToolsPaths.projectMavenSettingsPath(root)
+        val legacyYoncodeSettings = YonDevToolsPaths.legacyYoncodeSettingsPath(root)
 
         val chosenPath = if (!overwriteExisting) {
             val currentlyBound = BipIdeaMavenBridge.getProjectUserSettingsFile(project)?.takeIf { it.isRegularFile() }
             when {
                 currentlyBound != null && currentlyBound.startsWith(root) -> {
-                    if (currentlyBound == rootSettings) {
-                        prepareUsableRootSettingsXml(rootSettings, yoncodeSettings).effectiveSettingsPath
-                    } else {
-                        upgradeExistingSettingsInPlace(currentlyBound)
-                        currentlyBound
+                    when (currentlyBound) {
+                        rootSettings -> prepareUsableRootSettingsXml(rootSettings, managedSettings).effectiveSettingsPath
+                        legacyYoncodeSettings -> migrateLegacySettingsXml(root, legacyYoncodeSettings, managedSettings)
+                        else -> {
+                            upgradeExistingSettingsInPlace(currentlyBound)
+                            currentlyBound
+                        }
                     }
                 }
-                rootSettings.isRegularFile() && !yoncodeSettings.isRegularFile() ->
-                    prepareUsableRootSettingsXml(rootSettings, yoncodeSettings).effectiveSettingsPath
-                else -> ensureYoncodeSettingsXml(project, overwrite = false)
+                managedSettings.isRegularFile() -> ensureManagedSettingsXml(project, overwrite = false)
+                rootSettings.isRegularFile() ->
+                    prepareUsableRootSettingsXml(rootSettings, managedSettings).effectiveSettingsPath
+                legacyYoncodeSettings.isRegularFile() ->
+                    migrateLegacySettingsXml(root, legacyYoncodeSettings, managedSettings)
+                else -> ensureManagedSettingsXml(project, overwrite = false)
             }
         } else {
-            ensureYoncodeSettingsXml(project, overwrite = true)
+            ensureManagedSettingsXml(project, overwrite = true)
         }
 
         BipIdeaMavenBridge.bindProjectSettingsAndSync(project, chosenPath, downloadSources = true)
         return chosenPath
+    }
+
+    private fun migrateLegacySettingsXml(
+        workspaceRoot: Path,
+        legacySettings: Path,
+        managedSettings: Path
+    ): Path {
+        YonDevToolsPaths.ensureProjectMavenSettingsParent(workspaceRoot)
+        if (!managedSettings.isRegularFile() && legacySettings.isRegularFile()) {
+            val raw = Files.readString(legacySettings, StandardCharsets.UTF_8)
+            Files.writeString(managedSettings, raw, StandardCharsets.UTF_8)
+        }
+        upgradeExistingSettingsInPlace(managedSettings)
+        return managedSettings
     }
 
     @JvmStatic
@@ -148,16 +152,21 @@ object BipMavenSettingsService {
         ) {
             return normalizeRepoDomain(fromSettings)
         }
-        // Check if root settings.xml has a private artifactory domain
         val basePath = project.basePath
         if (!basePath.isNullOrBlank()) {
-            val rootSettings = Paths.get(basePath, SETTINGS_FILE_NAME)
-            if (rootSettings.isRegularFile()) {
-                val extracted = extractRepoDomainFromSettingsXml(
-                    runCatching { Files.readString(rootSettings, StandardCharsets.UTF_8) }.getOrNull()
-                )
-                if (!extracted.isNullOrBlank()) {
-                    return normalizeRepoDomain(extracted)
+            val root = Paths.get(basePath)
+            val candidates = listOf(
+                root.resolve(SETTINGS_FILE_NAME),
+                YonDevToolsPaths.legacyYoncodeSettingsPath(root)
+            )
+            for (candidate in candidates) {
+                if (candidate.isRegularFile()) {
+                    val extracted = extractRepoDomainFromSettingsXml(
+                        runCatching { Files.readString(candidate, StandardCharsets.UTF_8) }.getOrNull()
+                    )
+                    if (!extracted.isNullOrBlank()) {
+                        return normalizeRepoDomain(extracted)
+                    }
                 }
             }
         }
@@ -173,15 +182,14 @@ object BipMavenSettingsService {
     }
 
     /**
-     * Checks whether `rootSettings` contains a hardcoded `<localRepository>` from another colleague's machine
-     * (e.g. `/Users/zy/...` on macOS or `D:\...` on Unix), OR declares plain `http://` repositories without
-     * overriding Maven 3.8.1+/3.9+'s `maven-default-http-blocker`. Clones a sanitized copy into
-     * `.yoncode/settings.xml` so git-tracked `settings.xml` remains untouched.
+     * Checks whether `rootSettings` contains a hardcoded `<localRepository>` from another colleague's machine,
+     * OR declares plain `http://` repositories without overriding Maven 3.8.1+/3.9+'s `maven-default-http-blocker`.
+     * Clones a sanitized copy into `.yon-devtools/maven/settings.xml` so git-tracked `settings.xml` remains untouched.
      */
     @JvmStatic
     fun prepareUsableRootSettingsXml(
         rootSettings: Path,
-        yoncodeFallbackTarget: Path
+        managedFallbackTarget: Path
     ): SanitizedRootSettings {
         val rawXml = Files.readString(rootSettings, StandardCharsets.UTF_8)
         val localRepoMatch = LOCAL_REPO_TAG_REGEX.find(rawXml)
@@ -201,9 +209,21 @@ object BipMavenSettingsService {
         if (needsHttpUnblock) {
             sanitizedXml = injectHttpBlockerMirrorOverride(sanitizedXml)
         }
-        Files.createDirectories(yoncodeFallbackTarget.parent)
-        Files.writeString(yoncodeFallbackTarget, sanitizedXml, StandardCharsets.UTF_8)
-        return SanitizedRootSettings(yoncodeFallbackTarget, if (invalidLocalRepo) declaredRepo else null)
+        ensureWorkDirGitignoreIfInsideWorkDir(managedFallbackTarget)
+        Files.createDirectories(managedFallbackTarget.parent)
+        Files.writeString(managedFallbackTarget, sanitizedXml, StandardCharsets.UTF_8)
+        return SanitizedRootSettings(managedFallbackTarget, if (invalidLocalRepo) declaredRepo else null)
+    }
+
+    private fun ensureWorkDirGitignoreIfInsideWorkDir(targetFile: Path) {
+        var cur: Path? = targetFile.parent
+        while (cur != null) {
+            if (cur.fileName?.toString() == YonDevToolsPaths.WORK_DIR_NAME) {
+                cur.parent?.let { YonDevToolsPaths.ensureProjectWorkDir(it) }
+                break
+            }
+            cur = cur.parent
+        }
     }
 
     internal fun requiresYonyouPublicFallback(xmlContent: String): Boolean {
@@ -317,7 +337,6 @@ object BipMavenSettingsService {
     fun isLocalRepositoryPathUsable(rawPath: String): Boolean {
         val trimmed = rawPath.trim()
         if (trimmed.isEmpty()) return true
-        // Windows drive path on Unix/macOS
         if (!SystemInfo.isWindows && Regex("^[a-zA-Z]:[\\\\/]").containsMatchIn(trimmed)) {
             return false
         }
@@ -341,11 +360,6 @@ object BipMavenSettingsService {
         }
     }
 
-    /**
-     * Deletes cached `*.lastUpdated` and `resolver-status.properties` failure markers under `com/yonyou`
-     * so switching from a wrong repository (e.g. public `repo.yyrd.com` 404) to a private Artifactory
-     * retries artifact resolution immediately without waiting 24 hours.
-     */
     @JvmStatic
     fun purgeYonyouLastUpdatedCache(localMavenRepo: Path): Int {
         var deleted = 0
@@ -373,10 +387,15 @@ object BipMavenSettingsService {
     }
 
     @JvmStatic
-    fun ensureYoncodeSettingsXml(project: Project, overwrite: Boolean): Path {
+    fun ensureManagedSettingsXml(project: Project, overwrite: Boolean): Path {
         val basePath = project.basePath ?: throw IllegalStateException("未找到项目根目录")
-        val targetPath = Paths.get(basePath, RELATIVE_SETTINGS_DIR, SETTINGS_FILE_NAME)
+        val root = Paths.get(basePath)
+        val targetPath = YonDevToolsPaths.ensureProjectMavenSettingsParent(root)
         if (overwrite || !targetPath.exists()) {
+            val legacyPath = YonDevToolsPaths.legacyYoncodeSettingsPath(root)
+            if (!overwrite && legacyPath.isRegularFile()) {
+                return migrateLegacySettingsXml(root, legacyPath, targetPath)
+            }
             val effectiveDomain = resolveRecommendedMavenRepoDomain(project)
             val creds = BipCredentialStore.getMavenRepoCredentials(project)
             val xml = renderSettingsXml(
@@ -384,7 +403,6 @@ object BipMavenSettingsService {
                 username = creds?.first,
                 password = creds?.second
             )
-            Files.createDirectories(targetPath.parent)
             Files.writeString(targetPath, xml, StandardCharsets.UTF_8)
         } else {
             upgradeExistingSettingsInPlace(targetPath)

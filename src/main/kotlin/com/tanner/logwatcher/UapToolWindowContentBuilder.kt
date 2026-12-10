@@ -1,5 +1,6 @@
 package com.tanner.logwatcher
 
+import com.intellij.execution.filters.ExceptionFilters
 import com.intellij.execution.filters.TextConsoleBuilderFactory
 import com.intellij.icons.AllIcons
 import com.intellij.ide.actions.RevealFileAction
@@ -18,6 +19,7 @@ import com.intellij.openapi.util.Disposer
 import com.intellij.openapi.util.Key
 import com.intellij.openapi.wm.ToolWindow
 import com.intellij.openapi.wm.ToolWindowManager
+import com.intellij.psi.search.GlobalSearchScope
 import com.intellij.ui.components.JBLabel
 import com.intellij.ui.content.ContentFactory
 import com.intellij.util.ui.JBUI
@@ -40,8 +42,8 @@ object UapToolWindowContentBuilder {
     const val TOOL_WINDOW_ID: String = "Yon DevTools"
     const val TAB_LOG_WATCHER: String = "日志监控"
     const val TAB_LANG_SEARCH: String = "多语检索"
-    private val LANG_PANEL_KEY: Key<LangSearchPanel> = Key.create("uap.dev.lang.search.panel")
-    private val SWITCH_TO_YMS_LOG_KEY: Key<() -> Unit> = Key.create("uap.dev.log.switch.yms")
+    private val LANG_PANEL_KEY: Key<LangSearchPanel> = Key.create("yon.devtools.lang.search.panel")
+    private val SWITCH_TO_YMS_LOG_KEY: Key<() -> Unit> = Key.create("yon.devtools.log.switch.yms")
 
     enum class LogWatchTarget(val displayLabel: String) {
         NC_HOME("NC Home (nclogs)"),
@@ -80,7 +82,9 @@ object UapToolWindowContentBuilder {
         val contentFactory = ContentFactory.getInstance()
 
         // Tab 1: Native SimpleToolWindowPanel with vertical left action rail for Log Watcher
-        val consoleView = TextConsoleBuilderFactory.getInstance().createBuilder(project).console
+        val consoleBuilder = TextConsoleBuilderFactory.getInstance().createBuilder(project)
+        ExceptionFilters.getFilters(GlobalSearchScope.allScope(project)).forEach { consoleBuilder.addFilter(it) }
+        val consoleView = consoleBuilder.console
         val logWatcherService = LogWatcherService().apply {
             setConsoleView(consoleView)
         }

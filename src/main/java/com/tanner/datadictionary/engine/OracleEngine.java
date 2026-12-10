@@ -5,7 +5,6 @@ import com.tanner.base.BusinessException;
 import com.tanner.base.DbUtil;
 import com.tanner.datadictionary.entity.ColumnInfo;
 import com.tanner.datadictionary.entity.TableInfo;
-import org.apache.commons.lang3.ArrayUtils;
 import org.jetbrains.annotations.Nullable;
 
 import java.math.BigDecimal;
@@ -29,7 +28,7 @@ public class OracleEngine implements IEngine {
         List<TableInfo> tableInfoList = new ArrayList<>();
         StringBuilder querySql = new StringBuilder("select TABLE_NAME,COMMENTS from USER_TAB_COMMENTS WHERE 1=1");
         List<Object> parameters = new ArrayList<>();
-        if (!ArrayUtils.isEmpty(tableNamePattern)) {
+        if (tableNamePattern != null && tableNamePattern.length > 0) {
             querySql.append(" AND ( 1 = 2 ");
             for (String key : tableNamePattern) {
                 querySql.append(" or upper(TABLE_NAME) LIKE ?");

@@ -7,22 +7,22 @@ import com.intellij.openapi.project.Project;
 import com.intellij.util.Processor;
 import com.tanner.actionsearch.entity.Action;
 import com.tanner.base.UapProjectEnvironment;
-import org.apache.commons.io.FileUtils;
-import org.apache.commons.io.filefilter.AndFileFilter;
-import org.apache.commons.io.filefilter.IOFileFilter;
-import org.apache.commons.io.filefilter.SuffixFileFilter;
 import org.jetbrains.annotations.NotNull;
+import org.jetbrains.annotations.Nullable;
 
 import java.io.File;
+import java.io.IOException;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.ArrayList;
-import java.util.Collection;
 import java.util.List;
 import java.util.Locale;
+import java.util.stream.Stream;
 
 public class MyChooseByNameItemProvider implements ChooseByNameItemProvider {
-    private List<NccActionItem> cachedItems;
+
+    private static volatile ActionIndexCache sharedCache;
 
     @Override
     public @NotNull List<String> filterNames(
@@ -40,14 +40,12 @@ public class MyChooseByNameItemProvider implements ChooseByNameItemProvider {
             @NotNull ProgressIndicator cancelled,
             @NotNull Processor<Object> consumer) {
         String normalizedPattern = pattern.toLowerCase(Locale.ROOT);
-        if (cachedItems == null) {
-            cachedItems = loadAllNccActionItems(base.getProject(), cancelled);
-        }
-        List<NccActionItem> nccActionItems = cachedItems.stream()
-                .filter(nccActionItem -> matches(nccActionItem, normalizedPattern))
+        List<NccActionItem> allItems = loadAllNccActionItems(base.getProject(), cancelled);
+        List<NccActionItem> matched = allItems.stream()
+                .filter(item -> matches(item, normalizedPattern))
                 .toList();
         cancelled.checkCanceled();
-        return com.intellij.util.containers.ContainerUtil.process(nccActionItems, consumer);
+        return com.intellij.util.containers.ContainerUtil.process(matched, consumer);
     }
 
     public static boolean matches(NccActionItem item, String normalizedPattern) {
@@ -64,51 +62,87 @@ public class MyChooseByNameItemProvider implements ChooseByNameItemProvider {
     }
 
     public static List<NccActionItem> loadAllNccActionItems(
-            Project project, ProgressIndicator indicator) {
-        List<NccActionItem> returnList = new ArrayList<>();
+            Project project, @Nullable ProgressIndicator indicator) {
         if (project == null || project.isDisposed()) {
-            return returnList;
+            return List.of();
         }
         UapProjectEnvironment instance = UapProjectEnvironment.getInstance(project);
         if (instance == null) {
-            return returnList;
+            return List.of();
         }
-        String uapHomePath = instance.getUapHomePath();
-        if (uapHomePath == null || uapHomePath.isBlank()) {
-            return returnList;
-        }
-        Path yyconfigPath = Paths.get(uapHomePath).resolve(Paths.get("hotwebs", "nccloud", "WEB-INF", "extend", "yyconfig", "modules"));
-        if (!yyconfigPath.toFile().exists()) {
-            return returnList;
-        }
-        Collection<File> xmlFiles = FileUtils.listFiles(yyconfigPath.toFile(), new String[]{"xml"}, true);
-        IOFileFilter filter = new AndFileFilter(
-                new SuffixFileFilter(".xml"),
-                new IOFileFilter() {
-                    @Override
-                    public boolean accept(File file) {
-                        return file.getPath().contains("action");
-                    }
+        return loadAllNccActionItemsFromHome(instance.getUapHomePath(), indicator);
+    }
 
-                    @Override
-                    public boolean accept(File dir, String name) {
-                        return true;
-                    }
-                }
-        );
+    public static List<NccActionItem> loadAllNccActionItemsFromHome(
+            String uapHomePath, @Nullable ProgressIndicator indicator) {
+        if (uapHomePath == null || uapHomePath.isBlank()) {
+            return List.of();
+        }
+        Path yyconfigPath = Paths.get(uapHomePath)
+                .resolve(Paths.get("hotwebs", "nccloud", "WEB-INF", "extend", "yyconfig", "modules"))
+                .toAbsolutePath()
+                .normalize();
+        if (!Files.isDirectory(yyconfigPath)) {
+            return List.of();
+        }
+
+        List<File> xmlFiles;
+        try (Stream<Path> walk = Files.walk(yyconfigPath)) {
+            xmlFiles = walk.filter(Files::isRegularFile)
+                    .filter(p -> p.getFileName().toString().endsWith(".xml") && p.toString().contains("action"))
+                    .map(Path::toFile)
+                    .toList();
+        } catch (IOException ignored) {
+            return List.of();
+        }
+
+        DirectoryStamp stamp = computeStamp(yyconfigPath, xmlFiles);
+        ActionIndexCache current = sharedCache;
+        if (current != null && current.stamp().equals(stamp)) {
+            return current.items();
+        }
+
         List<Action> actionList = new ArrayList<>();
         for (File actionFile : xmlFiles) {
-            indicator.checkCanceled();
-            if (!filter.accept(actionFile)) {
-                continue;
+            if (indicator != null) {
+                indicator.checkCanceled();
             }
             try {
                 actionList.addAll(ActionXmlParser.parse(actionFile));
             } catch (Exception ignored) {
             }
         }
-        actionList.forEach(action -> returnList.add(new NccActionItem(action.getName(), action.getLabel(), action.getClazz())));
-        return returnList;
+        List<NccActionItem> items = actionList.stream()
+                .map(a -> new NccActionItem(a.getName(), a.getLabel(), a.getClazz()))
+                .toList();
+        sharedCache = new ActionIndexCache(stamp, items);
+        return items;
     }
 
+    private static DirectoryStamp computeStamp(Path root, List<File> files) {
+        long maxLastModified = 0L;
+        long totalBytes = 0L;
+        long pathHash = 1L;
+        for (File f : files) {
+            long lm = f.lastModified();
+            if (lm > maxLastModified) {
+                maxLastModified = lm;
+            }
+            totalBytes += f.length();
+            pathHash = 31L * pathHash + f.getPath().hashCode();
+        }
+        return new DirectoryStamp(root.toString(), files.size(), maxLastModified, totalBytes, pathHash);
+    }
+
+    private record DirectoryStamp(
+            String rootPath,
+            int fileCount,
+            long maxLastModified,
+            long totalBytes,
+            long pathHash
+    ) {
+    }
+
+    private record ActionIndexCache(DirectoryStamp stamp, List<NccActionItem> items) {
+    }
 }

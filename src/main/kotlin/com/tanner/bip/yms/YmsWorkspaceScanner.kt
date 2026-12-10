@@ -1,5 +1,6 @@
 package com.tanner.bip.yms
 
+import com.tanner.base.YonDevToolsPaths
 import org.w3c.dom.Document
 import java.io.StringReader
 import java.nio.charset.StandardCharsets
@@ -34,20 +35,6 @@ object YmsWorkspaceScanner {
         val libraries: List<SecondPartyLibraryProject>
     )
 
-    private val IGNORED_DIRS = setOf(
-        ".git",
-        ".idea",
-        ".vscode",
-        ".yoncode",
-        "node_modules",
-        "target",
-        "build",
-        "dist",
-        "yms-home",
-        "disks",
-        "web-home"
-    )
-
     @JvmStatic
     fun scan(workspaceRoot: Path, maxDepth: Int = 5): WorkspaceScanResult {
         if (!workspaceRoot.exists() || !workspaceRoot.isDirectory()) {
@@ -64,7 +51,7 @@ object YmsWorkspaceScanner {
                 override fun preVisitDirectory(dir: Path, attrs: BasicFileAttributes): FileVisitResult {
                     if (dir != workspaceRoot) {
                         val name = dir.fileName?.toString().orEmpty()
-                        if (name.startsWith(".") || name in IGNORED_DIRS) {
+                        if (name.startsWith(".") || name in YonDevToolsPaths.IGNORED_WORKSPACE_DIRS) {
                             return FileVisitResult.SKIP_SUBTREE
                         }
                     }

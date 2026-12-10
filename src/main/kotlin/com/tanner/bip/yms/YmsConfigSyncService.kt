@@ -8,6 +8,7 @@ import com.intellij.openapi.fileEditor.FileEditorManager
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.vfs.LocalFileSystem
 import com.tanner.base.BusinessException
+import com.tanner.base.YonDevToolsPaths
 import com.tanner.bip.client.BipEndpointResolver
 import com.tanner.bip.client.BipHttpClient
 import com.tanner.bip.client.BipNetworkUtil
@@ -27,6 +28,7 @@ object YmsConfigSyncService {
         "yms_middleware.json",
         "yonbip_config.json"
     )
+    private val SAFE_JSON_FILE_NAME_REGEX = Regex("^[a-zA-Z0-9._-]+\\.json$")
     private val PRETTY_GSON = GsonBuilder().setPrettyPrinting().disableHtmlEscaping().create()
 
     data class SyncSummary(
@@ -98,12 +100,13 @@ object YmsConfigSyncService {
                 val rawConfig = fetchConsoleConfigWithFallbacks(project, candidateUrls, ymsCloudOrigin)
                 val filesMap = parseConsoleConfigResponse(rawConfig)
                 for ((fileName, jsonElement) in filesMap) {
+                    val safeTarget = resolveSafeConfigFile(configDir, fileName)
                     Files.writeString(
-                        configDir.resolve(fileName),
+                        safeTarget,
                         PRETTY_GSON.toJson(jsonElement),
                         StandardCharsets.UTF_8
                     )
-                    written.add(fileName)
+                    written.add(safeTarget.fileName.toString())
                 }
             } catch (e: Exception) {
                 if (hasRequiredCachedConfigs(configDir)) {
@@ -115,11 +118,11 @@ object YmsConfigSyncService {
             }
         }
 
-        // 3. Merge project-local overrides (.idea/yms-local-config and compatible .vscode/yms-local-config)
-        project.basePath?.let { base ->
-            val root = Paths.get(base)
-            mergeLocalOverrideDirectory(root.resolve(".vscode/yms-local-config"), configDir)
-            mergeLocalOverrideDirectory(root.resolve(".idea/yms-local-config"), configDir)
+        // 3. Merge project-local overrides (.vscode/yms-local-config -> legacy .idea/yms-local-config -> .yon-devtools/yms/local-config)
+        YonDevToolsPaths.projectRoot(project)?.let { root ->
+            mergeLocalOverrideDirectory(YonDevToolsPaths.vsCodeYmsLocalConfigDir(root), configDir)
+            mergeLocalOverrideDirectory(YonDevToolsPaths.legacyIdeaYmsLocalConfigDir(root), configDir)
+            mergeLocalOverrideDirectory(YonDevToolsPaths.projectYmsLocalConfigDir(root), configDir)
         }
 
         // 4. Ensure <ymsHome>/cacerts includes workbench & ymsCloud certificates
@@ -193,10 +196,33 @@ object YmsConfigSyncService {
         val out = LinkedHashMap<String, JsonElement>()
         for ((key, value) in root.entrySet()) {
             if (key.endsWith(".json")) {
+                validateSafeJsonConfigFileName(key)
                 out[key] = value
             }
         }
         return out
+    }
+
+    @JvmStatic
+    @Throws(BusinessException::class)
+    fun resolveSafeConfigFile(configDir: Path, fileName: String): Path {
+        validateSafeJsonConfigFileName(fileName)
+        val normalizedDir = configDir.toAbsolutePath().normalize()
+        val resolved = normalizedDir.resolve(fileName).normalize()
+        if (resolved.parent != normalizedDir) {
+            throw BusinessException("非法的 YMS 配置文件路径: $fileName")
+        }
+        return resolved
+    }
+
+    private fun validateSafeJsonConfigFileName(fileName: String) {
+        if (fileName.contains('/') ||
+            fileName.contains('\\') ||
+            fileName.contains("..") ||
+            !SAFE_JSON_FILE_NAME_REGEX.matches(fileName)
+        ) {
+            throw BusinessException("非法的 YMS 配置文件名: $fileName")
+        }
     }
 
     @JvmStatic
@@ -245,13 +271,25 @@ object YmsConfigSyncService {
 
     @JvmStatic
     fun createOrOpenLocalMiddlewareOverride(project: Project): Path {
-        val base = project.basePath ?: throw IllegalStateException("未找到项目根目录")
-        val target = Paths.get(base, ".idea", "yms-local-config", "yms_middleware.json")
+        val root = YonDevToolsPaths.projectRoot(project) ?: throw IllegalStateException("未找到项目根目录")
+        val targetDir = YonDevToolsPaths.ensureProjectYmsLocalConfigDir(root)
+        val target = targetDir.resolve("yms_middleware.json")
+        val legacyIdeaTarget = YonDevToolsPaths.legacyIdeaYmsLocalConfigDir(root).resolve("yms_middleware.json")
+        if (!target.isRegularFile() && legacyIdeaTarget.isRegularFile()) {
+            Files.copy(legacyIdeaTarget, target)
+            runCatching {
+                Files.deleteIfExists(legacyIdeaTarget)
+                val legacyDir = legacyIdeaTarget.parent
+                if (legacyDir != null && legacyDir.isDirectory()) {
+                    val empty = Files.list(legacyDir).use { !it.findAny().isPresent }
+                    if (empty) Files.deleteIfExists(legacyDir)
+                }
+            }
+        }
         if (!target.isRegularFile()) {
             val detectedApp = runCatching {
-                YmsWorkspaceScanner.scan(Paths.get(base)).microservices.firstOrNull()?.moduleName
+                YmsWorkspaceScanner.scan(root).microservices.firstOrNull()?.moduleName
             }.getOrNull().orEmpty().ifBlank { "my-app-name" }
-            Files.createDirectories(target.parent)
             val template = """
                 {
                   "objectStorage.clients": {

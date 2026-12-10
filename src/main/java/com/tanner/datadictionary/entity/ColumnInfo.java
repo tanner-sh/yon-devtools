@@ -1,6 +1,6 @@
 package com.tanner.datadictionary.entity;
 
-import org.apache.commons.lang3.StringUtils;
+import java.util.Objects;
 
 public class ColumnInfo {
 
@@ -34,7 +34,7 @@ public class ColumnInfo {
     }
 
     public String getColumnName() {
-        return StringUtils.defaultString(columnName);
+        return Objects.toString(columnName, "");
     }
 
     public void setColumnName(String columnName) {
@@ -42,7 +42,7 @@ public class ColumnInfo {
     }
 
     public String getType() {
-        return StringUtils.defaultString(type);
+        return Objects.toString(type, "");
     }
 
     public void setType(String type) {
@@ -50,7 +50,7 @@ public class ColumnInfo {
     }
 
     public String getNullAble() {
-        return StringUtils.defaultString(nullAble);
+        return Objects.toString(nullAble, "");
     }
 
     public void setNullAble(String nullAble) {
@@ -58,7 +58,7 @@ public class ColumnInfo {
     }
 
     public String getDefaultValue() {
-        return StringUtils.defaultString(defaultValue);
+        return Objects.toString(defaultValue, "");
     }
 
     public void setDefaultValue(String defaultValue) {
@@ -66,7 +66,7 @@ public class ColumnInfo {
     }
 
     public String getComment() {
-        return StringUtils.defaultString(comment);
+        return Objects.toString(comment, "");
     }
 
     public void setComment(String comment) {

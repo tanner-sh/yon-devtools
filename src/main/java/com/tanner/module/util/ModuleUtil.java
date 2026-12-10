@@ -7,7 +7,6 @@ import com.intellij.openapi.util.Pair;
 import com.tanner.base.BusinessException;
 import com.tanner.base.ProjectManager;
 import com.tanner.module.UapModuleBuilder;
-import com.tanner.module.UapModuleType;
 
 import java.io.File;
 import java.util.ArrayList;
@@ -48,7 +47,7 @@ public class ModuleUtil {
         Module module = ProjectManager.getInstance().getModule(project, file.getName());
         if (module == null) {
             //创建module
-            UapModuleBuilder builder = new UapModuleType().createModuleBuilder();
+            UapModuleBuilder builder = new UapModuleBuilder();
             builder.setModuleFilePath(filePath + File.separator + moduleFileName);
             builder.setContentEntryPath(filePath);
             builder.setName(file.getName());

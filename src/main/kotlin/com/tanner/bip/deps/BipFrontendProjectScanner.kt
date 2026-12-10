@@ -1,6 +1,7 @@
 package com.tanner.bip.deps
 
 import com.google.gson.JsonParser
+import com.tanner.base.YonDevToolsPaths
 import org.xml.sax.InputSource
 import java.io.StringReader
 import java.nio.charset.StandardCharsets
@@ -40,22 +41,6 @@ object BipFrontendProjectScanner {
         }
     }
 
-    private val IGNORED_DIRS = setOf(
-        "node_modules",
-        ".git",
-        ".idea",
-        ".vscode",
-        ".yoncode",
-        "dist",
-        "build",
-        "target",
-        "yms-home",
-        "web-home",
-        "disks",
-        "yonyoucloud-buildproduct",
-        "NGINX_OSS"
-    )
-
     @JvmStatic
     fun scanWorkspace(workspaceRoot: Path, maxDepth: Int = 4): List<FeProjectInfo> {
         if (!workspaceRoot.exists() || !workspaceRoot.isDirectory()) {
@@ -70,7 +55,7 @@ object BipFrontendProjectScanner {
                 override fun preVisitDirectory(dir: Path, attrs: BasicFileAttributes): FileVisitResult {
                     if (dir != workspaceRoot) {
                         val folderName = dir.fileName?.toString().orEmpty()
-                        if (folderName.startsWith(".") || folderName in IGNORED_DIRS) {
+                        if (folderName.startsWith(".") || folderName in YonDevToolsPaths.IGNORED_WORKSPACE_DIRS) {
                             return FileVisitResult.SKIP_SUBTREE
                         }
                     }

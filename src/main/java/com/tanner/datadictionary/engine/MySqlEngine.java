@@ -5,7 +5,6 @@ import com.tanner.base.BusinessException;
 import com.tanner.base.DbUtil;
 import com.tanner.datadictionary.entity.ColumnInfo;
 import com.tanner.datadictionary.entity.TableInfo;
-import org.apache.commons.lang3.ArrayUtils;
 import org.jetbrains.annotations.Nullable;
 
 import java.sql.Connection;
@@ -32,7 +31,7 @@ public class MySqlEngine implements IEngine {
                         + "WHERE TABLE_SCHEMA = ? AND TABLE_TYPE = 'BASE TABLE'");
         List<Object> parameters = new ArrayList<>();
         parameters.add(catalog);
-        if (!ArrayUtils.isEmpty(tableNamePattern)) {
+        if (tableNamePattern != null && tableNamePattern.length > 0) {
             sql.append(" AND (1 = 2");
             for (String ignored : tableNamePattern) {
                 sql.append(" OR UPPER(TABLE_NAME) LIKE ?");

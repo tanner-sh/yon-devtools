@@ -1,185 +1,129 @@
 <idea-plugin>
+    <resource-bundle>messages.YonDevToolsBundle</resource-bundle>
+
     <actions>
         <action class="com.tanner.module.action.ConvertToUapModuleAction"
-                description="将选中目录转为 UAP 模块并绑定类路径"
                 icon="AllIcons.Actions.ModuleDirectory"
-                id="dev.module.conver"
-                text="转为 UAP 模块"/>
+                id="dev.module.conver"/>
 
         <action class="com.tanner.module.action.CreateNewUapModuleAction"
-                description="创建标准 UAP 业务模块"
                 icon="/img/logo.svg"
-                id="dev.module.newmodule"
-                text="新建 UAP 模块…">
+                id="dev.module.newmodule">
             <add-to-group anchor="before" group-id="NewGroup" relative-to-action="NewModule"/>
         </action>
 
         <action class="com.tanner.module.action.CreateUapComponentAction"
-                description="在当前 UAP 模块下创建标准业务组件"
                 icon="AllIcons.Nodes.Module"
-                id="dev.module.newcomponent"
-                text="新建 UAP 组件…">
+                id="dev.module.newcomponent">
             <add-to-group anchor="before" group-id="NewGroup" relative-to-action="NewModule"/>
         </action>
 
         <action class="com.tanner.extend.action.CopyExtendAction"
-                description="同步前端鉴权与 Action XML 配置文件到 NC Home"
                 icon="AllIcons.Nodes.SecurityRole"
-                id="dev.extend.copy"
-                text="同步鉴权文件到 NC Home"/>
+                id="dev.extend.copy"/>
 
         <action class="com.tanner.upm.action.CopyUpmAction"
-                description="同步 UPM 与 REST 接口配置文件到 NC Home"
                 icon="AllIcons.Actions.BuildLoadChanges"
-                id="copy.upm.copy"
-                text="同步 UPM 配置到 NC Home"/>
+                id="copy.upm.copy"/>
 
         <action class="com.tanner.library.action.LibrariesSetAction"
-                description="刷新并绑定当前模块的 UAP 类路径依赖"
                 icon="AllIcons.Nodes.PpLibFolder"
-                id="dev.set.libraries"
-                text="同步 UAP 类路径"/>
+                id="dev.set.libraries"/>
 
         <action class="com.tanner.patcher.action.ExportPatcherAction"
-                description="将所选文件打包导出为标准 UAP 补丁包"
                 icon="AllIcons.Vcs.Patch"
-                id="dev.patcher.export"
-                text="导出 UAP 补丁…">
+                id="dev.patcher.export">
             <add-to-group anchor="last" group-id="ChangesViewPopupMenu"/>
             <add-to-group anchor="last" group-id="Vcs.Log.ChangesBrowser.Popup"/>
         </action>
 
         <action class="com.tanner.devconfig.action.DevConfigAction"
-                description="配置当前项目的 NC Home、数据源与启动模块"
                 icon="AllIcons.General.Settings"
-                id="dev.config"
-                text="UAP 集成配置…"/>
+                id="dev.config"/>
 
         <action class="com.tanner.devconfig.action.OpenUapHomeAction"
-                description="在系统文件管理器中打开当前 NC Home 目录"
                 icon="AllIcons.Actions.MenuOpen"
-                id="dev.openuaphome"
-                text="打开 NC Home 目录"/>
+                id="dev.openuaphome"/>
 
         <action class="com.tanner.devconfig.action.RunSysConfigAction"
-                description="启动 NC Home 下的 sysConfig 配置工具"
                 icon="AllIcons.Actions.Execute"
-                id="dev.runsysconfig"
-                text="启动 sysConfig"/>
+                id="dev.runsysconfig"/>
 
         <action class="com.tanner.devconfig.action.ClearClientCacheAction"
-                description="清理本地用户目录下的 NCCACHE 客户端缓存"
                 icon="AllIcons.Actions.GC"
-                id="dev.clearclientcache"
-                text="清除客户端缓存"/>
+                id="dev.clearclientcache"/>
 
         <action class="com.tanner.devconfig.action.ScriptExportAction"
-                description="导出节点编码或关联元数据的预置 SQL 脚本"
                 icon="AllIcons.ToolbarDecorator.Export"
-                id="dev.script.export"
-                text="导出预置 SQL 脚本…"/>
+                id="dev.script.export"/>
 
         <action class="com.tanner.devconfig.action.ActionSearchAction"
-                description="在 Search Everywhere 中检索并跳转到 NCC Action 类"
                 icon="AllIcons.Actions.Find"
-                id="dev.actionsearch"
-                text="搜索 UAP Action…"/>
+                id="dev.actionsearch"/>
 
         <action class="com.tanner.datadictionary.action.ExportDataDictionaryAction"
-                description="导出数据库表结构数据字典（支持 PDF / Markdown / HTML）"
                 icon="AllIcons.Nodes.DataTables"
-                id="dev.datadictionary.export"
-                text="导出数据字典…"/>
+                id="dev.datadictionary.export"/>
 
         <action class="com.tanner.langsearch.LangSearchAction"
-                description="在底部工具窗口检索 NC Home 多语资源包并跳转到对应行"
                 icon="AllIcons.Nodes.ResourceBundle"
-                id="dev.langsearch"
-                text="多语资源检索"/>
+                id="dev.langsearch"/>
 
         <action class="com.tanner.debug.action.NewServerApplicationAction"
-                description="生成 UAP 服务端 (Middleware Server) 启动与调试配置"
                 icon="AllIcons.Nodes.Console"
-                id="dev.application.server.create"
-                text="创建服务端配置 (Server)"/>
+                id="dev.application.server.create"/>
 
         <action class="com.tanner.debug.action.NewClientApplicationAction"
-                description="生成 UAP Swing 客户端 (NCApplet) 启动与调试配置"
                 icon="AllIcons.RunConfigurations.Application"
-                id="dev.application.client.create"
-                text="创建客户端配置 (Client)"/>
+                id="dev.application.client.create"/>
 
         <action class="com.tanner.bip.config.action.BipConfigAction"
-                description="配置当前项目的 YonBIP 旗舰版工作台、AK/SK、YMS Home 与联调参数"
                 icon="AllIcons.General.Settings"
-                id="dev.bip.config"
-                text="旗舰版环境配置…"/>
+                id="dev.bip.config"/>
 
         <action class="com.tanner.bip.deps.action.SyncBipBackendDepsAction"
-                description="生成并绑定项目级 .yoncode/settings.xml 并同步后端 Maven 依赖与源码"
                 icon="AllIcons.Actions.Refresh"
-                id="dev.bip.deps.backend"
-                text="同步后端 Maven 依赖"/>
+                id="dev.bip.deps.backend"/>
 
         <action class="com.tanner.bip.deps.action.InstallBipFrontendDepsAction"
-                description="生成前端子工程项目级 .npmrc 并在隔离控制台执行 npm install"
                 icon="AllIcons.Actions.Download"
-                id="dev.bip.deps.frontend"
-                text="安装前端 npm 依赖…"/>
+                id="dev.bip.deps.frontend"/>
 
         <action class="com.tanner.bip.yms.action.YmsLaunchCenterAction"
-                description="部署微服务到本地 YMS Home、拉取平台配置并启动 IDEA 原生 Debug 调试"
                 icon="AllIcons.Actions.StartDebugger"
-                id="dev.bip.yms.launch"
-                text="启动 / 调试本地 YMS 微服务…"/>
+                id="dev.bip.yms.launch"/>
 
         <action class="com.tanner.bip.yms.action.SyncYmsConfigAction"
-                description="从远端 YMS 配置中心拉取配置、节点映射及工作台 SSL 证书到本地 YMS Home"
                 icon="AllIcons.Actions.BuildLoadChanges"
-                id="dev.bip.yms.syncconfig"
-                text="同步平台 YMS 配置与证书"/>
+                id="dev.bip.yms.syncconfig"/>
 
         <action class="com.tanner.bip.yms.action.CleanYmsHomeAction"
-                description="清空本地 YMS Home 下已部署的模块与缓存文件"
                 icon="AllIcons.Actions.GC"
-                id="dev.bip.yms.clean"
-                text="清理本地 YMS Home"/>
+                id="dev.bip.yms.clean"/>
 
         <action class="com.tanner.bip.yms.action.StartBipFrontendDevAction"
-                description="在 IDEA 原生运行控制台启动旗舰版前端本地开发服务 (npm run dev/start)"
                 icon="AllIcons.Actions.Execute"
-                id="dev.bip.fe.start"
-                text="启动前端本地开发服务…"/>
+                id="dev.bip.fe.start"/>
 
         <action class="com.tanner.bip.yms.action.OpenBipWorkbenchAction"
-                description="拉起项目级独立 Chrome 并通过 CDP 自动注入 rdbga Cookie 打开联调工作台"
                 icon="AllIcons.General.Web"
-                id="dev.bip.yms.workbench"
-                text="打开联调工作台 (Chrome 注入 RDBGA)"/>
+                id="dev.bip.yms.workbench"/>
 
         <action class="com.tanner.bip.yms.action.CopyRdbgaAction"
-                description="计算当前启用微服务的 RDBGA Base64 路由串并复制到剪贴板"
                 icon="AllIcons.Actions.Copy"
-                id="dev.bip.yms.copyrdbga"
-                text="复制 RDBGA 路由串"/>
+                id="dev.bip.yms.copyrdbga"/>
 
         <action class="com.tanner.bip.script.action.BipDownloadScriptsAction"
-                description="从旗舰版平台下载 YonBuilder 引擎脚本、UIMeta 单据模板、元数据组件与预置数据"
                 icon="AllIcons.ToolbarDecorator.Export"
-                id="dev.bip.script.download"
-                text="下载平台脚本与元数据…"/>
+                id="dev.bip.script.download"/>
 
         <action class="com.tanner.bip.ypr.action.YprDiscCenterAction"
-                description="管理旗舰版 product.yaml、归集前后端制品并调用 iuap-ypr-ctl-v2 构建 YPR 安装盘或 QP 补丁"
                 icon="AllIcons.Nodes.Artifact"
-                id="dev.bip.ypr.center"
-                text="制作旗舰版安装盘 / QP 补丁…"/>
+                id="dev.bip.ypr.center"/>
 
-        <group description="YonBIP 旗舰版开发辅助与联调工具"
-               icon="/img/logo.svg"
+        <group icon="/img/logo.svg"
                id="dev.bip.group"
-               popup="true"
-               text="YonBIP 旗舰版">
+               popup="true">
             <reference id="dev.bip.config"/>
             <separator/>
             <reference id="dev.bip.deps.backend"/>
@@ -198,20 +142,16 @@
         </group>
 
         <group class="com.tanner.debug.action.AppGroupAction"
-               description="生成 UAP 调试运行配置"
                icon="AllIcons.Actions.StartDebugger"
                id="dev.debug"
-               popup="true"
-               text="生成运行配置">
+               popup="true">
             <reference id="dev.application.server.create"/>
             <reference id="dev.application.client.create"/>
         </group>
 
-        <group description="UAP / NC6x / NCC 项目右键开发菜单"
-               icon="/img/logo.svg"
+        <group icon="/img/logo.svg"
                id="dev.classic.project.group"
-               popup="true"
-               text="UAP / NCC">
+               popup="true">
             <reference id="dev.module.newcomponent"/>
             <reference id="dev.module.conver"/>
             <separator/>
@@ -223,11 +163,9 @@
             <reference id="dev.debug"/>
         </group>
 
-        <group description="UAP / NC6x / NCC 开发工具与环境配置"
-               icon="/img/logo.svg"
+        <group icon="/img/logo.svg"
                id="dev.classic.group"
-               popup="true"
-               text="UAP / NCC">
+               popup="true">
             <reference id="dev.config"/>
             <reference id="dev.openuaphome"/>
             <reference id="dev.runsysconfig"/>
@@ -240,21 +178,17 @@
             <reference id="dev.langsearch"/>
         </group>
 
-        <group description="Yon DevTools 开发辅助菜单"
-               icon="/img/logo.svg"
+        <group icon="/img/logo.svg"
                id="dev.project.popup"
-               popup="true"
-               text="Yon DevTools">
+               popup="true">
             <add-to-group anchor="last" group-id="ProjectViewPopupMenu"/>
             <reference id="dev.classic.project.group"/>
             <reference id="dev.bip.group"/>
         </group>
 
-        <group description="Yon DevTools 开发工具与环境配置"
-               icon="/img/logo.svg"
+        <group icon="/img/logo.svg"
                id="dev.group"
-               popup="true"
-               text="Yon DevTools">
+               popup="true">
             <add-to-group anchor="first" group-id="ToolbarRunGroup"/>
             <add-to-group anchor="last" group-id="ToolsMenu"/>
             <reference id="dev.classic.group"/>
@@ -269,7 +203,7 @@
           <li>Java 基线升级到 21，最低支持 IntelliJ IDEA 2024.2。</li>
           <li>基于 Kotlin UI DSL v2 全面重构插件 UI，移除旧版 Swing .form 与原生文件选择器，对齐 IDEA 原生交互规范。</li>
           <li>集成配置接入 IDE Settings (Tools -> Yon DevTools)，整合底部 Yon DevTools 多标签工具窗口（日志监控 + 多语编辑器直跳检索），并将 Action 搜索接入 Search Everywhere。</li>
-          <li>升级构建体系、PDF、数据库与配置解析依赖，全面适配浅色/暗色主题图标与非阻塞气泡通知。</li>
+          <li>移除全部外部运行时第三方 JAR 与内置字体包，基于 IDEA 内置 JCEF 渲染导出数据字典 PDF，安装包体积缩减至 ~1 MB。</li>
           <li>新增 YonBIP 旗舰版全流程原生支持（零全局环境污染、零外部 SDK 提取）：项目级 Maven/npm 依赖托管、本地 YMS 微服务部署与 Debug、独立 Chrome CDP 自动注入 RDBGA 联调、平台脚本下载抽取及 YPR 安装盘/QP 补丁构建中心。</li>
       </ul>
     ]]>
@@ -306,15 +240,25 @@
                 factoryClass="com.tanner.logwatcher.LogWatcherToolWindowFactory"
                 anchor="bottom"
                 icon="/img/log.svg"/>
-        <moduleType id="NCCMODULE" implementationClass="com.tanner.module.UapModuleType"/>
+        <moduleBuilder id="yon.uap.module.builder" builderClass="com.tanner.module.UapModuleBuilder"/>
+        <fileType name="XML" extensions="upm;rest"/>
+        <psi.referenceContributor
+                language="XML"
+                implementation="com.tanner.navigation.UapXmlJavaReferenceContributor"/>
+        <codeInsight.lineMarkerProvider
+                language="XML"
+                implementationClass="com.tanner.navigation.UapConfigSyncLineMarkerProvider"/>
         <projectService serviceImplementation="com.tanner.base.UapProjectEnvironment"/>
         <projectService serviceImplementation="com.tanner.bip.config.BipProjectSettings"/>
+        <java.programPatcher implementation="com.tanner.bip.yms.YmsSecretProgramPatcher"/>
+        <editorNotificationProvider implementation="com.tanner.ui.YonEnvironmentBannerProvider"/>
         <notificationGroup id="Yon DevTools" displayType="BALLOON"/>
     </extensions>
 
     <id>com.tanner.yon-devtools</id>
     <idea-version since-build="242"/>
     <depends>com.intellij.modules.platform</depends>
+    <depends>com.intellij.modules.xml</depends>
     <depends>com.intellij.java</depends>
     <depends optional="true" config-file="yon-devtools-maven.xml">org.jetbrains.idea.maven</depends>
     <name>Yon DevTools</name>

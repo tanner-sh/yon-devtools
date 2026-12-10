@@ -67,7 +67,7 @@ class DevConfigDialog private constructor(
         return arrayOf(okAction, applyAction, cancelAction)
     }
 
-    override fun getDimensionServiceKey(): String = "uap.dev.config.dialog.v3"
+    override fun getDimensionServiceKey(): String = "yon.devtools.uap.config.dialog"
 
     override fun getPreferredFocusedComponent(): JComponent = configPanel.preferredFocusedComponent()
 

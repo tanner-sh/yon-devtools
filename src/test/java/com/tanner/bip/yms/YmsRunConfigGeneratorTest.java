@@ -53,7 +53,10 @@ public class YmsRunConfigGeneratorTest {
         Assert.assertEquals("dev", env.get("mw_profiles_active"));
         Assert.assertEquals("debugging", env.get("YDS_STATE"));
         Assert.assertEquals("ak-123", env.get("access.key"));
-        Assert.assertEquals("sk-456", env.get("access.secret"));
+        Assert.assertFalse(
+                "access.secret must be injected at runtime via YmsSecretProgramPatcher, never persisted in plain text",
+                env.containsKey("access.secret")
+        );
         Assert.assertEquals("modA,modB", env.get("YMS_ENABLE_MODULE"));
         Assert.assertEquals("modA,modB", env.get("yms_enable_module"));
     }

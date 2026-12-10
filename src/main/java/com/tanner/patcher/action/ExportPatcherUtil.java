@@ -19,7 +19,7 @@ import com.tanner.base.BusinessException;
 import com.tanner.base.ConfigureFileUtil;
 import com.tanner.base.ModuleRootUtil;
 import com.tanner.base.XmlUtil;
-import org.apache.commons.lang3.StringUtils;
+import com.tanner.base.YonDevToolsPaths;
 import org.w3c.dom.Document;
 import org.w3c.dom.Element;
 
@@ -28,11 +28,6 @@ import java.io.FileInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.file.Path;
-import java.nio.file.Files;
-import java.nio.file.FileVisitResult;
-import java.nio.file.SimpleFileVisitor;
-import java.nio.file.attribute.BasicFileAttributes;
-import java.nio.file.FileAlreadyExistsException;
 import java.text.MessageFormat;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
@@ -93,7 +88,8 @@ public class ExportPatcherUtil {
      **/
     private final Project project;
     private final VirtualFile[] selectedFiles;
-    private final String exportPath;
+    private final Path targetZipPath;
+    private String exportPath;
     private final String patchName;
     private final boolean srcFlag;
     private final String projectName;
@@ -122,15 +118,16 @@ public class ExportPatcherUtil {
         SimpleDateFormat simpleDateFormat = new SimpleDateFormat("yyyyMMdd");
         String dateStr = simpleDateFormat.format(new Date());
         Path basePath = Path.of(exportPath).toAbsolutePath().normalize();
-        Path stagingPath = basePath.resolve(
-                "patch_" + uapVersion + "_" + dateStr + "_" + developer).normalize();
-        if (!stagingPath.startsWith(basePath)) {
+        String archiveBaseName = "patch_" + uapVersion + "_" + dateStr + "_" + developer;
+        Path resolvedZipPath = basePath.resolve(archiveBaseName + "_" + patchName + ".zip").normalize();
+        if (!basePath.equals(resolvedZipPath.getParent())) {
             throw new BusinessException("invalid export path");
         }
-        this.exportPath = stagingPath.toString();
+        this.targetZipPath = resolvedZipPath;
+        this.exportPath = "";
         this.patchName = patchName;
         this.srcFlag = srcFlag;
-        if (StringUtils.isNotBlank(webServerName)) {
+        if (!StringUtil.isEmptyOrSpaces(webServerName)) {
             String normalizedServerName = webServerName.startsWith(File.separator)
                     ? webServerName.substring(1) : webServerName;
             validateFileNamePart(normalizedServerName, "server name");
@@ -142,12 +139,12 @@ public class ExportPatcherUtil {
         this.needClearSwingCache = needClearSwingCache;
         this.needClearBrowserCache = needClearBrowserCache;
         this.functionDescription = "";
-        if (StringUtils.isNotBlank(functionDescription)) {
+        if (!StringUtil.isEmptyOrSpaces(functionDescription)) {
             this.functionDescription = Arrays.stream(functionDescription.split("\n"))
                     .map(lineStr -> "- " + lineStr).collect(Collectors.joining("\n"));
         }
         this.configDescription = "";
-        if (StringUtils.isNotBlank(configDescription)) {
+        if (!StringUtil.isEmptyOrSpaces(configDescription)) {
             this.configDescription = Arrays.stream(configDescription.split("\n"))
                     .map(lineStr -> "- " + lineStr).collect(Collectors.joining("\n"));
         }
@@ -155,7 +152,7 @@ public class ExportPatcherUtil {
 
     public static void validateFileNamePart(String value, String fieldName)
             throws BusinessException {
-        if (StringUtils.isBlank(value) || !value.matches("[\\p{L}\\p{N}._-]+")
+        if (StringUtil.isEmptyOrSpaces(value) || !value.matches("[\\p{L}\\p{N}._-]+")
                 || ".".equals(value) || "..".equals(value)) {
             throw new BusinessException(
                     fieldName + " can only contain letters, numbers, '.', '_' and '-'");
@@ -171,8 +168,8 @@ public class ExportPatcherUtil {
         exportPatcher(progressIndicator, false);
     }
 
-    Path getZipPath() throws BusinessException {
-        return ZipUtil.getZipPath(exportPath, patchName);
+    Path getZipPath() {
+        return targetZipPath;
     }
 
     void exportPatcher(ProgressIndicator progressIndicator, boolean replaceExisting) throws Exception {
@@ -291,7 +288,7 @@ public class ExportPatcherUtil {
                     + fileUrlSet.size());
             moduleIndex++;
             //收集修改的module
-            if (StringUtils.isNotBlank(ncModuleName)) {
+            if (!StringUtil.isEmptyOrSpaces(ncModuleName)) {
                 moduleSet.add(ncModuleName);
             }
         }
@@ -311,56 +308,30 @@ public class ExportPatcherUtil {
         }
         //导出readme
         createReadMe(moduleSet, javaVersion);
-        //创建zip压缩包
-        zipName = ZipUtil.toZip(exportPath, patchName, replaceExisting);
+        //创建zip压缩包（直接从系统临时目录输出至目标目录，不在用户目录产生半成品文件夹）
+        zipName = ZipUtil.toZip(Path.of(exportPath), targetZipPath, replaceExisting);
     }
 
     private void prepareStaging() throws Exception {
-        Path staging = Path.of(exportPath).toAbsolutePath().normalize();
-        Files.createDirectories(staging.getParent());
-        try {
-            Files.createDirectory(staging);
-            stagingOwned = true;
-        } catch (FileAlreadyExistsException e) {
-            throw new BusinessException("暂存目录已存在，请移走后重试: " + staging);
-        }
+        Path staging = YonDevToolsPaths.createTempPatchStagingDir().toAbsolutePath().normalize();
+        this.exportPath = staging.toString();
+        this.stagingOwned = true;
     }
 
     public void cleanupStaging() {
-        if (!stagingOwned) {
+        if (!stagingOwned || StringUtil.isEmptyOrSpaces(exportPath)) {
             return;
         }
         Path staging = Path.of(exportPath).toAbsolutePath().normalize();
-        try {
-            Files.walkFileTree(staging, new SimpleFileVisitor<>() {
-                @Override
-                public FileVisitResult visitFile(Path file, BasicFileAttributes attrs)
-                        throws IOException {
-                    Files.deleteIfExists(file);
-                    return FileVisitResult.CONTINUE;
-                }
-
-                @Override
-                public FileVisitResult postVisitDirectory(Path dir, IOException exc)
-                        throws IOException {
-                    if (exc != null) {
-                        throw exc;
-                    }
-                    Files.deleteIfExists(dir);
-                    return FileVisitResult.CONTINUE;
-                }
-            });
-            stagingOwned = false;
-        } catch (IOException ignored) {
-            // 下一次导出会报告残留的暂存目录，避免误删非本次任务创建的内容。
-        }
+        YonDevToolsPaths.deleteRecursivelyQuietly(staging);
+        stagingOwned = false;
     }
     private void createReadMe(Set<String> moduleSet, String javaVersion) throws BusinessException {
         //输出readme
         ConfigureFileUtil configureFileUtil = new ConfigureFileUtil();
         File readmeFile = new File(exportPath + File.separator + "README.md");
         String template = configureFileUtil.readTemplate("README.md");
-        String moduleName = StringUtils.join(moduleSet, ",");
+        String moduleName = String.join(",", moduleSet);
         String dateStr = new SimpleDateFormat("yyyy-MM-dd").format(new Date());
         String userName = System.getenv().getOrDefault("USER", "unknown");
         String content = MessageFormat.format(template, this.patchName, javaVersion, this.projectName,
@@ -408,14 +379,14 @@ public class ExportPatcherUtil {
                 modifyClasses.append(",").append(className);
             }
         }
-        if (StringUtils.isNotBlank(modifyClasses.toString())) {
+        if (!StringUtil.isEmptyOrSpaces(modifyClasses.toString())) {
             modifyClasses = new StringBuilder(modifyClasses.substring(1));
         }
         StringBuilder modifyModules = new StringBuilder();
         for (String moduleName : moduleSet) {
             modifyModules.append(",").append(moduleName);
         }
-        if (StringUtils.isNotBlank(modifyModules.toString())) {
+        if (!StringUtil.isEmptyOrSpaces(modifyModules.toString())) {
             modifyModules = new StringBuilder(modifyModules.substring(1));
         }
         File metadataFile = new File(exportPath + File.separator + "packmetadata.xml");
@@ -588,7 +559,7 @@ public class ExportPatcherUtil {
         String className = patchPath.split(Matcher.quoteReplacement(PATH_SRC))[1].replace(TYPE_JAVA,
                 TYPE_CLASS);
         String javaName = patchPath.split(Matcher.quoteReplacement(PATH_SRC))[1];
-        if (StringUtils.isNotBlank(ncModuleName)) {//nc模块
+        if (!StringUtil.isEmptyOrSpaces(ncModuleName)) {//nc模块
             String modulePath =
                     exportPath + PATH_REPLACEMENT + PATH_MODULES + File.separator + ncModuleName
                             + File.separator;
@@ -800,7 +771,7 @@ public class ExportPatcherUtil {
     }
 
     private void requireNcModuleName(String ncModuleName, File file) throws BusinessException {
-        if (StringUtils.isBlank(ncModuleName)) {
+        if (StringUtil.isEmptyOrSpaces(ncModuleName)) {
             throw new BusinessException("无法确定文件所属 NC 模块: " + file);
         }
     }

@@ -1,8 +1,8 @@
 package com.tanner.base;
 
+import com.intellij.openapi.util.text.StringUtil;
 import com.tanner.devconfig.util.AESEncode;
 import com.tanner.devconfig.util.Encode;
-import org.apache.commons.lang3.StringUtils;
 
 import java.io.File;
 import java.io.FileInputStream;
@@ -37,10 +37,10 @@ public final class UapUtil {
             return null;
         }
         String version = (String) properties.get("version");
-        if (StringUtils.isBlank(version)) {
+        if (StringUtil.isEmptyOrSpaces(version)) {
             return "unknown";
         }
-        version = StringUtils.deleteWhitespace(version).toLowerCase();
+        version = version.replaceAll("\\s+", "").toLowerCase();
         version = version.replaceAll("\\.", "");
         if (Pattern.matches("[0-9].*", version)) {
             return "nc" + version.substring(0, 2);

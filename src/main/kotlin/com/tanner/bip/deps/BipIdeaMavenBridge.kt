@@ -2,17 +2,21 @@ package com.tanner.bip.deps
 
 import com.intellij.ide.plugins.PluginManagerCore
 import com.intellij.openapi.application.ApplicationManager
+import com.intellij.openapi.application.PathManager
 import com.intellij.openapi.extensions.PluginId
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.vfs.LocalFileSystem
 import com.intellij.openapi.vfs.VirtualFile
 import com.intellij.openapi.wm.ToolWindowManager
+import com.tanner.base.XmlUtil
 import org.jetbrains.idea.maven.project.MavenInSpecificPath
 import org.jetbrains.idea.maven.project.MavenProjectsManager
-import org.jetbrains.idea.maven.project.StaticResolvedMavenHomeType
-import org.jetbrains.idea.maven.utils.MavenUtil
 import java.io.File
+import java.nio.file.Files
 import java.nio.file.Path
+import java.nio.file.Paths
+import kotlin.io.path.isDirectory
+import kotlin.io.path.isRegularFile
 
 /**
  * Isolated bridge to IntelliJ's bundled Maven plugin (`org.jetbrains.idea.maven`).
@@ -122,15 +126,29 @@ object BipIdeaMavenBridge {
 
     @JvmStatic
     fun resolveConfiguredLocalRepository(project: Project): Path? {
-        if (!isMavenPluginActive()) {
-            return null
-        }
+        val candidateSettings = getProjectUserSettingsFile(project)?.takeIf { it.isRegularFile() }
+            ?: BipMavenSettingsService.resolveProjectSettingsXmlPath(project).takeIf { it.isRegularFile() }
+            ?: Paths.get(System.getProperty("user.home").orEmpty(), ".m2", "settings.xml").takeIf { it.isRegularFile() }
+            ?: return null
+        return readLocalRepositoryFromSettingsXml(candidateSettings)
+    }
+
+    private fun readLocalRepositoryFromSettingsXml(settingsXml: Path): Path? {
         return try {
-            val manager = MavenProjectsManager.getInstance(project)
-            val userSettings = manager.generalSettings.userSettingsFile
-            val mavenHome = resolveIdeaMavenHome(project)?.toString()
-            @Suppress("DEPRECATION")
-            MavenUtil.resolveLocalRepository(null, mavenHome, userSettings).toPath()
+            Files.newInputStream(settingsXml).use { input ->
+                val doc = XmlUtil.parseWithRestrictedDoctype(input)
+                val nodes = doc.documentElement?.getElementsByTagName("localRepository") ?: return null
+                for (i in 0 until nodes.length) {
+                    val node = nodes.item(i)
+                    if (node.parentNode == doc.documentElement) {
+                        val raw = node.textContent?.trim().orEmpty()
+                        if (raw.isNotEmpty()) {
+                            return expandUserHome(raw)
+                        }
+                    }
+                }
+                null
+            }
         } catch (_: Throwable) {
             null
         }
@@ -144,15 +162,35 @@ object BipIdeaMavenBridge {
         return try {
             val generalSettings = MavenProjectsManager.getInstance(project).generalSettings
             when (val homeType = generalSettings.mavenHomeType) {
-                is MavenInSpecificPath -> homeType.mavenHome.takeIf { it.isNotBlank() }?.let { File(it).toPath() }
-                is StaticResolvedMavenHomeType -> {
-                    @Suppress("DEPRECATION")
-                    MavenUtil.getMavenHomeFile(homeType)?.toPath()
-                }
-                else -> null
+                is MavenInSpecificPath -> homeType.mavenHome.takeIf { it.isNotBlank() }?.let { expandUserHome(it) }
+                else -> resolveBundledMaven3Home()
             }
         } catch (_: Throwable) {
             null
         }
+    }
+
+    private fun resolveBundledMaven3Home(): Path? {
+        val roots = listOfNotNull(
+            runCatching { Paths.get(PathManager.getPreInstalledPluginsPath()) }.getOrNull(),
+            runCatching { Paths.get(PathManager.getPluginsPath()) }.getOrNull()
+        )
+        for (root in roots) {
+            for (dirName in listOf("maven", "maven-plugin")) {
+                val candidate = root.resolve(dirName).resolve("lib").resolve("maven3")
+                if (candidate.isDirectory()) {
+                    return candidate
+                }
+            }
+        }
+        return null
+    }
+
+    private fun expandUserHome(rawPath: String): Path {
+        val userHome = System.getProperty("user.home").orEmpty()
+        val expanded = rawPath
+            .replace("\${user.home}", userHome)
+            .replace("\${env.HOME}", userHome)
+        return File(expanded).toPath()
     }
 }

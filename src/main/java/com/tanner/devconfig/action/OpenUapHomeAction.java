@@ -5,8 +5,8 @@ import com.intellij.openapi.actionSystem.AnActionEvent;
 import com.intellij.openapi.project.Project;
 import com.tanner.abs.AbstractAnAction;
 import com.tanner.base.UapProjectEnvironment;
+import com.intellij.openapi.util.text.StringUtil;
 import com.tanner.ui.UapNotifications;
-import org.apache.commons.lang3.StringUtils;
 
 import java.io.File;
 
@@ -20,7 +20,7 @@ public class OpenUapHomeAction extends AbstractAnAction {
         Project project = event.getProject();
         UapProjectEnvironment environment = UapProjectEnvironment.getInstance(project);
         String ncHomePath = environment == null ? null : environment.getUapHomePath();
-        if (StringUtils.isBlank(ncHomePath)) {
+        if (StringUtil.isEmptyOrSpaces(ncHomePath)) {
             UapNotifications.notifyMissingNcHome(project, "请先配置 NC Home 目录后再打开");
             return;
         }

@@ -9,10 +9,9 @@ import com.tanner.base.ModuleRootUtil;
 import com.tanner.base.UapProjectEnvironment;
 import com.tanner.ui.UapBackgroundTasks;
 import com.tanner.ui.UapNotifications;
-import org.apache.commons.lang3.StringUtils;
+import com.intellij.openapi.util.text.StringUtil;
 import org.jetbrains.annotations.NotNull;
 
-import java.io.File;
 import java.nio.file.Path;
 
 public class CopyExtendAction extends AbstractAnAction {
@@ -26,7 +25,7 @@ public class CopyExtendAction extends AbstractAnAction {
             return;
         }
         String homePath = environment.getUapHomePath();
-        if (StringUtils.isBlank(homePath)) {
+        if (StringUtil.isEmptyOrSpaces(homePath)) {
             UapNotifications.notifyMissingNcHome(project, "请先配置 NC Home 后再复制鉴权文件");
             return;
         }
@@ -68,22 +67,19 @@ public class CopyExtendAction extends AbstractAnAction {
         boolean flag;
         if (selectFile == null || selectFile.getParent() == null) {
             flag = false;
+        } else if (!selectFile.isDirectory()) {
+            String parentName = selectFile.getParent().getName();
+            flag = selectFile.getName().endsWith(".xml")
+                    && selectFile.getPath().contains("yyconfig/modules")
+                    && ("action".equals(parentName) || "authorize".equals(parentName));
         } else {
-            File file = new File(selectFile.getPath());
-            if (file.isFile()) {
-                flag = file.getName().endsWith(".xml") && file.getPath().contains("yyconfig/modules") && (
-                        file.getParent().endsWith("action") || file.getParent().endsWith("authorize"));
-            } else {
-                flag = isModuleChild(selectFile, e);
-                if (flag) {
-                    Module module = getSelectModule(e);
-                    VirtualFile moduleRoot = module == null ? null
-                            : ModuleRootUtil.findPrimaryContentRoot(module);
-                    if (moduleRoot != null) {
-                        if (selectFile.getParent().equals(moduleRoot)) {
-                            flag = new File(selectFile.getPath() + File.separator + "component.xml").exists();
-                        }
-                    }
+            flag = isModuleChild(selectFile, e);
+            if (flag) {
+                Module module = getSelectModule(e);
+                VirtualFile moduleRoot = module == null ? null
+                        : ModuleRootUtil.findPrimaryContentRoot(module);
+                if (moduleRoot != null && selectFile.getParent().equals(moduleRoot)) {
+                    flag = selectFile.findChild("component.xml") != null;
                 }
             }
         }

@@ -1,5 +1,6 @@
 package com.tanner.bip.ypr;
 
+import com.tanner.base.BusinessException;
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
@@ -87,7 +88,7 @@ public class YprArtifactCollectorAndCtlTest {
         );
 
         Path discDir = Paths.get("/tmp/ws/disks/demo");
-        Path settingsXml = Paths.get("/tmp/ws/.yoncode/settings.xml");
+        Path settingsXml = Paths.get("/tmp/ws/.yon-devtools/maven/settings.xml");
 
         List<String> productArgs = YprCtlMavenResolver.buildCliArguments(new YprCtlMavenResolver.YprCtlRequest(
                 YprCtlMavenResolver.YprBuildMode.PRODUCT_DISC,
@@ -219,5 +220,37 @@ public class YprArtifactCollectorAndCtlTest {
         assertTrue(entries.contains("i-fi-demo/20261210/index.js"));
         assertTrue(entries.contains("module.xml"));
         assertFalse(entries.contains("package.json"));
+    }
+
+    @Test
+    public void createsMavenShimInProjectWorkDirAndSyncsExternalScriptSourcePreservingYprLayout() throws Exception {
+        Path ws = tempFolder.newFolder("ypr-ws").toPath();
+        Path discDir = Files.createDirectories(ws.resolve("disks/c-demo"));
+        Path settingsXml = ws.resolve(".yon-devtools/maven/settings.xml");
+        Path fakeMvn = ws.resolve("fake-mvn");
+        Files.writeString(fakeMvn, "", StandardCharsets.UTF_8);
+
+        Path shimDir = YprCtlMavenResolver.ensureProjectMavenShim(ws, fakeMvn, settingsXml);
+        assertEquals(ws.resolve(".yon-devtools/bin"), shimDir);
+        assertTrue(Files.isRegularFile(ws.resolve(".yon-devtools/.gitignore")));
+        assertFalse(Files.exists(discDir.resolve(".yoncode-bin")));
+
+        // External script directory preserves YPR top-level folders (db/, 0270_iuap_metadata/)
+        Path extScripts = ws.resolve("scripts");
+        Files.createDirectories(extScripts.resolve("db/mysql"));
+        Files.createDirectories(extScripts.resolve("0270_iuap_metadata"));
+        Files.writeString(extScripts.resolve("db/mysql/001.sql"), "SELECT 1;", StandardCharsets.UTF_8);
+        Files.writeString(extScripts.resolve("0270_iuap_metadata/comp.xml"), "<meta/>", StandardCharsets.UTF_8);
+
+        int synced = YprArtifactCollector.syncExternalScriptSourceToDisc(extScripts, discDir, ws);
+        assertEquals(2, synced);
+        assertTrue(Files.isRegularFile(discDir.resolve("scripts/db/mysql/001.sql")));
+        assertTrue(Files.isRegularFile(discDir.resolve("scripts/0270_iuap_metadata/comp.xml")));
+
+        // Selecting workspace root itself as script directory must be rejected
+        org.junit.Assert.assertThrows(
+                BusinessException.class,
+                () -> YprArtifactCollector.syncExternalScriptSourceToDisc(ws, discDir, ws)
+        );
     }
 }

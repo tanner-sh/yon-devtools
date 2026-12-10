@@ -4,6 +4,7 @@ import com.intellij.ide.util.projectWizard.ModuleBuilder;
 import com.intellij.ide.util.projectWizard.ModuleWizardStep;
 import com.intellij.ide.util.projectWizard.WizardContext;
 import com.intellij.openapi.Disposable;
+import com.intellij.openapi.module.JavaModuleType;
 import com.intellij.openapi.module.ModifiableModuleModel;
 import com.intellij.openapi.module.Module;
 import com.intellij.openapi.module.ModuleType;
@@ -28,7 +29,7 @@ import com.tanner.base.BusinessException;
 import com.tanner.base.ConfigureFileUtil;
 import com.tanner.ui.UapIcons;
 import com.tanner.ui.UapNotifications;
-import org.apache.commons.lang3.StringUtils;
+import com.intellij.openapi.util.text.StringUtil;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
@@ -58,6 +59,11 @@ public class UapModuleBuilder extends ModuleBuilder {
     }
 
     @Override
+    public @Nullable String getBuilderId() {
+        return "yon.uap.module.builder";
+    }
+
+    @Override
     public String getPresentableName() {
         return "UAP 模块";
     }
@@ -79,7 +85,7 @@ public class UapModuleBuilder extends ModuleBuilder {
 
     @Override
     public ModuleType<?> getModuleType() {
-        return StdModuleTypes.JAVA;
+        return JavaModuleType.getModuleType();
     }
 
     @Override
@@ -110,11 +116,12 @@ public class UapModuleBuilder extends ModuleBuilder {
 
     private void initializeWizardModule(Project project, Module createdModule) {
         String contentEntryPath = getContentEntryPath();
-        if (StringUtils.isBlank(contentEntryPath)) {
+        if (StringUtil.isEmptyOrSpaces(contentEntryPath)) {
             return;
         }
         try {
-            String ncCode = StringUtils.defaultIfBlank(wizardNcModuleCode, createdModule.getName());
+            String ncCode = StringUtil.isEmptyOrSpaces(wizardNcModuleCode)
+                    ? createdModule.getName() : wizardNcModuleCode;
             ConfigureFileUtil util = new ConfigureFileUtil();
             File metaInfDir = new File(contentEntryPath, "META-INF");
             metaInfDir.mkdirs();

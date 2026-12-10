@@ -193,4 +193,12 @@ public class YprProductYamlModelTest {
         assertTrue(renderedProps.contains("version=R6_2407"));
         assertTrue(renderedProps.contains("innerCode=0403062407"));
     }
+
+    @Test
+    public void previewDiscConfigDoesNotCreateDiscDirectoryOnDisk() throws Exception {
+        Path ws = tempFolder.newFolder("lazy_disc_ws").toPath();
+        YprProductYamlModel.YprProductConfig preview = YprProductYamlModel.previewDiscConfig(ws, "c-lazy-demo", null);
+        assertEquals("c-lazy-demo", preview.getCode());
+        assertFalse("previewDiscConfig must not create disks/ on disk", Files.exists(ws.resolve("disks")));
+    }
 }

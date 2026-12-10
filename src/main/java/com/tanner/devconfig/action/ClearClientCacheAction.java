@@ -3,12 +3,12 @@ package com.tanner.devconfig.action;
 import com.intellij.openapi.actionSystem.AnActionEvent;
 import com.intellij.openapi.project.Project;
 import com.tanner.abs.AbstractAnAction;
+import com.tanner.base.YonDevToolsPaths;
 import com.tanner.ui.UapBackgroundTasks;
 import com.tanner.ui.UapNotifications;
-import org.apache.commons.io.FileUtils;
 
-import java.io.File;
-import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
 
 /**
  * 清除客户端缓存
@@ -17,8 +17,7 @@ public class ClearClientCacheAction extends AbstractAnAction {
 
     @Override
     public void doAction(AnActionEvent event) {
-        String cacheDirPath = System.getProperty("user.home") + File.separator + "NCCACHE";
-        File cacheDir = new File(cacheDirPath);
+        Path cacheDir = Path.of(System.getProperty("user.home"), "NCCACHE");
         Project project = event.getProject();
         UapBackgroundTasks.run(
                 project,
@@ -28,11 +27,10 @@ public class ClearClientCacheAction extends AbstractAnAction {
                 null,
                 null,
                 indicator -> {
-                    if (cacheDir.exists()) {
-                        try {
-                            FileUtils.deleteDirectory(cacheDir);
-                        } catch (IOException e) {
-                            throw new IllegalStateException(e.getMessage(), e);
+                    if (Files.exists(cacheDir)) {
+                        YonDevToolsPaths.deleteRecursivelyQuietly(cacheDir);
+                        if (Files.exists(cacheDir)) {
+                            throw new IllegalStateException("无法删除目录: " + cacheDir);
                         }
                     }
                     return true;

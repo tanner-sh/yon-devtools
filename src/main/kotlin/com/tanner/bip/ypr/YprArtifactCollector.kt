@@ -34,6 +34,7 @@ import kotlin.io.path.isRegularFile
 object YprArtifactCollector {
 
     @JvmStatic
+    @JvmOverloads
     @Throws(BusinessException::class)
     fun stageSelectedArtifacts(
         project: Project,
@@ -41,7 +42,8 @@ object YprArtifactCollector {
         backendModules: List<YmsWorkspaceScanner.YmsMicroserviceProject>,
         frontendProjects: List<BipFrontendProjectScanner.FeProjectInfo>,
         workspaceRoot: Path,
-        indicator: ProgressIndicator? = null
+        indicator: ProgressIndicator? = null,
+        scriptSourceDirectory: Path? = null
     ) {
         Files.createDirectories(discDirectory.resolve("package"))
         Files.createDirectories(discDirectory.resolve("scripts"))
@@ -53,13 +55,16 @@ object YprArtifactCollector {
             stageFrontendProjects(project, frontendProjects, discDirectory, indicator)
         }
 
-        // Sync root/module database scripts if present
-        val scriptCandidates = linkedSetOf<Path>()
-        scriptCandidates.add(workspaceRoot.resolve("scripts/db"))
-        scriptCandidates.add(workspaceRoot.resolve("sql"))
+        // 1. Sync explicit or default workspace script directory (preserving YPR top-level subdirs like db/, 0270_iuap_metadata/)
+        stageWorkspaceAndExternalScripts(workspaceRoot, discDirectory, scriptSourceDirectory)
+
+        // 2. Sync per-module database scripts if present
         backendModules.forEach { ms ->
-            scriptCandidates.add(ms.rootParentPomDir.resolve("scripts/db"))
-            scriptCandidates.add(ms.moduleDir.resolve("scripts/db"))
+            for (modDb in listOf(ms.rootParentPomDir.resolve("scripts/db"), ms.moduleDir.resolve("scripts/db"))) {
+                if (modDb.isDirectory()) {
+                    syncDatabaseScripts(modDb, discDirectory.resolve("scripts/db"))
+                }
+            }
             // Also stage per-module DB scripts under package/<moduleName>/db/<moduleName>/ (official YPR layout)
             val moduleScriptsDir = listOf(
                 ms.moduleDir.resolve("scripts"),
@@ -70,11 +75,6 @@ object YprArtifactCollector {
                 syncDatabaseScripts(moduleScriptsDir, targetModDb)
             }
         }
-        for (dbDir in scriptCandidates) {
-            if (dbDir.isDirectory()) {
-                syncDatabaseScripts(dbDir, discDirectory.resolve("scripts"))
-            }
-        }
 
         // Pre-fetch YMS config JSON into setup/yms.json so v1 iuap-ypr-ctl works against V5/V6 confcenter v2
         val backendNames = backendModules.map { it.moduleName }.distinct()
@@ -82,6 +82,52 @@ object YprArtifactCollector {
 
         purgeDsStoreFiles(discDirectory.resolve("package"))
         purgeDsStoreFiles(discDirectory.resolve("scripts"))
+    }
+
+    @JvmStatic
+    @Throws(BusinessException::class)
+    fun stageWorkspaceAndExternalScripts(
+        workspaceRoot: Path,
+        discDirectory: Path,
+        scriptSourceDirectory: Path? = null
+    ) {
+        if (scriptSourceDirectory != null) {
+            syncExternalScriptSourceToDisc(scriptSourceDirectory, discDirectory, workspaceRoot)
+        } else {
+            val defaultWorkspaceScripts = workspaceRoot.resolve("scripts")
+            if (defaultWorkspaceScripts.isDirectory()) {
+                syncDatabaseScripts(defaultWorkspaceScripts, discDirectory.resolve("scripts"))
+            }
+        }
+        // Always include workspace root sql/ even when scripts/ is also present or auto-selected
+        val rootSql = workspaceRoot.resolve("sql")
+        if (rootSql.isDirectory()) {
+            syncDatabaseScripts(rootSql, discDirectory.resolve("scripts/db"))
+        }
+    }
+
+    @JvmStatic
+    @Throws(BusinessException::class)
+    fun syncExternalScriptSourceToDisc(
+        scriptSourceDir: Path?,
+        discDirectory: Path,
+        workspaceRoot: Path? = null
+    ): Int {
+        if (scriptSourceDir == null) return 0
+        val normalizedSrc = scriptSourceDir.toAbsolutePath().normalize()
+        val normalizedRoot = workspaceRoot?.toAbsolutePath()?.normalize()
+        if (normalizedRoot != null && normalizedSrc == normalizedRoot) {
+            throw BusinessException("脚本源目录不能直接选择工程根目录 ($normalizedRoot)，请选择具体的 scripts 子目录")
+        }
+        if (!normalizedSrc.exists() || !normalizedSrc.isDirectory()) {
+            return 0
+        }
+        val targetScriptsDir = discDirectory.resolve("scripts").toAbsolutePath().normalize()
+        if (normalizedSrc == targetScriptsDir || targetScriptsDir.startsWith(normalizedSrc)) {
+            return 0
+        }
+        Files.createDirectories(targetScriptsDir)
+        return syncDatabaseScripts(normalizedSrc, targetScriptsDir)
     }
 
     /**

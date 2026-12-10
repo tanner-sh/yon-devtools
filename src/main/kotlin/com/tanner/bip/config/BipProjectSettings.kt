@@ -6,17 +6,21 @@ import com.intellij.openapi.components.PersistentStateComponent
 import com.intellij.openapi.components.State
 import com.intellij.openapi.components.Storage
 import com.intellij.openapi.project.Project
+import com.intellij.openapi.util.JDOMUtil
+import com.intellij.util.xmlb.XmlSerializer
+import com.tanner.base.YonDevToolsPaths
 import com.tanner.bip.client.BipEndpointResolver
 import java.net.URI
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.Paths
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.io.path.isRegularFile
 
 @State(
-    name = "YonBipEnvSetting",
-    storages = [Storage("\$PROJECT_CONFIG_DIR\$/bipEnvSetting.xml")]
+    name = "YonBipSettings",
+    storages = [Storage("\$PROJECT_CONFIG_DIR\$/${YonDevToolsPaths.PROJECT_STATE_STORAGE_FILE}")]
 )
 class BipProjectSettings : PersistentStateComponent<BipProjectSettings.State> {
 
@@ -38,6 +42,11 @@ class BipProjectSettings : PersistentStateComponent<BipProjectSettings.State> {
         var chromeExecutablePath: String = "",
         var yprCtlVersion: String = DEFAULT_YPR_CTL_VERSION,
         var yprCtlCustomJarPath: String = "",
+        var yprScriptSourceDir: String = "",
+        var lastEngineScriptDir: String = "",
+        var lastUiMetaExportDir: String = "",
+        var lastMetadataExportDir: String = "",
+        var lastWebQueryExportFile: String = "",
         var selectedModules: MutableList<String> = mutableListOf(),
         var externalRdbgaEntries: String = ""
     )
@@ -53,10 +62,64 @@ class BipProjectSettings : PersistentStateComponent<BipProjectSettings.State> {
 
     private var myState = State()
 
+    @Volatile
+    private var stateLoaded: Boolean = false
+    private val legacyMigrationChecked = AtomicBoolean(false)
+
     override fun getState(): State = myState
 
     override fun loadState(state: State) {
+        stateLoaded = true
         myState = state
+    }
+
+    fun migrateFromIdeaDir(ideaDir: Path?): Boolean {
+        if (ideaDir == null) return false
+        val legacyFile = ideaDir.resolve(YonDevToolsPaths.LEGACY_BIP_STATE_FILE)
+        if (!legacyFile.isRegularFile()) return false
+        return try {
+            if (isComponentPersistedInNewStorage(ideaDir, COMPONENT_NAME)) {
+                Files.deleteIfExists(legacyFile)
+                return true
+            }
+            if (!stateLoaded && myState == State()) {
+                val root = JDOMUtil.load(legacyFile)
+                val comp = when {
+                    root.name == "component" -> {
+                        val name = root.getAttributeValue("name")
+                        if (name == LEGACY_COMPONENT_NAME || name == COMPONENT_NAME) root else null
+                    }
+                    root.name == LEGACY_COMPONENT_NAME || root.name == COMPONENT_NAME -> root
+                    else -> root.getChildren("component").firstOrNull {
+                        val name = it.getAttributeValue("name")
+                        name == LEGACY_COMPONENT_NAME || name == COMPONENT_NAME
+                    }
+                } ?: return false
+                myState = XmlSerializer.deserialize(comp, State::class.java)
+                return true
+            }
+            false
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun isComponentPersistedInNewStorage(ideaDir: Path, componentName: String): Boolean {
+        val newStorage = ideaDir.resolve(YonDevToolsPaths.PROJECT_STATE_STORAGE_FILE)
+        if (!newStorage.isRegularFile()) return false
+        return try {
+            val root = JDOMUtil.load(newStorage)
+            root.name == componentName ||
+                root.getChildren("component").any { it.getAttributeValue("name") == componentName }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun migrateLegacyStorageIfNeeded(project: Project) {
+        if (!legacyMigrationChecked.compareAndSet(false, true)) return
+        val basePath = project.basePath?.takeIf { it.isNotBlank() } ?: return
+        migrateFromIdeaDir(Paths.get(basePath, ".idea"))
     }
 
     fun effectiveWorkbenchOrigin(project: Project? = null): String {
@@ -103,7 +166,7 @@ class BipProjectSettings : PersistentStateComponent<BipProjectSettings.State> {
             }
             return Paths.get(expanded).normalize()
         }
-        return Paths.get(basePath.ifEmpty { "." }, "yms-home").normalize()
+        return YonDevToolsPaths.defaultYmsHomeDir(Paths.get(basePath.ifEmpty { "." })).normalize()
     }
 
     fun hydrateFromVsCodeIfMissing(project: Project): Boolean {
@@ -140,6 +203,9 @@ class BipProjectSettings : PersistentStateComponent<BipProjectSettings.State> {
     }
 
     companion object {
+        private const val LEGACY_COMPONENT_NAME = "YonBipEnvSetting"
+        private const val COMPONENT_NAME = "YonBipSettings"
+
         const val DEFAULT_SERVER_PORT: Int = 62871
         const val DEFAULT_MAVEN_REPO_DOMAIN: String = "https://repo.yyrd.com"
         const val DEFAULT_NPM_REGISTRY_URL: String = "https://repo.yyrd.com/artifactory/api/npm/ynpm-all/"
@@ -153,8 +219,11 @@ class BipProjectSettings : PersistentStateComponent<BipProjectSettings.State> {
         )
 
         @JvmStatic
-        fun getInstance(project: Project): BipProjectSettings =
-            project.getService(BipProjectSettings::class.java)
+        fun getInstance(project: Project): BipProjectSettings {
+            val instance = project.getService(BipProjectSettings::class.java)
+            instance.migrateLegacyStorageIfNeeded(project)
+            return instance
+        }
 
         @JvmStatic
         fun isPublicCloudOrigin(originUrl: String?): Boolean {
@@ -176,7 +245,6 @@ class BipProjectSettings : PersistentStateComponent<BipProjectSettings.State> {
             val cleanExplicit = explicitDomain?.trim().orEmpty()
             val cleanWb = BipEndpointResolver.normalizeOrigin(workbenchOrigin.orEmpty())
             if (cleanExplicit.isNotEmpty()) {
-                // If user never customized it (still default public repo) while workbench is private cloud, prefer private cloud
                 if (cleanExplicit.trimEnd('/') == DEFAULT_MAVEN_REPO_DOMAIN &&
                     cleanWb.isNotEmpty() && !isPublicCloudOrigin(cleanWb)
                 ) {

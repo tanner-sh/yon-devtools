@@ -77,8 +77,8 @@ public class EjbConfCopyUtil {
         return copy(homePath, ncModuleName, selected.getPath(), null);
     }
 
-    int copy(String homePath, String ncModuleName, String selectedPath,
-             ProgressIndicator indicator) throws Exception {
+    public int copy(String homePath, String ncModuleName, String selectedPath,
+                    ProgressIndicator indicator) throws Exception {
         if (homePath == null || homePath.isBlank()) {
             throw new IllegalArgumentException("Not set NC Home");
         }
@@ -132,7 +132,7 @@ public class EjbConfCopyUtil {
      * @param module
      * @return
      */
-    String getNCModuleName(Module module) {
+    public String getNCModuleName(Module module) {
         String ncModuleName = null;
         VirtualFile moduleRoot = ModuleRootUtil.findPrimaryContentRoot(module);
         if (moduleRoot == null) {

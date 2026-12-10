@@ -32,12 +32,6 @@ class UapActionSearchEverywhereContributor(
 
     private val project: Project? = initEvent.project
 
-    @Volatile
-    private var cachedHome: String? = null
-
-    @Volatile
-    private var cachedItems: List<NccActionItem>? = null
-
     override fun getSearchProviderId(): String = CONTRIBUTOR_ID
 
     override fun getGroupName(): String = "UAP Actions"
@@ -59,12 +53,7 @@ class UapActionSearchEverywhereContributor(
         if (currentHome.isBlank()) {
             return
         }
-        var items = cachedItems
-        if (items == null || cachedHome != currentHome) {
-            items = MyChooseByNameItemProvider.loadAllNccActionItems(activeProject, progressIndicator)
-            cachedHome = currentHome
-            cachedItems = items
-        }
+        val items = MyChooseByNameItemProvider.loadAllNccActionItemsFromHome(currentHome, progressIndicator)
         val normalized = pattern.trim().lowercase(Locale.ROOT)
         for (item in items) {
             progressIndicator.checkCanceled()
@@ -134,6 +123,7 @@ class UapActionSearchEverywhereContributor(
         }
     }
 
+    // Required abstract member in IntelliJ 2024.2 (became default & deprecated in 2025.1+)
     override fun getDataForItem(element: NccActionItem, dataId: String): Any? = null
 
     class Factory : SearchEverywhereContributorFactory<NccActionItem> {

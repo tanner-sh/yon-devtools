@@ -3,17 +3,14 @@ package com.tanner.script.export.util;
 import com.intellij.openapi.progress.ProgressIndicator;
 import com.tanner.base.ClassLoaderUtil;
 import com.tanner.base.DbUtil;
+import com.tanner.base.SafeYamlCodec;
 import com.tanner.base.UapUtil;
-import org.apache.commons.io.FileUtils;
-import org.apache.commons.lang3.StringUtils;
-import org.yaml.snakeyaml.Yaml;
-import org.yaml.snakeyaml.LoaderOptions;
-import org.yaml.snakeyaml.constructor.SafeConstructor;
 
 import java.io.File;
 import java.io.InputStream;
 import java.net.URLClassLoader;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
 import java.util.ArrayDeque;
@@ -115,7 +112,7 @@ public class ScriptExportTool {
 
     static String buildDeleteStatement(String querySql, String parameter, boolean splitGo)
             throws Exception {
-        if (StringUtils.isBlank(querySql)) {
+        if (querySql == null || querySql.isBlank()) {
             throw new IllegalArgumentException("导出配置中的 SQL 不能为空");
         }
         int fromIndex = findSqlKeyword(querySql, "from");
@@ -287,17 +284,12 @@ public class ScriptExportTool {
     }
 
     private List<Map<String, String>> readExportConfig(String yamlName) throws Exception {
-        LoaderOptions loaderOptions = new LoaderOptions();
-        loaderOptions.setAllowDuplicateKeys(false);
-        loaderOptions.setMaxAliasesForCollections(20);
-        loaderOptions.setCodePointLimit(1_000_000);
-        Yaml yaml = new Yaml(new SafeConstructor(loaderOptions));
         String yamlPath = "../../../../../config/" + yamlName;
         try (InputStream resourceAsStream = this.getClass().getResourceAsStream(yamlPath)) {
             if (resourceAsStream == null) {
                 throw new IllegalArgumentException("找不到导出配置: " + yamlName);
             }
-            Object loaded = yaml.load(resourceAsStream);
+            Object loaded = SafeYamlCodec.load(resourceAsStream);
             if (!(loaded instanceof List<?> rows)) {
                 throw new IllegalArgumentException("导出配置根节点必须是列表: " + yamlName);
             }
@@ -322,7 +314,7 @@ public class ScriptExportTool {
     }
 
     private void exportHeavyNodeCode(String exportPath, String heavyNodeCode) throws Exception {
-        if (StringUtils.isEmpty(heavyNodeCode)) {
+        if (heavyNodeCode == null || heavyNodeCode.isEmpty()) {
             return;
         }
         File scriptDirectory = new File(exportPath, "heavyNodeCode");
@@ -364,7 +356,7 @@ public class ScriptExportTool {
     }
 
     private void exportLightNodeCode(String exportPath, String lightNodeCode) throws Exception {
-        if (StringUtils.isEmpty(lightNodeCode)) {
+        if (lightNodeCode == null || lightNodeCode.isEmpty()) {
             return;
         }
         File scriptDirectory = new File(exportPath, "lightNodeCode");
@@ -384,7 +376,7 @@ public class ScriptExportTool {
     }
 
     private void exportMdName(String exportPath, String mdName) throws Exception {
-        if (StringUtils.isEmpty(mdName)) {
+        if (mdName == null || mdName.isEmpty()) {
             return;
         }
         File scriptDirectory = new File(exportPath, "mdName");
@@ -398,7 +390,7 @@ public class ScriptExportTool {
     }
 
     private void exportMdModule(String exportPath, String mdModule) throws Exception {
-        if (StringUtils.isEmpty(mdModule)) {
+        if (mdModule == null || mdModule.isEmpty()) {
             return;
         }
         File scriptDirectory = new File(exportPath, "mdModule");
@@ -455,7 +447,7 @@ public class ScriptExportTool {
     }
 
     private File resolveSqlFile(File directory, String name) throws Exception {
-        if (StringUtils.isBlank(name) || !name.matches("[\\p{L}\\p{N}._-]+")
+        if (name == null || name.isBlank() || !name.matches("[\\p{L}\\p{N}._-]+")
                 || ".".equals(name) || "..".equals(name)) {
             throw new IllegalArgumentException("非法导出文件名: " + name);
         }
@@ -468,8 +460,8 @@ public class ScriptExportTool {
     }
 
     private void writeSqlLines(File file, List<String> lines) throws Exception {
-        FileUtils.writeLines(file, StandardCharsets.UTF_8.name(), lines,
-                System.lineSeparator());
+        String content = lines.isEmpty() ? "" : String.join(System.lineSeparator(), lines) + System.lineSeparator();
+        Files.writeString(file.toPath(), content, StandardCharsets.UTF_8);
     }
 
 }

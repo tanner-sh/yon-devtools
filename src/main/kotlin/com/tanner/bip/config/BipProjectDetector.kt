@@ -1,6 +1,7 @@
 package com.tanner.bip.config
 
 import com.intellij.openapi.project.Project
+import com.tanner.base.YonDevToolsPaths
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.nio.file.Path
@@ -36,10 +37,13 @@ object BipProjectDetector {
         if (!root.exists() || !root.isDirectory()) {
             return false
         }
+        val workDir = YonDevToolsPaths.projectWorkDir(root)
         if (root.resolve("yonbuilder.json").isRegularFile() ||
-            root.resolve(".yoncode").isDirectory() ||
-            root.resolve("disks").isDirectory() ||
-            root.resolve("yms-home").isDirectory()
+            workDir.resolve("maven").isDirectory() ||
+            workDir.resolve("yms").isDirectory() ||
+            root.resolve(YonDevToolsPaths.LEGACY_YONCODE_DIR_NAME).isDirectory() ||
+            root.resolve(YonDevToolsPaths.DISKS_DIR_NAME).isDirectory() ||
+            root.resolve(YonDevToolsPaths.DEFAULT_YMS_HOME_DIR_NAME).isDirectory()
         ) {
             return true
         }

@@ -300,4 +300,6 @@ class YmsLaunchDialog(private val project: Project) : DialogWrapper(project, tru
             errorNotificationTitle = "YMS 本地部署或配置同步失败"
         )
     }
+
+    override fun getDimensionServiceKey(): String = "yon.devtools.bip.yms.launch.dialog"
 }

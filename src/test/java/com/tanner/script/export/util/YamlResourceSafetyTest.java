@@ -1,9 +1,7 @@
 package com.tanner.script.export.util;
 
+import com.tanner.base.SafeYamlCodec;
 import org.junit.Test;
-import org.yaml.snakeyaml.LoaderOptions;
-import org.yaml.snakeyaml.Yaml;
-import org.yaml.snakeyaml.constructor.SafeConstructor;
 
 import java.io.InputStream;
 import java.util.List;
@@ -38,28 +36,28 @@ public class YamlResourceSafetyTest {
     }
 
     @Test
-    public void safeConstructorRejectsArbitraryJavaTags() {
+    public void safeCodecRejectsArbitraryJavaTagsAndDuplicateKeys() {
         try {
-            safeYaml().load("!!java.net.URL [\"https://example.com\"]");
+            SafeYamlCodec.load("!!java.net.URL [\"https://example.com\"]");
             fail("Arbitrary Java tags must be rejected");
         } catch (Exception expected) {
             assertNotNull(expected.getMessage());
+        }
+
+        try {
+            SafeYamlCodec.load("a: 1\na: 2\n");
+            fail("Duplicate keys must be rejected");
+        } catch (Exception expected) {
+            assertTrue(expected.getMessage().contains("重复"));
         }
     }
 
     private Object load(String resource) {
         try (InputStream input = getClass().getResourceAsStream(resource)) {
             assertNotNull(resource, input);
-            return safeYaml().load(input);
+            return SafeYamlCodec.load(input);
         } catch (Exception exception) {
             throw new AssertionError(resource, exception);
         }
-    }
-
-    private Yaml safeYaml() {
-        LoaderOptions options = new LoaderOptions();
-        options.setAllowDuplicateKeys(false);
-        options.setMaxAliasesForCollections(20);
-        return new Yaml(new SafeConstructor(options));
     }
 }

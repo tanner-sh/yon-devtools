@@ -15,6 +15,8 @@ import com.intellij.ui.dsl.builder.RowLayout
 import com.intellij.ui.dsl.builder.panel
 import com.intellij.util.ui.JBUI
 import com.tanner.base.BusinessException
+import com.tanner.base.UapProjectEnvironment
+import com.tanner.base.YonDevToolsPaths
 import com.tanner.devconfig.ui.UapDataSourceComponent
 import com.tanner.script.export.util.ScriptExportTool
 import com.tanner.ui.UapBackgroundTasks
@@ -47,9 +49,12 @@ class ScriptExportDlg(event: AnActionEvent) : DialogWrapper(event.project) {
     private var exporting = false
 
     init {
-        val desktopDir = File(System.getProperty("user.home"), "Desktop")
-        val defaultDir = if (desktopDir.exists()) desktopDir else File(System.getProperty("user.home"))
-        exportPathField.text = FileUtil.toSystemDependentName(defaultDir.absolutePath)
+        val environment = project?.let { UapProjectEnvironment.getInstance(it) }
+        val defaultDir = YonDevToolsPaths.resolveDefaultExportDir(
+            environment?.lastScriptExportPath,
+            environment?.mostRecentExportPath()
+        )
+        exportPathField.text = FileUtil.toSystemDependentName(defaultDir.toString())
 
         heavyNodeCodeText.emptyText.text = "多个编码以逗号分隔"
         lightNodeCodeText.emptyText.text = "多个编码以逗号分隔"
@@ -168,6 +173,7 @@ class ScriptExportDlg(event: AnActionEvent) : DialogWrapper(event.project) {
                 ).export(exportPath, heavyNodeCode, lightNodeCode, mdName, mdModule, indicator)
             },
             onSuccess = {
+                project?.let { UapProjectEnvironment.getInstance(it)?.lastScriptExportPath = exportPath }
                 UapNotifications.notifyFileExported(
                     project,
                     "SQL 脚本导出完成",
@@ -182,7 +188,7 @@ class ScriptExportDlg(event: AnActionEvent) : DialogWrapper(event.project) {
 
     override fun getPreferredFocusedComponent(): JComponent = lightNodeCodeText
 
-    override fun getDimensionServiceKey(): String = "uap.script.export.dialog.v4"
+    override fun getDimensionServiceKey(): String = "yon.devtools.uap.script.export.dialog"
 
     override fun createCenterPanel(): JComponent = centerPanel
 

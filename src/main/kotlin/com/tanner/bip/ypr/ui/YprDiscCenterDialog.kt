@@ -17,6 +17,7 @@ import com.intellij.ui.dsl.builder.Align
 import com.intellij.ui.dsl.builder.AlignX
 import com.intellij.ui.dsl.builder.panel
 import com.intellij.util.ui.JBUI
+import com.tanner.base.YonDevToolsPaths
 import com.tanner.bip.config.BipCredentialStore
 import com.tanner.bip.config.BipProjectSdkHelper
 import com.tanner.bip.config.BipProjectSettings
@@ -126,6 +127,12 @@ class YprDiscCenterDialog(private val project: Project) : DialogWrapper(project,
         )
     )
     private val rebuildArtifactsCheck = JBCheckBox("执行制盘/补丁前重新编译并归集所选前后端制品到 package/", true)
+    private val scriptSourceDirField = UapUiComponents.createDirectoryBrowseField(
+        project = project,
+        chooserTitle = "选择要归集至安装盘/补丁盘 scripts/ 的脚本源目录",
+        emptyText = "选填，留空自动使用盘内 scripts/（若已配置平台脚本目录会自动同步）",
+        fallbackPathSupplier = { workspaceRoot.toString() }
+    )
 
     // Build mode & patch args
     private val buildModeCombo = ComboBox(YprCtlMavenResolver.YprBuildMode.entries.toTypedArray()).apply {
@@ -170,12 +177,22 @@ class YprDiscCenterDialog(private val project: Project) : DialogWrapper(project,
         val existing = YprProductYamlModel.listDiscNames(workspaceRoot).toMutableList()
         if (existing.isEmpty()) {
             val defaultName = project.name.replace(Regex("[^a-zA-Z0-9._-]"), "-").ifBlank { "default-disc" }
-            YprProductYamlModel.ensureDiscLayout(workspaceRoot, defaultName) { createDefaultProductConfig(defaultName) }
             existing.add(defaultName)
         }
         discCombo.model = DefaultComboBoxModel(existing.toTypedArray())
         discCombo.selectedIndex = 0
+        initDefaultScriptSourceDir()
         loadSelectedDiscIntoForm()
+    }
+
+    private fun initDefaultScriptSourceDir() {
+        val saved = BipProjectSettings.getInstance(project).state.yprScriptSourceDir.trim()
+        val defaultWorkspaceScripts = YonDevToolsPaths.defaultScriptsDir(workspaceRoot)
+        scriptSourceDirField.text = when {
+            saved.isNotEmpty() && runCatching { Paths.get(saved).isDirectory() }.getOrDefault(false) -> saved
+            defaultWorkspaceScripts.isDirectory() -> defaultWorkspaceScripts.toString()
+            else -> ""
+        }
     }
 
     private fun wireUiListeners() {
@@ -185,7 +202,7 @@ class YprDiscCenterDialog(private val project: Project) : DialogWrapper(project,
         linePresetCombo.addActionListener { applyPresetSelectionsToFields() }
 
         openYamlBtn.addActionListener {
-            val discDir = currentDiscDirectory() ?: return@addActionListener
+            val discDir = materializeCurrentDiscDirectory() ?: return@addActionListener
             val yamlFile = saveFormToDiscYaml(discDir)
             val vf = LocalFileSystem.getInstance().refreshAndFindFileByNioFile(yamlFile)
             if (vf != null) {
@@ -194,7 +211,7 @@ class YprDiscCenterDialog(private val project: Project) : DialogWrapper(project,
             }
         }
         openStandardXmlBtn.addActionListener {
-            val discDir = currentDiscDirectory() ?: return@addActionListener
+            val discDir = materializeCurrentDiscDirectory() ?: return@addActionListener
             saveFormToDiscYaml(discDir)
             val stdXml = ensureDiscStandardXml(discDir)
             val vf = LocalFileSystem.getInstance().refreshAndFindFileByNioFile(stdXml)
@@ -204,7 +221,7 @@ class YprDiscCenterDialog(private val project: Project) : DialogWrapper(project,
             }
         }
         openOutputBtn.addActionListener {
-            val outDir = currentDiscDirectory()?.resolve("output") ?: return@addActionListener
+            val outDir = selectedDiscPath()?.resolve("output") ?: return@addActionListener
             if (outDir.isDirectory()) {
                 RevealFileAction.openDirectory(outDir.toFile())
             } else {
@@ -261,6 +278,10 @@ class YprDiscCenterDialog(private val project: Project) : DialogWrapper(project,
             }.resizableRow()
             row {
                 cell(rebuildArtifactsCheck)
+            }
+            row("脚本源目录：") {
+                cell(scriptSourceDirField).align(AlignX.FILL)
+                    .comment("可选：构建时自动将该目录下的标准脚本（db / 0270_iuap_metadata 等）同步归集至当前盘 scripts/")
             }
             group("制盘与补丁构建模式 (iuap-ypr-ctl-v2)") {
                 row("构建类型：") {
@@ -326,7 +347,8 @@ class YprDiscCenterDialog(private val project: Project) : DialogWrapper(project,
                     Messages.showWarningDialog(project, validation.message, "配置校验未通过")
                     return
                 }
-                val discDir = currentDiscDirectory() ?: return
+                val discDir = materializeCurrentDiscDirectory() ?: return
+                BipProjectSettings.getInstance(project).state.yprScriptSourceDir = scriptSourceDirField.text.trim()
                 val saved = saveFormToDiscYaml(discDir)
                 val stdXml = ensureDiscStandardXml(discDir)
                 LocalFileSystem.getInstance().refreshAndFindFileByNioFile(saved)
@@ -369,6 +391,16 @@ class YprDiscCenterDialog(private val project: Project) : DialogWrapper(project,
                 return ValidationInfo("构建基线仓对比补丁必须选择本地 YPR 基线仓目录", yprRepoDirField)
             }
         }
+        val rawScriptSrc = scriptSourceDirField.text.trim()
+        if (rawScriptSrc.isNotEmpty()) {
+            val srcPath = runCatching { Paths.get(rawScriptSrc).toAbsolutePath().normalize() }.getOrNull()
+            if (srcPath == null || !srcPath.isDirectory()) {
+                return ValidationInfo("指定的脚本源目录不存在：$rawScriptSrc", scriptSourceDirField)
+            }
+            if (srcPath == workspaceRoot.toAbsolutePath().normalize()) {
+                return ValidationInfo("脚本源目录不能直接选择工程根目录，请选择具体的 scripts 子目录", scriptSourceDirField)
+            }
+        }
         return null
     }
 
@@ -376,7 +408,9 @@ class YprDiscCenterDialog(private val project: Project) : DialogWrapper(project,
         if (!BipProjectSdkHelper.ensureCompatibleProjectSdkOnEdt(project)) {
             return
         }
-        val discDir = currentDiscDirectory() ?: return
+        val discDir = materializeCurrentDiscDirectory() ?: return
+        val scriptSourceDir = scriptSourceDirField.text.trim().takeIf { it.isNotEmpty() }?.let { Paths.get(it) }
+        BipProjectSettings.getInstance(project).state.yprScriptSourceDir = scriptSourceDirField.text.trim()
         val selectedUnits = collectSelectedUnits()
         val selectedCodes = selectedUnits.map { it.code }
         val mode = buildModeCombo.selectedItem as? YprCtlMavenResolver.YprBuildMode
@@ -411,9 +445,13 @@ class YprDiscCenterDialog(private val project: Project) : DialogWrapper(project,
                         backendModules = beList,
                         frontendProjects = feList,
                         workspaceRoot = workspaceRoot,
-                        indicator = indicator
+                        indicator = indicator,
+                        scriptSourceDirectory = scriptSourceDir
                     )
                 } else {
+                    if (scriptSourceDir != null) {
+                        YprArtifactCollector.syncExternalScriptSourceToDisc(scriptSourceDir, discDir, workspaceRoot)
+                    }
                     val beNames = selectedUnits.mapNotNull { it.backendModule?.moduleName }.distinct()
                     YprArtifactCollector.prefetchDiscYmsJson(project, discDir, beNames, indicator)
                     YprArtifactCollector.purgeDsStoreFiles(discDir.resolve("package"))
@@ -481,8 +519,17 @@ class YprDiscCenterDialog(private val project: Project) : DialogWrapper(project,
         loadSelectedDiscIntoForm()
     }
 
-    private fun currentDiscDirectory(): Path? {
-        val name = (discCombo.selectedItem as? String)?.trim().orEmpty()
+    private fun selectedDiscName(): String =
+        (discCombo.selectedItem as? String)?.trim().orEmpty()
+
+    private fun selectedDiscPath(): Path? {
+        val name = selectedDiscName()
+        if (name.isEmpty()) return null
+        return YonDevToolsPaths.disksRootDir(workspaceRoot).resolve(name)
+    }
+
+    private fun materializeCurrentDiscDirectory(): Path? {
+        val name = selectedDiscName()
         if (name.isEmpty()) return null
         return YprProductYamlModel.ensureDiscLayout(workspaceRoot, name) { createDefaultProductConfig(name) }
     }
@@ -503,8 +550,11 @@ class YprDiscCenterDialog(private val project: Project) : DialogWrapper(project,
     }
 
     private fun loadSelectedDiscIntoForm() {
-        val discDir = currentDiscDirectory() ?: return
-        val cfg = YprProductYamlModel.loadDiscConfig(discDir)
+        val discName = selectedDiscName()
+        if (discName.isEmpty()) return
+        val cfg = YprProductYamlModel.previewDiscConfig(workspaceRoot, discName) {
+            createDefaultProductConfig(discName)
+        }
         loadedConfig = cfg
 
         val bipSettings = BipProjectSettings.getInstance(project)
@@ -518,7 +568,7 @@ class YprDiscCenterDialog(private val project: Project) : DialogWrapper(project,
         try {
             linePresetCombo.selectedItem = detectedLine
             generationCombo.selectedItem = detectedGen
-            productCodeField.text = cfg.code.ifBlank { discDir.fileName.toString() }
+            productCodeField.text = cfg.code.ifBlank { discName }
             productNameField.text = cfg.name.ifBlank { productCodeField.text }
             showVersionField.text = cfg.showVersion.ifBlank { detectedGen.buildShowVersion(detectedLine.code) }
             needMultilangCheck.isSelected = cfg.needMultilang
@@ -669,4 +719,6 @@ class YprDiscCenterDialog(private val project: Project) : DialogWrapper(project,
         baselineVersionField.isEnabled = mode == YprCtlMavenResolver.YprBuildMode.APP_PATCH
         yprRepoDirField.isEnabled = mode == YprCtlMavenResolver.YprBuildMode.APP_PATCH
     }
+
+    override fun getDimensionServiceKey(): String = "yon.devtools.bip.ypr.disc.dialog"
 }

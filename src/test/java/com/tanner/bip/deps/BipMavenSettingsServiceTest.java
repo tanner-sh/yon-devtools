@@ -90,13 +90,14 @@ public class BipMavenSettingsServiceTest {
                 """;
         Files.writeString(rootSettings, foreignXml, StandardCharsets.UTF_8);
 
-        Path yoncodeTarget = ws.resolve(".yoncode/settings.xml");
+        Path managedTarget = ws.resolve(".yon-devtools/maven/settings.xml");
         BipMavenSettingsService.SanitizedRootSettings result =
-                BipMavenSettingsService.prepareUsableRootSettingsXml(rootSettings, yoncodeTarget);
+                BipMavenSettingsService.prepareUsableRootSettingsXml(rootSettings, managedTarget);
 
-        Assert.assertEquals(yoncodeTarget, result.getEffectiveSettingsPath());
+        Assert.assertEquals(managedTarget, result.getEffectiveSettingsPath());
         Assert.assertEquals("Z:/nonexistent_colleague_drive/yonbuilderRepository", result.getStrippedForeignLocalRepo());
-        String clonedContent = Files.readString(yoncodeTarget, StandardCharsets.UTF_8);
+        Assert.assertTrue(Files.isRegularFile(ws.resolve(".yon-devtools/.gitignore")));
+        String clonedContent = Files.readString(managedTarget, StandardCharsets.UTF_8);
         Assert.assertFalse(clonedContent.contains("<localRepository>"));
         Assert.assertTrue(clonedContent.contains("http://192.0.2.10/artifactory/repository/"));
         Assert.assertTrue(clonedContent.contains("https://repo.yyrd.com/artifactory/yonyou-public/"));

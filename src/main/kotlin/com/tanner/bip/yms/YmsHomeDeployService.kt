@@ -184,20 +184,61 @@ object YmsHomeDeployService {
     @JvmStatic
     @Throws(BusinessException::class)
     fun cleanYmsHome(project: Project, ymsHome: Path) {
-        val normalized = ymsHome.toAbsolutePath().normalize()
-        val projectRoot = project.basePath?.let { Paths.get(it).toAbsolutePath().normalize() }
-        val userHome = System.getProperty("user.home")?.let { Paths.get(it).toAbsolutePath().normalize() }
+        cleanYmsHomeDirectory(
+            ymsHome = ymsHome,
+            projectRoot = project.basePath?.takeIf { it.isNotBlank() }?.let { Paths.get(it) },
+            userHome = System.getProperty("user.home")?.takeIf { it.isNotBlank() }?.let { Paths.get(it) }
+        )
+    }
 
-        if (normalized == projectRoot || normalized == userHome || normalized.parent == null) {
-            throw BusinessException("拒绝清理高风险目录: $normalized（请将 YMS Home 设置为独立的子目录如 yms-home）")
-        }
-        if (!normalized.exists()) {
+    @JvmStatic
+    @Throws(BusinessException::class)
+    fun cleanYmsHomeDirectory(
+        ymsHome: Path,
+        projectRoot: Path?,
+        userHome: Path? = System.getProperty("user.home")?.takeIf { it.isNotBlank() }?.let { Paths.get(it) }
+    ) {
+        if (!ymsHome.exists()) {
             return
         }
-        Files.list(normalized).use { children ->
-            children.forEach { child ->
-                deleteRecursively(child)
-            }
+        val realTarget = ymsHome.toRealPath()
+        val realProjectRoot = projectRoot?.let { if (it.exists()) it.toRealPath() else it.toAbsolutePath().normalize() }
+        val realUserHome = userHome?.let { if (it.exists()) it.toRealPath() else it.toAbsolutePath().normalize() }
+
+        if (realTarget.parent == null || realTarget.nameCount < 2) {
+            throw BusinessException("拒绝清理系统顶层目录: $realTarget（请将 YMS Home 设置为独立的子目录如 yms-home）")
+        }
+        if (realProjectRoot != null && (realTarget == realProjectRoot || realProjectRoot.startsWith(realTarget))) {
+            throw BusinessException("拒绝清理项目根目录或其上级目录: $realTarget（请将 YMS Home 设置为独立的子目录如 yms-home）")
+        }
+        if (realUserHome != null && (realTarget == realUserHome || realUserHome.startsWith(realTarget))) {
+            throw BusinessException("拒绝清理用户主目录或其上级目录: $realTarget")
+        }
+        val hasSourceRepoMarkers = realTarget.resolve(".git").exists() ||
+            realTarget.resolve(".idea").isDirectory() ||
+            realTarget.resolve("pom.xml").isRegularFile() ||
+            realTarget.resolve("src").isDirectory()
+        if (hasSourceRepoMarkers) {
+            throw BusinessException("检测到目标目录包含源码工程结构 (.git / .idea / pom.xml / src)，已拒绝清理: $realTarget")
+        }
+
+        val children = Files.list(realTarget).use { it.toList() }
+        if (children.isEmpty()) {
+            return
+        }
+        val defaultYmsDirName = realTarget.fileName?.toString() == "yms-home"
+        val hasYmsMarkers = realTarget.resolve(YMS_BOOTSTRAP_JAR).isRegularFile() ||
+            realTarget.resolve(LIBRARY_PROJECTS_LIST_FILE).isRegularFile() ||
+            realTarget.resolve("modules").isDirectory() ||
+            realTarget.resolve("workarea").isDirectory() ||
+            realTarget.resolve("cacerts").isRegularFile() ||
+            realTarget.resolve("config").isDirectory()
+        if (!defaultYmsDirName && !hasYmsMarkers) {
+            throw BusinessException("目标目录未检测到任何 YMS Home 特征文件，为防止误删数据已中止清理: $realTarget")
+        }
+
+        for (child in children) {
+            deleteRecursively(child)
         }
     }
 

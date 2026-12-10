@@ -17,6 +17,7 @@ public class DataDictionaryExportDlgTest extends BasePlatformTestCase {
         environment.setUapHomePath("");
         DataDictionaryExportDlg dialog = new DataDictionaryExportDlg(getProject());
         try {
+            assertFalse(dialog.exportPathField().getText().isBlank());
             String home = getProject().getBasePath();
             environment.setUapHomePath(home);
             dialog.markDataSourcesLoaded(home, null);

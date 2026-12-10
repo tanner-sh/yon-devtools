@@ -19,6 +19,7 @@ import com.intellij.openapi.vfs.VfsUtil
 import com.intellij.openapi.vfs.VirtualFileManager
 import com.intellij.openapi.vfs.encoding.EncodingProjectManager
 import com.tanner.base.BusinessException
+import com.tanner.base.YonDevToolsPaths
 import com.tanner.bip.client.BipNetworkUtil
 import com.tanner.bip.config.BipCredentialStore
 import com.tanner.bip.config.BipProjectSdkHelper
@@ -121,7 +122,6 @@ object YmsRunConfigGenerator {
             "mw_profiles_active" to params.envCode.ifBlank { "dev" },
             "YDS_STATE" to "debugging",
             "access.key" to params.accessKey,
-            "access.secret" to params.accessSecret,
             "enable_cloud_debug" to "true",
             "YMS_ENABLE_MODULE" to joinedModules,
             "yms_enable_module" to joinedModules
@@ -233,17 +233,28 @@ object YmsRunConfigGenerator {
 
     private fun ensureLauncherBootstrapModule(project: Project, ymsHome: Path, ymsJar: Path): Module {
         var resolvedModule: Module? = null
+        val workspaceRoot = YonDevToolsPaths.projectRoot(project) ?: ymsHome
+        val targetImlPath = YonDevToolsPaths.ensureProjectYmsBootstrapImlPath(workspaceRoot, LAUNCHER_MODULE_NAME)
+            .toAbsolutePath()
+            .normalize()
+        val legacyImlPath = ymsHome.resolve(".idea-$LAUNCHER_MODULE_NAME.iml").toAbsolutePath().normalize()
         val task = Runnable {
             WriteCommandAction.runWriteCommandAction(project) {
                 VirtualFileManager.getInstance().syncRefresh()
                 val moduleManager = ModuleManager.getInstance(project)
                 var mod = moduleManager.findModuleByName(LAUNCHER_MODULE_NAME)
-                if (mod == null) {
-                    val imlPath = ymsHome.resolve(".idea-$LAUNCHER_MODULE_NAME.iml").toAbsolutePath().toString()
+                if (mod != null && (legacyImlPath.isRegularFile() || !targetImlPath.isRegularFile())) {
                     val modifiable = moduleManager.getModifiableModel()
-                    mod = modifiable.newModule(imlPath, "JAVA_MODULE")
+                    modifiable.disposeModule(mod)
+                    modifiable.commit()
+                    mod = null
+                }
+                if (mod == null) {
+                    val modifiable = moduleManager.getModifiableModel()
+                    mod = modifiable.newModule(targetImlPath.toString(), "JAVA_MODULE")
                     modifiable.commit()
                 }
+                runCatching { Files.deleteIfExists(legacyImlPath) }
                 val rootModel = ModuleRootManager.getInstance(mod).modifiableModel
                 rootModel.inheritSdk()
                 rootModel.orderEntries

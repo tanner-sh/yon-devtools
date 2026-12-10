@@ -3,10 +3,10 @@ package com.tanner.extend.action;
 import com.intellij.openapi.actionSystem.AnActionEvent;
 import com.intellij.openapi.actionSystem.CommonDataKeys;
 import com.intellij.openapi.progress.ProgressIndicator;
+import com.intellij.openapi.util.text.StringUtil;
 import com.intellij.openapi.vfs.VirtualFile;
 import com.tanner.base.BusinessException;
 import com.tanner.base.UapProjectEnvironment;
-import org.apache.commons.lang3.StringUtils;
 
 import java.io.File;
 import java.nio.file.Files;
@@ -26,7 +26,7 @@ public final class ExtendCopyUtil {
 
     public static int copyToNCHome(AnActionEvent event) throws Exception {
         String homePath = UapProjectEnvironment.getInstance(event.getProject()).getUapHomePath();
-        if (StringUtils.isBlank(homePath)) {
+        if (StringUtil.isEmptyOrSpaces(homePath)) {
             throw new BusinessException("Not set NC Home");
         }
         VirtualFile selected = event.getData(CommonDataKeys.VIRTUAL_FILE);
@@ -36,9 +36,9 @@ public final class ExtendCopyUtil {
         return copyToNCHome(homePath, Path.of(selected.getPath()), null);
     }
 
-    static int copyToNCHome(String homePath, Path selected,
-                            ProgressIndicator indicator) throws Exception {
-        if (StringUtils.isBlank(homePath)) {
+    public static int copyToNCHome(String homePath, Path selected,
+                                   ProgressIndicator indicator) throws Exception {
+        if (StringUtil.isEmptyOrSpaces(homePath)) {
             throw new BusinessException("Not set NC Home");
         }
         if (selected == null) {

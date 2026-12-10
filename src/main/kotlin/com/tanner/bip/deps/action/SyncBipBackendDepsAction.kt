@@ -5,6 +5,7 @@ import com.intellij.openapi.project.DumbAware
 import com.intellij.openapi.ui.MessageDialogBuilder
 import com.intellij.openapi.ui.Messages
 import com.tanner.abs.AbstractAnAction
+import com.tanner.base.YonDevToolsPaths
 import com.tanner.bip.config.BipProjectSdkHelper
 import com.tanner.bip.deps.BipIdeaMavenBridge
 import com.tanner.bip.deps.BipMavenRunner
@@ -22,8 +23,8 @@ class SyncBipBackendDepsAction : AbstractAnAction(), DumbAware {
 
     private enum class SettingsChoice {
         USE_ROOT_SETTINGS,
-        KEEP_YONCODE_SETTINGS,
-        REGENERATE_YONCODE_SETTINGS,
+        KEEP_MANAGED_SETTINGS,
+        REGENERATE_MANAGED_SETTINGS,
         CANCEL
     }
 
@@ -39,11 +40,11 @@ class SyncBipBackendDepsAction : AbstractAnAction(), DumbAware {
         }
         val rootDir = Paths.get(basePath)
         val rootSettings = rootDir.resolve(BipMavenSettingsService.SETTINGS_FILE_NAME)
-        val yoncodeSettings = rootDir.resolve(BipMavenSettingsService.RELATIVE_SETTINGS_DIR)
-            .resolve(BipMavenSettingsService.SETTINGS_FILE_NAME)
+        val managedSettings = YonDevToolsPaths.projectMavenSettingsPath(rootDir)
+        val legacySettings = YonDevToolsPaths.legacyYoncodeSettingsPath(rootDir)
         val recommendedDomain = BipMavenSettingsService.resolveRecommendedMavenRepoDomain(project)
 
-        val choice = promptSettingsChoice(project, rootSettings, yoncodeSettings, recommendedDomain)
+        val choice = promptSettingsChoice(project, rootSettings, managedSettings, legacySettings, recommendedDomain)
         if (choice == SettingsChoice.CANCEL) {
             return
         }
@@ -55,18 +56,17 @@ class SyncBipBackendDepsAction : AbstractAnAction(), DumbAware {
                 var strippedForeignRepo: String? = null
                 val targetSettings: Path = when (choice) {
                     SettingsChoice.USE_ROOT_SETTINGS -> {
-                        val sanitized = BipMavenSettingsService.prepareUsableRootSettingsXml(rootSettings, yoncodeSettings)
+                        val sanitized = BipMavenSettingsService.prepareUsableRootSettingsXml(rootSettings, managedSettings)
                         strippedForeignRepo = sanitized.strippedForeignLocalRepo
                         sanitized.effectiveSettingsPath
                     }
-                    SettingsChoice.KEEP_YONCODE_SETTINGS ->
-                        BipMavenSettingsService.ensureYoncodeSettingsXml(project, overwrite = false)
-                    SettingsChoice.REGENERATE_YONCODE_SETTINGS ->
-                        BipMavenSettingsService.ensureYoncodeSettingsXml(project, overwrite = true)
+                    SettingsChoice.KEEP_MANAGED_SETTINGS ->
+                        BipMavenSettingsService.ensureManagedSettingsXml(project, overwrite = false)
+                    SettingsChoice.REGENERATE_MANAGED_SETTINGS ->
+                        BipMavenSettingsService.ensureManagedSettingsXml(project, overwrite = true)
                     SettingsChoice.CANCEL -> return@run null
                 }
 
-                // Clear cached *.lastUpdated 404 markers before syncing so changed repo URLs take effect immediately
                 val localRepo = BipMavenRunner.resolveLocalMavenRepository(project)
                 val purgedCount = BipMavenSettingsService.purgeYonyouLastUpdatedCache(localRepo)
 
@@ -152,50 +152,55 @@ class SyncBipBackendDepsAction : AbstractAnAction(), DumbAware {
     private fun promptSettingsChoice(
         project: com.intellij.openapi.project.Project,
         rootSettings: Path,
-        yoncodeSettings: Path,
+        managedSettings: Path,
+        legacySettings: Path,
         recommendedDomain: String
     ): SettingsChoice {
-        val hasRoot = rootSettings.isRegularFile()
-        val hasYoncode = yoncodeSettings.isRegularFile()
-
-        if (hasRoot) {
+        val relLabel = BipMavenSettingsService.RELATIVE_SETTINGS_PATH
+        if (rootSettings.isRegularFile()) {
             val idx = Messages.showDialog(
                 project,
                 "检测到工程根目录下已存在 settings.xml。\n" +
-                    "• 选择「使用根目录 settings.xml」将复用其中的私服配置（若含他人机器不可写的 localRepository 会自动脱敏克隆到 .yoncode/settings.xml）；\n" +
-                    "• 选择「生成 .yoncode/settings.xml」将使用当前推导的私服地址 ($recommendedDomain/artifactory/repository/) 重新生成。",
+                    "• 选择「使用根目录 settings.xml」将复用其中的私服配置（若含他人机器不可写的 localRepository 会自动脱敏克隆到 $relLabel）；\n" +
+                    "• 选择「生成 $relLabel」将使用当前推导的私服地址 ($recommendedDomain/artifactory/repository/) 重新生成。",
                 "同步旗舰版后端 Maven 依赖",
-                arrayOf("使用根目录 settings.xml", "生成 .yoncode/settings.xml ($recommendedDomain)", "取消"),
+                arrayOf("使用根目录 settings.xml", "生成 $relLabel ($recommendedDomain)", "取消"),
                 0,
                 Messages.getQuestionIcon()
             )
             return when (idx) {
                 0 -> SettingsChoice.USE_ROOT_SETTINGS
-                1 -> SettingsChoice.REGENERATE_YONCODE_SETTINGS
+                1 -> SettingsChoice.REGENERATE_MANAGED_SETTINGS
                 else -> SettingsChoice.CANCEL
             }
         }
 
-        if (hasYoncode) {
+        val existingCandidate = when {
+            managedSettings.isRegularFile() -> managedSettings
+            legacySettings.isRegularFile() -> legacySettings
+            else -> null
+        }
+        if (existingCandidate != null) {
             val existingDomain = BipMavenSettingsService.extractRepoDomainFromSettingsXml(
-                runCatching { Files.readString(yoncodeSettings, StandardCharsets.UTF_8) }.getOrNull()
+                runCatching { Files.readString(existingCandidate, StandardCharsets.UTF_8) }.getOrNull()
             )
+            val candidateLabel = if (existingCandidate == legacySettings) ".yoncode/settings.xml（将迁移至 $relLabel）" else relLabel
             val msg = if (!existingDomain.isNullOrBlank() && existingDomain != recommendedDomain) {
-                "检测到当前 .yoncode/settings.xml 中的私服为 $existingDomain，与当前环境推导的私服 $recommendedDomain 不一致，建议重新生成后再拉取依赖："
+                "检测到当前 $candidateLabel 中的私服为 $existingDomain，与当前环境推导的私服 $recommendedDomain 不一致，建议重新生成后再拉取依赖："
             } else {
-                "检测到项目已存在 .yoncode/settings.xml ($recommendedDomain)，是否重新生成后再拉取依赖？"
+                "检测到项目已存在 $candidateLabel ($recommendedDomain)，是否重新生成后再拉取依赖？"
             }
             val regenerate = MessageDialogBuilder.yesNo("同步旗舰版后端 Maven 依赖", msg)
                 .yesText("重新生成并拉取")
                 .noText("保留现有并拉取")
                 .ask(project)
             return if (regenerate) {
-                SettingsChoice.REGENERATE_YONCODE_SETTINGS
+                SettingsChoice.REGENERATE_MANAGED_SETTINGS
             } else {
-                SettingsChoice.KEEP_YONCODE_SETTINGS
+                SettingsChoice.KEEP_MANAGED_SETTINGS
             }
         }
 
-        return SettingsChoice.REGENERATE_YONCODE_SETTINGS
+        return SettingsChoice.REGENERATE_MANAGED_SETTINGS
     }
 }

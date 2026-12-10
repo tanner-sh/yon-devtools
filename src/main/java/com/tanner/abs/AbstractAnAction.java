@@ -7,17 +7,16 @@ import com.intellij.openapi.actionSystem.CommonDataKeys;
 import com.intellij.openapi.actionSystem.LangDataKeys;
 import com.intellij.openapi.module.Module;
 import com.intellij.openapi.module.ModuleUtil;
+import com.intellij.openapi.project.DumbAware;
 import com.intellij.openapi.project.Project;
 import com.intellij.openapi.vfs.VirtualFile;
 import com.tanner.base.ModuleRootUtil;
 import org.jetbrains.annotations.NotNull;
 
-import java.io.File;
-
 /**
- * idea按钮抽象类
+ * IDEA Action 抽象基类（默认后台线程 BGT 更新状态，全部基于内存 VFS 检查，支持索引期 DumbAware）
  */
-public abstract class AbstractAnAction extends AnAction {
+public abstract class AbstractAnAction extends AnAction implements DumbAware {
 
     @Override
     public @NotNull ActionUpdateThread getActionUpdateThread() {
@@ -29,19 +28,8 @@ public abstract class AbstractAnAction extends AnAction {
         doAction(anActionEvent);
     }
 
-    /**
-     * 子类实现
-     *
-     * @param event event
-     */
     public abstract void doAction(AnActionEvent event);
 
-    /**
-     * 获取选中文件
-     *
-     * @param event event
-     * @return VirtualFile
-     */
     public VirtualFile getSelectFile(AnActionEvent event) {
         return event.getData(CommonDataKeys.VIRTUAL_FILE);
     }
@@ -51,36 +39,31 @@ public abstract class AbstractAnAction extends AnAction {
     }
 
     /**
-     * 是否nc module 根目录
-     *
-     * @param event event
-     * @return boolean
+     * 是否 UAP/NC 模块根目录（纯 VFS 判断，零磁盘阻塞 I/O）
      */
     public boolean isUapMoudle(@NotNull AnActionEvent event) {
         VirtualFile selectFile = getSelectFile(event);
-        if (selectFile == null) {
+        if (selectFile == null || !selectFile.isDirectory()) {
             return false;
         }
         Project project = event.getProject();
-        if (project == null) {
+        if (project == null || project.isDisposed()) {
             return false;
         }
         Module module = ModuleUtil.findModuleForFile(selectFile, project);
         if (module == null) {
             return false;
         }
-        return module.getName().equals(selectFile.getName()) && new File(
-                selectFile.getPath() + File.separator + "META-INF" + File.separator
-                        + "module.xml").exists();
+        return module.getName().equals(selectFile.getName())
+                && selectFile.findFileByRelativePath("META-INF/module.xml") != null;
     }
 
     public boolean isModuleChild(VirtualFile file, AnActionEvent event) {
-        boolean flag;
         if (file == null) {
             return false;
         }
         Project project = event.getProject();
-        if (project == null) {
+        if (project == null || project.isDisposed()) {
             return false;
         }
         Module module = ModuleUtil.findModuleForFile(file, project);
@@ -88,21 +71,16 @@ public abstract class AbstractAnAction extends AnAction {
             return false;
         }
         VirtualFile moduleRoot = ModuleRootUtil.findPrimaryContentRoot(module);
-        if (moduleRoot == null) {
-            return false;
-        }
-        flag = new File(moduleRoot.getPath() + File.separator + "META-INF" + File.separator
-                + "module.xml").exists();
-        return flag;
+        return moduleRoot != null
+                && moduleRoot.findFileByRelativePath("META-INF/module.xml") != null;
     }
 
     public boolean isMavenModuleChild(VirtualFile file, AnActionEvent event) {
-        boolean flag;
         if (file == null) {
             return false;
         }
         Project project = event.getProject();
-        if (project == null) {
+        if (project == null || project.isDisposed()) {
             return false;
         }
         Module module = ModuleUtil.findModuleForFile(file, project);
@@ -110,19 +88,9 @@ public abstract class AbstractAnAction extends AnAction {
             return false;
         }
         VirtualFile moduleRoot = ModuleRootUtil.findPrimaryContentRoot(module);
-        if (moduleRoot == null) {
-            return false;
-        }
-        flag = new File(moduleRoot.getPath() + File.separator + "pom.xml").exists();
-        return flag;
+        return moduleRoot != null && moduleRoot.findChild("pom.xml") != null;
     }
 
-    /**
-     * 获取选中模块
-     *
-     * @param event event
-     * @return Module
-     */
     public Module getSelectModule(AnActionEvent event) {
         return event.getData(LangDataKeys.MODULE);
     }

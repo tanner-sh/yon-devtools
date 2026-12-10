@@ -10,6 +10,8 @@ import com.tanner.bip.ypr.ui.YprDiscCenterDialog;
 import com.tanner.ui.UapBackgroundTasks;
 
 import javax.swing.JComponent;
+import java.nio.file.Files;
+import java.nio.file.Paths;
 import java.util.concurrent.atomic.AtomicReference;
 
 public class BipUiComponentsTest extends BasePlatformTestCase {
@@ -39,10 +41,16 @@ public class BipUiComponentsTest extends BasePlatformTestCase {
 
         YprDiscCenterDialog yprDialog = new YprDiscCenterDialog(getProject());
         try {
-            // Default disc is auto-initialized with non-empty code and name
+            // Default disc is auto-initialized in memory without touching disk
             assertNull(yprDialog.doValidate());
         } finally {
             yprDialog.close(DialogWrapper.CANCEL_EXIT_CODE);
+        }
+        if (getProject().getBasePath() != null) {
+            assertFalse(
+                    "Opening and cancelling YprDiscCenterDialog must not create disks/ on disk",
+                    Files.exists(Paths.get(getProject().getBasePath(), "disks"))
+            );
         }
 
         YmsLaunchDialog ymsDialog = new YmsLaunchDialog(getProject());

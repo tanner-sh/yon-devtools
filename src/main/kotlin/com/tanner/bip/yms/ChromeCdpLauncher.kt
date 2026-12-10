@@ -7,7 +7,9 @@ import com.google.gson.JsonParser
 import com.intellij.execution.configurations.GeneralCommandLine
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.util.SystemInfo
+import com.intellij.util.concurrency.AppExecutorUtil
 import com.tanner.base.BusinessException
+import com.tanner.base.YonDevToolsPaths
 import com.tanner.bip.client.BipEndpointResolver
 import com.tanner.bip.client.BipNetworkUtil
 import com.tanner.bip.config.BipProjectSettings
@@ -22,11 +24,11 @@ import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.Paths
-import java.security.MessageDigest
 import java.time.Duration
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CompletionStage
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.io.path.exists
@@ -46,7 +48,8 @@ object ChromeCdpLauncher {
     private val IPV4_LITERAL_REGEX = Regex("^\\d{1,3}(\\.\\d{1,3}){3}$")
     private val gson = Gson()
     private val activePortsByProfile = ConcurrentHashMap<String, Int>()
-    private val activeWatchdogsByProfile = ConcurrentHashMap.newKeySet<String>()
+    private val activeWatchdogsByProfile = ConcurrentHashMap<String, ScheduledFuture<*>>()
+    private val mirroredCookieKeysByProfile = ConcurrentHashMap<String, Set<Pair<String, String>>>()
 
     private val localHttpClient: HttpClient by lazy {
         HttpClient.newBuilder()
@@ -187,27 +190,27 @@ object ChromeCdpLauncher {
         if (project.isDisposed) return
         val profileDir = runCatching { resolveProfileDirectory(project) }.getOrNull() ?: return
         val key = profileDir.toAbsolutePath().normalize().toString()
-        if (!activeWatchdogsByProfile.add(key)) {
-            return
-        }
-        val thread = Thread({
-            try {
-                while (!project.isDisposed) {
-                    try {
-                        Thread.sleep(2000L)
-                    } catch (_: InterruptedException) {
-                        break
-                    }
-                    if (project.isDisposed) break
-                    val port = findAliveDebugPort(profileDir) ?: break
-                    runCatching { syncCookiesOnce(project, port) }
-                }
-            } finally {
-                activeWatchdogsByProfile.remove(key)
+        activeWatchdogsByProfile.compute(key) { _, existing ->
+            if (existing != null && !existing.isDone && !existing.isCancelled) {
+                return@compute existing
             }
-        }, "YonBIP-CDP-CookieSync-${project.name}")
-        thread.isDaemon = true
-        thread.start()
+            lateinit var holder: ScheduledFuture<*>
+            holder = AppExecutorUtil.getAppScheduledExecutorService().scheduleWithFixedDelay({
+                if (project.isDisposed) {
+                    activeWatchdogsByProfile.remove(key, holder)
+                    holder.cancel(false)
+                    return@scheduleWithFixedDelay
+                }
+                val port = findAliveDebugPort(profileDir)
+                if (port == null) {
+                    activeWatchdogsByProfile.remove(key, holder)
+                    holder.cancel(false)
+                    return@scheduleWithFixedDelay
+                }
+                runCatching { syncCookiesOnce(project, port) }
+            }, 2L, 2L, TimeUnit.SECONDS)
+            holder
+        }
     }
 
     private fun syncCookiesOnce(project: Project, port: Int) {
@@ -231,12 +234,28 @@ object ChromeCdpLauncher {
         CdpWebSocketSession.connect(browserWs).use { session ->
             val getResp = session.send("Storage.getCookies", JsonObject())
             val allCookies = getResp.getAsJsonObject("result")?.getAsJsonArray("cookies") ?: return
-            val toSet = buildMirroredCookiesPayload(
+            val profileKey = resolveProfileDirectory(project).toAbsolutePath().normalize().toString()
+            val previousKeys = mirroredCookieKeysByProfile[profileKey].orEmpty()
+            val plan = computeCookieSyncPlan(
                 allCookies = allCookies,
                 workbenchOrigin = workbenchOrigin,
                 base64Rdbga = resolvedRdbga.base64,
-                localOrigins = localOrigins
+                localOrigins = localOrigins,
+                previouslyMirroredKeys = previousKeys
             )
+            mirroredCookieKeysByProfile[profileKey] = plan.activeMirroredKeys
+            if (plan.cookiesToDelete.isNotEmpty()) {
+                session.send("Network.enable", JsonObject())
+                for (del in plan.cookiesToDelete) {
+                    val delParams = JsonObject().apply {
+                        addProperty("name", del.name)
+                        addProperty("url", del.url)
+                        addProperty("path", del.path)
+                    }
+                    runCatching { session.send("Network.deleteCookies", delParams) }
+                }
+            }
+            val toSet = plan.cookiesToSet
             if (toSet != null && toSet.size() > 0) {
                 val setParams = JsonObject().apply { add("cookies", toSet) }
                 session.send("Storage.setCookies", setParams)
@@ -274,16 +293,43 @@ object ChromeCdpLauncher {
      * mirror all authenticated session cookies from [workbenchOrigin] onto [localOrigins].
      * Returns `null` when all target origins already hold identical cookie values.
      */
+    data class LocalCookieDeletion(
+        val name: String,
+        val url: String,
+        val path: String
+    )
+
+    data class CookieSyncPlan(
+        val cookiesToSet: JsonArray?,
+        val cookiesToDelete: List<LocalCookieDeletion>,
+        val activeMirroredKeys: Set<Pair<String, String>>
+    )
+
     @JvmStatic
     fun buildMirroredCookiesPayload(
         allCookies: JsonArray,
         workbenchOrigin: String,
         base64Rdbga: String,
         localOrigins: List<String>
-    ): JsonArray? {
+    ): JsonArray? = computeCookieSyncPlan(
+        allCookies = allCookies,
+        workbenchOrigin = workbenchOrigin,
+        base64Rdbga = base64Rdbga,
+        localOrigins = localOrigins,
+        previouslyMirroredKeys = emptySet()
+    ).cookiesToSet
+
+    @JvmStatic
+    fun computeCookieSyncPlan(
+        allCookies: JsonArray,
+        workbenchOrigin: String,
+        base64Rdbga: String,
+        localOrigins: List<String>,
+        previouslyMirroredKeys: Set<Pair<String, String>> = emptySet()
+    ): CookieSyncPlan {
         val normalizedOrigin = BipEndpointResolver.normalizeOrigin(workbenchOrigin)
         val targetHost = runCatching { URI.create(normalizedOrigin).host?.lowercase() }.getOrNull()
-            ?.takeIf { it.isNotBlank() } ?: return null
+            ?.takeIf { it.isNotBlank() } ?: return CookieSyncPlan(null, emptyList(), emptySet())
 
         val sourceByKey = LinkedHashMap<Pair<String, String>, ParsedBrowserCookie>()
         val existingByHostAndKey = HashMap<Triple<String, String, String>, String>()
@@ -339,8 +385,26 @@ object ChromeCdpLauncher {
             )
         }
 
+        val deletions = mutableListOf<LocalCookieDeletion>()
+        val revokedKeys = previouslyMirroredKeys.filter { it !in sourceByKey }
+        if (revokedKeys.isNotEmpty()) {
+            for (localUrl in localOrigins) {
+                val localHost = runCatching { URI.create(localUrl).host?.lowercase() }.getOrNull().orEmpty()
+                if (localHost.isEmpty()) continue
+                for ((revokedName, revokedPath) in revokedKeys) {
+                    if (Triple(localHost, revokedName, revokedPath) in existingByHostAndKey) {
+                        deletions.add(LocalCookieDeletion(revokedName, localUrl, revokedPath))
+                    }
+                }
+            }
+        }
+
+        val activeMirroredKeys = sourceByKey.keys
+            .filter { (name, _) -> !name.startsWith("__Host-") && !name.startsWith("__Secure-") }
+            .toSet()
+
         if (sourceByKey.isEmpty() && !workbenchNeedsRdbga) {
-            return null
+            return CookieSyncPlan(null, deletions, activeMirroredKeys)
         }
 
         val localHostsToCheck = localOrigins.mapNotNull { url ->
@@ -361,7 +425,7 @@ object ChromeCdpLauncher {
         }
 
         if (!workbenchNeedsRdbga && !localNeedsSync) {
-            return null
+            return CookieSyncPlan(null, deletions, activeMirroredKeys)
         }
 
         val out = JsonArray()
@@ -399,7 +463,8 @@ object ChromeCdpLauncher {
                 }
             }
         }
-        return if (out.size() > 0) out else null
+        val toSet = if (out.size() > 0) out else null
+        return CookieSyncPlan(toSet, deletions, activeMirroredKeys)
     }
 
     @JvmStatic
@@ -572,15 +637,27 @@ object ChromeCdpLauncher {
     }
 
     @JvmStatic
-    fun resolveProfileDirectory(project: Project): Path {
-        val userHome = System.getProperty("user.home").takeIf { !it.isNullOrBlank() } ?: "."
-        val safeProjName = project.name.replace(Regex("[^a-zA-Z0-9._-]"), "_").ifBlank { "project" }
-        val keySource = project.basePath ?: project.name
-        val digest = MessageDigest.getInstance("SHA-256")
-            .digest(keySource.toByteArray(StandardCharsets.UTF_8))
-            .take(4)
-            .joinToString("") { "%02x".format(it) }
-        return Paths.get(userHome, ".yon-devtools", "chrome", "$safeProjName-$digest")
+    fun resolveProfileDirectory(project: Project): Path =
+        YonDevToolsPaths.chromeProfileDir(project)
+
+    @JvmStatic
+    fun isProjectChromeAlive(project: Project): Boolean {
+        val profileDir = runCatching { resolveProfileDirectory(project) }.getOrNull() ?: return false
+        return findAliveDebugPort(profileDir) != null
+    }
+
+    @JvmStatic
+    @Throws(BusinessException::class)
+    fun cleanProjectChromeProfile(project: Project) {
+        val profileDir = resolveProfileDirectory(project)
+        if (!profileDir.exists()) return
+        if (findAliveDebugPort(profileDir) != null) {
+            throw BusinessException("当前项目的独立联调 Chrome 仍在运行，请先关闭该 Chrome 窗口后再清理浏览器缓存")
+        }
+        val key = profileDir.toAbsolutePath().normalize().toString()
+        activePortsByProfile.remove(key)
+        mirroredCookieKeysByProfile.remove(key)
+        YonDevToolsPaths.deleteRecursivelyQuietly(profileDir)
     }
 
     internal fun isIpLiteralOrLocalhost(host: String): Boolean {

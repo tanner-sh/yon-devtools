@@ -10,8 +10,6 @@ import com.tanner.module.util.ModuleUtil;
 import com.tanner.ui.UapNotifications;
 import org.jetbrains.annotations.NotNull;
 
-import java.io.File;
-
 /**
  * 转化为uap模块
  */
@@ -53,9 +51,10 @@ public class ConvertToUapModuleAction extends AbstractAnAction {
                 Module module = com.intellij.openapi.module.ModuleUtil.findModuleForFile(virtualFile,
                         e.getProject());
                 //这里当前目录如果没有转module，会找到上曾module，所以永远不是空
-                boolean valid = module != null && !module.getName().equals(virtualFile.getName()) && new File(
-                        virtualFile.getPath() + File.separator + "META-INF" + File.separator
-                                + "module.xml").exists();
+                boolean valid = virtualFile.isDirectory()
+                        && module != null
+                        && !module.getName().equals(virtualFile.getName())
+                        && virtualFile.findFileByRelativePath("META-INF/module.xml") != null;
                 if (!valid) {
                     flag = false;
                     break;

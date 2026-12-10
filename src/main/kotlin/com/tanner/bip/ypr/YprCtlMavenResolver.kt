@@ -6,6 +6,7 @@ import com.intellij.openapi.project.Project
 import com.intellij.openapi.util.SystemInfo
 import com.intellij.util.EnvironmentUtil
 import com.tanner.base.BusinessException
+import com.tanner.base.YonDevToolsPaths
 import com.tanner.bip.config.BipProjectSettings
 import com.tanner.bip.deps.BipMavenRunner
 import com.tanner.bip.deps.BipMavenSettingsService
@@ -263,12 +264,16 @@ object YprCtlMavenResolver {
             addAll(cliArgs)
         }
 
-        // Create a project-isolated mvn shim inside <discDir>/.yoncode-bin so internal `mvn` calls spawned by
-        // iuap-ypr-ctl automatically bind the project's `.yoncode/settings.xml` and ignore stale _remote.repositories
-        // without touching global ~/.m2/settings.xml or user PATH.
+        // Create a project-isolated mvn shim inside <project>/.yon-devtools/bin so internal `mvn` calls spawned by
+        // iuap-ypr-ctl automatically bind the project's `.yon-devtools/maven/settings.xml` and ignore stale
+        // _remote.repositories without touching global ~/.m2/settings.xml, user PATH, or polluting disks/<disc>/.
+        val workspaceRoot = YonDevToolsPaths.projectRoot(project) ?: request.discDirectory
+        YonDevToolsPaths.deleteRecursivelyQuietly(
+            request.discDirectory.resolve(YonDevToolsPaths.LEGACY_YONCODE_BIN_DIR_NAME)
+        )
         val shimDir = runCatching {
             val realMvn = BipMavenRunner.resolveMavenExecutable(project, request.discDirectory)
-            ensureDiscMavenShim(request.discDirectory, realMvn, request.settingsXmlPath)
+            ensureProjectMavenShim(workspaceRoot, realMvn, request.settingsXmlPath)
         }.getOrNull()
 
         val pathEntries = buildList {
@@ -289,9 +294,9 @@ object YprCtlMavenResolver {
             .withEnvironment("PATH", pathEntries.joinToString(File.pathSeparator))
     }
 
-    internal fun ensureDiscMavenShim(discDirectory: Path, realMvnExecutable: Path, settingsXml: Path): Path {
-        val shimDir = discDirectory.resolve(".yoncode-bin")
-        Files.createDirectories(shimDir)
+    @JvmStatic
+    fun ensureProjectMavenShim(workspaceRoot: Path, realMvnExecutable: Path, settingsXml: Path): Path {
+        val shimDir = YonDevToolsPaths.ensureProjectBinShimDir(workspaceRoot)
         val realMvnStr = realMvnExecutable.toAbsolutePath().toString()
         val settingsStr = settingsXml.toAbsolutePath().toString()
         val trackingFlag = "-Daether.enhancedLocalRepository.trackingFilename=_disabled_"

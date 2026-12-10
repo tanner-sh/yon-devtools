@@ -1,6 +1,6 @@
 package com.tanner.datadictionary.entity;
 
-import org.apache.commons.lang3.StringUtils;
+import java.util.Objects;
 
 public class TableInfo {
 
@@ -24,7 +24,7 @@ public class TableInfo {
     }
 
     public String getComment() {
-        return StringUtils.defaultString(comment);
+        return Objects.toString(comment, "");
     }
 
     public void setComment(String comment) {

@@ -186,7 +186,7 @@ class NewComponentDialog(private val event: AnActionEvent) : DialogWrapper(event
 
     override fun getPreferredFocusedComponent(): JComponent = nameField
 
-    override fun getDimensionServiceKey(): String = "uap.new.component.dialog.v3"
+    override fun getDimensionServiceKey(): String = "yon.devtools.new.component.dialog"
 
     override fun createCenterPanel(): JComponent = centerPanel
 }

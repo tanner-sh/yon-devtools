@@ -9,7 +9,7 @@ import com.intellij.openapi.project.Project;
 import com.tanner.actionsearch.UapActionSearchEverywhereContributor;
 import com.tanner.base.UapProjectEnvironment;
 import com.tanner.ui.UapNotifications;
-import org.apache.commons.lang3.StringUtils;
+import com.intellij.openapi.util.text.StringUtil;
 import org.jetbrains.annotations.NotNull;
 
 public class ActionSearchAction extends AnAction implements DumbAware {
@@ -26,7 +26,7 @@ public class ActionSearchAction extends AnAction implements DumbAware {
             return;
         }
         UapProjectEnvironment environment = UapProjectEnvironment.getInstance(project);
-        if (environment == null || StringUtils.isBlank(environment.getUapHomePath())) {
+        if (environment == null || StringUtil.isEmptyOrSpaces(environment.getUapHomePath())) {
             UapNotifications.notifyMissingNcHome(project, "请先配置 NC Home 后再检索 NCC Action");
             return;
         }

@@ -2,6 +2,7 @@ package com.tanner.bip.yms
 
 import com.intellij.openapi.project.Project
 import com.tanner.base.BusinessException
+import com.tanner.base.YonDevToolsPaths
 import com.tanner.bip.client.BipHttpClient
 import com.tanner.bip.deps.BipMavenRunner
 import java.net.URI
@@ -40,7 +41,7 @@ object YmsTrustStoreUtil {
         ).firstOrNull { it.isRegularFile() }
             ?: throw BusinessException("在 JDK 目录 ($jdkHome) 下未找到标准 lib/security/cacerts 文件")
 
-        val tempFile = Files.createTempFile("yon-devtools-yms-cacerts-", ".jks")
+        val tempFile = YonDevToolsPaths.createTempCacertsFile()
         try {
             Files.copy(sourceCacerts, tempFile, StandardCopyOption.REPLACE_EXISTING)
             val passwordChars = DEFAULT_TRUSTSTORE_PASSWORD.toCharArray()
@@ -49,7 +50,7 @@ object YmsTrustStoreUtil {
                 keyStore.load(input, passwordChars)
             }
 
-            val sslContext = BipHttpClient.createPermissiveSslContext()
+            val sslContext = BipHttpClient.resolvePlatformSslContext()
             var importedAny = false
             for (origin in httpsOrigins.distinct()) {
                 if (!origin.startsWith("https://", ignoreCase = true)) continue

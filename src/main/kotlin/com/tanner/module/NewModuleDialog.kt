@@ -167,7 +167,7 @@ class NewModuleDialog(private val event: AnActionEvent) : DialogWrapper(event.pr
 
         var createdModule: Module? = null
         try {
-            val builder = UapModuleType().createModuleBuilder()
+            val builder = UapModuleBuilder()
             val modulePath = createdDirectory.path
             builder.moduleFilePath = "$modulePath${File.separator}$moduleNameText.iml"
             builder.contentEntryPath = modulePath
@@ -205,7 +205,7 @@ class NewModuleDialog(private val event: AnActionEvent) : DialogWrapper(event.pr
 
     override fun getPreferredFocusedComponent(): JComponent = moduleNameField
 
-    override fun getDimensionServiceKey(): String = "uap.new.module.dialog.v3"
+    override fun getDimensionServiceKey(): String = "yon.devtools.new.module.dialog"
 
     override fun createCenterPanel(): JComponent = centerPanel
 }

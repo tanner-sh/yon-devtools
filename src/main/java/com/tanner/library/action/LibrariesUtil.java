@@ -9,12 +9,12 @@ import com.intellij.openapi.roots.libraries.Library;
 import com.intellij.openapi.roots.libraries.LibraryTable;
 import com.intellij.openapi.roots.libraries.LibraryTablesRegistrar;
 import com.intellij.openapi.util.io.FileUtil;
+import com.intellij.openapi.util.text.StringUtil;
 import com.intellij.openapi.vfs.VirtualFileManager;
 import com.tanner.base.BusinessException;
 import com.tanner.base.ClassPathConstantUtil;
 import com.tanner.base.ProjectManager;
 import com.tanner.base.UapProjectEnvironment;
-import org.apache.commons.lang3.StringUtils;
 
 import java.io.BufferedInputStream;
 import java.io.BufferedOutputStream;
@@ -40,7 +40,7 @@ public class LibrariesUtil {
         List<String> ncLibraries = ClassPathConstantUtil.getNCLibrary();
         //当前工程
         //判断nchome是否存在
-        if (StringUtils.isBlank(homePath)) {
+        if (StringUtil.isEmptyOrSpaces(homePath)) {
             throw new BusinessException("请先设置home路径");
         }
         File homeFile = new File(homePath);
@@ -103,7 +103,7 @@ public class LibrariesUtil {
                     } catch (BusinessException exception) {
                         failure.set(exception);
                     }
-                }, "正在配置 UAP 类路径…", false, project);
+                }, "正在配置 UAP 类路径…", true, project);
         if (!completed) {
             throw new BusinessException("设置 UAP 类库已取消");
         }

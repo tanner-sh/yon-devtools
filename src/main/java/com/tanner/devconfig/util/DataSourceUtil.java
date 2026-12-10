@@ -8,10 +8,9 @@ import com.tanner.dbdriver.entity.DriverInfo;
 import com.tanner.devconfig.ui.DataSourceViewHost;
 import com.tanner.prop.entity.DataSourceMeta;
 import com.tanner.prop.entity.ToolUtils;
+import com.intellij.openapi.util.text.StringUtil;
 import com.tanner.prop.xml.PropXml;
 import com.tanner.ui.UapNotifications;
-import org.apache.commons.lang3.StringUtils;
-import org.apache.commons.lang3.Strings;
 
 import javax.swing.*;
 import java.io.File;
@@ -19,6 +18,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.text.MessageFormat;
 import java.util.Map;
+import java.util.Objects;
 
 /**
  * 数据源初始化工具类
@@ -28,7 +28,7 @@ public class DataSourceUtil {
     public static void initDataSource(DataSourceViewHost host) {
         host.beginDataSourceLoad();
         String homePath = host.resolveHomePath();
-        if (StringUtils.isBlank(homePath)) {
+        if (StringUtil.isEmptyOrSpaces(homePath)) {
             return;
         }
         try {
@@ -44,7 +44,7 @@ public class DataSourceUtil {
     public static void initDataSourceAsync(DataSourceViewHost host) {
         long loadVersion = host.beginDataSourceLoad();
         String homePath = host.resolveHomePath();
-        if (StringUtils.isBlank(homePath)) {
+        if (StringUtil.isEmptyOrSpaces(homePath)) {
             setLoading(host, false);
             host.reportDataSourceLoadStatus("请选择包含 ierp/bin/prop.xml 的 NC Home 目录", false);
             return;
@@ -73,7 +73,7 @@ public class DataSourceUtil {
                 if (!host.isCurrentDataSourceLoad(loadVersion)) {
                     return;
                 }
-                if (!Strings.CS.equals(homePath, host.resolveHomePath())) {
+                if (!Objects.equals(homePath, host.resolveHomePath())) {
                     setLoading(host, false);
                     return;
                 }
@@ -209,7 +209,7 @@ public class DataSourceUtil {
         meta.setPassword(connection.password());
         meta.setDriverClassName(connection.driverClass());
         String databaseType = (String) host.databaseTypeBox().getSelectedItem();
-        if (!Strings.CS.equals(databaseType, StringUtils.substringBefore(meta.getDatabaseType(), "-"))) {
+        if (!Objects.equals(databaseType, substringBefore(meta.getDatabaseType(), "-"))) {
             meta.setDatabaseType(databaseType);
         }
         meta.setOidMark(host.oidField().getText());
@@ -220,7 +220,7 @@ public class DataSourceUtil {
             throws BusinessException {
         ensureDataSourceLoaded(host);
         DriverInfo driver = host.getDriverInfoMap().get(host.driverBox().getSelectedItem());
-        if (driver == null || StringUtils.isBlank(driver.getDriverClass())) {
+        if (driver == null || StringUtil.isEmptyOrSpaces(driver.getDriverClass())) {
             throw new BusinessException("请选择数据库驱动");
         }
         String url = resolveConnectionUrl(host.getCurrMeta(), driver, host.hostField().getText(),
@@ -231,22 +231,22 @@ public class DataSourceUtil {
 
     static String resolveConnectionUrl(DataSourceMeta meta, DriverInfo driver, String host,
                                        String port, String database) throws BusinessException {
-        String original = meta != null && Strings.CS.equals(meta.getDriverClassName(), driver.getDriverClass())
-                ? StringUtils.defaultIfBlank(meta.getDatabaseUrl(), null) : null;
-        String template = StringUtils.defaultIfBlank(original, driver.getDriverUrl());
-        if (StringUtils.isBlank(template)) {
+        String original = meta != null && Objects.equals(meta.getDriverClassName(), driver.getDriverClass())
+                ? defaultIfBlank(meta.getDatabaseUrl(), null) : null;
+        String template = defaultIfBlank(original, driver.getDriverUrl());
+        if (StringUtil.isEmptyOrSpaces(template)) {
             throw new BusinessException("数据库驱动缺少连接地址模板");
         }
         if (!ToolUtils.isJDBCUrl(template)) {
-            if (original != null && Strings.CS.equals(ToolUtils.getODBCDBName(original), database)) {
+            if (original != null && Objects.equals(ToolUtils.getODBCDBName(original), database)) {
                 return original;
             }
             return ToolUtils.getODBCUrl(template, database);
         }
         String[] originalParts = ToolUtils.getJDBCInfo(template);
-        if (original != null && host.equals(StringUtils.defaultString(originalParts[0]))
-                && port.equals(StringUtils.defaultString(originalParts[1]))
-                && database.equals(StringUtils.defaultString(originalParts[2]))) {
+        if (original != null && host.equals(Objects.toString(originalParts[0], ""))
+                && port.equals(Objects.toString(originalParts[1], ""))
+                && database.equals(Objects.toString(originalParts[2], ""))) {
             return original;
         }
         if (originalParts[0] == null) {
@@ -277,7 +277,7 @@ public class DataSourceUtil {
     public static void fillDataSourceMeta(DataSourceViewHost host) {
         DataSourceMeta meta = host.getCurrMeta();
         if (meta != null) {
-            String type = StringUtils.substringBefore(meta.getDatabaseType(), "-");
+            String type = substringBefore(meta.getDatabaseType(), "-");
             DatabaseDriverInfo data = host.getDatabaseDriverInfoMap().get(type);
             if (data != null) {
                 host.databaseTypeBox().setSelectedItem(type);
@@ -367,7 +367,7 @@ public class DataSourceUtil {
             throw new BusinessException("数据源配置正在加载，请稍候");
         }
         String homePath = host.resolveHomePath();
-        if (StringUtils.isBlank(homePath)) {
+        if (StringUtil.isEmptyOrSpaces(homePath)) {
             throw new BusinessException("请先设置 NC Home");
         }
         if (!host.isDataSourceLoadedFor(homePath)) {
@@ -387,6 +387,18 @@ public class DataSourceUtil {
             }
         }
         return metas;
+    }
+
+    private static String defaultIfBlank(String str, String defaultStr) {
+        return StringUtil.isEmptyOrSpaces(str) ? defaultStr : str;
+    }
+
+    private static String substringBefore(String str, String separator) {
+        if (str == null || str.isEmpty()) {
+            return str;
+        }
+        int pos = str.indexOf(separator);
+        return pos == -1 ? str : str.substring(0, pos);
     }
 
 }

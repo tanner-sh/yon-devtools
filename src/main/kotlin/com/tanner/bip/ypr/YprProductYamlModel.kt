@@ -1,11 +1,8 @@
 package com.tanner.bip.ypr
 
+import com.tanner.base.SafeYamlCodec
 import org.w3c.dom.Element
 import org.xml.sax.InputSource
-import org.yaml.snakeyaml.DumperOptions
-import org.yaml.snakeyaml.LoaderOptions
-import org.yaml.snakeyaml.Yaml
-import org.yaml.snakeyaml.constructor.SafeConstructor
 import java.io.StringReader
 import java.io.StringWriter
 import java.nio.charset.StandardCharsets
@@ -283,14 +280,7 @@ object YprProductYamlModel {
         }
         root["dependencies"] = depsList
 
-        val options = DumperOptions().apply {
-            defaultFlowStyle = DumperOptions.FlowStyle.BLOCK
-            indent = 2
-            indicatorIndent = 0
-            isPrettyFlow = true
-            width = 120
-        }
-        return Yaml(options).dump(root)
+        return SafeYamlCodec.dumpMap(root)
     }
 
     @JvmStatic
@@ -299,8 +289,7 @@ object YprProductYamlModel {
         if (yamlContent.isBlank()) {
             return YprProductConfig()
         }
-        val yaml = Yaml(SafeConstructor(LoaderOptions()))
-        val map = (yaml.load<Any>(yamlContent) as? Map<String, Any?>) ?: return YprProductConfig()
+        val map = (SafeYamlCodec.load(yamlContent) as? Map<String, Any?>) ?: return YprProductConfig()
 
         val ymsRaw = map["ymsConfig"] as? Map<String, Any?> ?: emptyMap()
         val ymsConfig = YprYmsConfig(
@@ -662,6 +651,29 @@ object YprProductYamlModel {
                     .toList()
             }
         }.getOrDefault(emptyList())
+    }
+
+    /**
+     * Loads an existing disc configuration if [discName] exists under `disks/`, or previews
+     * legacy root `disk/application.properties` / [defaultConfigSupplier] in memory WITHOUT
+     * creating any directories or files on disk.
+     */
+    @JvmStatic
+    fun previewDiscConfig(
+        workspaceRoot: Path,
+        discName: String,
+        defaultConfigSupplier: (() -> YprProductConfig)? = null
+    ): YprProductConfig {
+        val cleanName = discName.trim().ifEmpty { "default-disc" }
+        val discDir = workspaceRoot.resolve(DISKS_ROOT_DIR_NAME).resolve(cleanName)
+        if (discDir.isDirectory()) {
+            return loadDiscConfig(discDir)
+        }
+        val legacyRootDisk = workspaceRoot.resolve(LEGACY_DISK_APP_PROPERTIES_REL)
+        if (legacyRootDisk.isRegularFile()) {
+            return migrateFromProperties(Files.readString(legacyRootDisk, StandardCharsets.UTF_8))
+        }
+        return defaultConfigSupplier?.invoke() ?: createPresetDiscConfig(cleanName, workspaceRoot.fileName?.toString())
     }
 
     @JvmStatic

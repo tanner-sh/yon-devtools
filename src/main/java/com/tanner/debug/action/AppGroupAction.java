@@ -6,13 +6,12 @@ import com.intellij.openapi.actionSystem.CommonDataKeys;
 import com.intellij.openapi.actionSystem.DefaultActionGroup;
 import com.intellij.openapi.actionSystem.LangDataKeys;
 import com.intellij.openapi.module.Module;
+import com.intellij.openapi.project.DumbAware;
 import com.intellij.openapi.vfs.VirtualFile;
 import com.tanner.base.ModuleRootUtil;
 import org.jetbrains.annotations.NotNull;
 
-import java.io.File;
-
-public class AppGroupAction extends DefaultActionGroup {
+public class AppGroupAction extends DefaultActionGroup implements DumbAware {
 
     @Override
     public @NotNull ActionUpdateThread getActionUpdateThread() {
@@ -27,11 +26,11 @@ public class AppGroupAction extends DefaultActionGroup {
                 : ModuleRootUtil.findPrimaryContentRoot(module);
         boolean flag = module != null
                 && file != null
+                && file.isDirectory()
                 && file.getParent() != null
                 && module.getName().equals(file.getName())
                 && moduleRoot != null
-                && new File(moduleRoot.getPath() + File.separator + "META-INF"
-                + File.separator + "module.xml").exists();
+                && moduleRoot.findFileByRelativePath("META-INF/module.xml") != null;
         e.getPresentation().setEnabledAndVisible(flag);
     }
 }

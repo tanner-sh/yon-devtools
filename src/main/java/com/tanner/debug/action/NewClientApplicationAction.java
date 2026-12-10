@@ -6,7 +6,7 @@ import com.intellij.openapi.vfs.VirtualFile;
 import com.tanner.abs.AbstractAnAction;
 import com.tanner.debug.util.CreatApplicationConfigurationUtil;
 import com.tanner.ui.UapNotifications;
-import org.apache.commons.lang3.StringUtils;
+import com.intellij.openapi.util.text.StringUtil;
 import org.jetbrains.annotations.NotNull;
 
 public class NewClientApplicationAction extends AbstractAnAction {
@@ -18,7 +18,7 @@ public class NewClientApplicationAction extends AbstractAnAction {
             UapNotifications.info(event.getProject(), "运行配置已创建", "已生成 UAP 客户端 (Client) 启动配置");
         } catch (Exception e) {
             UapNotifications.error(event.getProject(), "创建客户端运行配置失败",
-                    StringUtils.defaultIfBlank(e.getMessage(), "请先检查 NC Home 配置"));
+                    StringUtil.isEmptyOrSpaces(e.getMessage()) ? "请先检查 NC Home 配置" : e.getMessage());
         }
     }
 

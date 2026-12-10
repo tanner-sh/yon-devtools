@@ -1,12 +1,13 @@
 package com.tanner.bip.client
 
+import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.project.Project
+import com.intellij.util.net.ssl.CertificateManager
 import com.tanner.base.BusinessException
 import com.tanner.bip.config.BipCredentialStore
 import com.tanner.bip.config.BipProjectSettings
 import com.tanner.bip.yms.ChromeCdpLauncher
 import java.io.InputStream
-import java.net.Socket
 import java.net.URI
 import java.net.http.HttpClient
 import java.net.http.HttpRequest
@@ -15,12 +16,8 @@ import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.StandardCopyOption
-import java.security.SecureRandom
-import java.security.cert.X509Certificate
 import java.time.Duration
 import javax.net.ssl.SSLContext
-import javax.net.ssl.SSLEngine
-import javax.net.ssl.X509ExtendedTrustManager
 
 /**
  * Pure JDK 21 HTTP client for YonBIP Flagship platform endpoints.
@@ -39,13 +36,23 @@ object BipHttpClient {
     @Volatile
     var cdpCookieResolver: ((Project, String) -> String?)? = ChromeCdpLauncher::extractCookiesForOrigin
 
-    private val client: HttpClient by lazy {
-        HttpClient.newBuilder()
-            .sslContext(createPermissiveSslContext())
+    private fun currentClient(): HttpClient {
+        val sslContext = resolvePlatformSslContext()
+        val cached = cachedClientPair
+        if (cached != null && cached.first === sslContext) {
+            return cached.second
+        }
+        val built = HttpClient.newBuilder()
+            .sslContext(sslContext)
             .connectTimeout(Duration.ofSeconds(15))
             .followRedirects(HttpClient.Redirect.NORMAL)
             .build()
+        cachedClientPair = sslContext to built
+        return built
     }
+
+    @Volatile
+    private var cachedClientPair: Pair<SSLContext, HttpClient>? = null
 
     @JvmStatic
     @Throws(BusinessException::class)
@@ -196,7 +203,7 @@ object BipHttpClient {
 
     private fun <T> sendSafely(request: HttpRequest, handler: HttpResponse.BodyHandler<T>): HttpResponse<T> {
         return try {
-            client.send(request, handler)
+            currentClient().send(request, handler)
         } catch (e: InterruptedException) {
             Thread.currentThread().interrupt()
             throw BusinessException("网络请求已中断: ${e.message}")
@@ -205,18 +212,17 @@ object BipHttpClient {
         }
     }
 
-    internal fun createPermissiveSslContext(): SSLContext {
-        val trustAll = object : X509ExtendedTrustManager() {
-            override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?) = Unit
-            override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?) = Unit
-            override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
-            override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?, socket: Socket?) = Unit
-            override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?, socket: Socket?) = Unit
-            override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?, engine: SSLEngine?) = Unit
-            override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?, engine: SSLEngine?) = Unit
+    /**
+     * Uses IntelliJ's native [CertificateManager] trust chain (which validates standard CAs and prompts
+     * the user with IDEA's native untrusted-certificate dialog for internal self-signed private clouds),
+     * falling back to the JVM default [SSLContext] in headless unit tests.
+     */
+    @JvmStatic
+    fun resolvePlatformSslContext(): SSLContext {
+        val app = ApplicationManager.getApplication()
+        if (app != null && !app.isDisposed) {
+            runCatching { CertificateManager.getInstance().sslContext }.getOrNull()?.let { return it }
         }
-        return SSLContext.getInstance("TLS").apply {
-            init(null, arrayOf(trustAll), SecureRandom())
-        }
+        return SSLContext.getDefault()
     }
 }

@@ -1,14 +1,13 @@
 package com.tanner.datadictionary.action
 
 import com.intellij.icons.AllIcons
-import com.intellij.openapi.fileChooser.FileChooser
-import com.intellij.openapi.fileChooser.FileChooserDescriptorFactory
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.ui.ComboBox
 import com.intellij.openapi.ui.DialogPanel
 import com.intellij.openapi.ui.DialogWrapper
+import com.intellij.openapi.ui.TextFieldWithBrowseButton
 import com.intellij.openapi.util.Disposer
-import com.intellij.openapi.vfs.LocalFileSystem
+import com.intellij.openapi.util.io.FileUtil
 import com.intellij.ui.JBColor
 import com.intellij.ui.SearchTextField
 import com.intellij.ui.components.JBCheckBox
@@ -21,6 +20,8 @@ import com.intellij.util.ui.UIUtil
 import com.tanner.base.BusinessException
 import com.tanner.base.ClassLoaderUtil
 import com.tanner.base.DbUtil
+import com.tanner.base.UapProjectEnvironment
+import com.tanner.base.YonDevToolsPaths
 import com.tanner.datadictionary.entity.TableInfo
 import com.tanner.datadictionary.tool.DataDictionaryExportTool
 import com.tanner.devconfig.ui.DataSourceViewHost
@@ -30,8 +31,10 @@ import com.tanner.ui.BulkTableModel
 import com.tanner.ui.CheckableTablePanel
 import com.tanner.ui.UapBackgroundTasks
 import com.tanner.ui.UapNotifications
-import org.apache.commons.lang3.StringUtils
+import com.tanner.ui.UapUiComponents
 import java.io.File
+import java.nio.file.Files
+import java.nio.file.Path
 import javax.swing.Action
 import javax.swing.JButton
 import javax.swing.JCheckBox
@@ -54,6 +57,10 @@ class DataDictionaryExportDlg private constructor(
 
     private val loadBtn = JButton("加载数据表", AllIcons.Actions.Refresh)
     private val filterField = SearchTextField(true)
+    private val exportPathField: TextFieldWithBrowseButton = UapUiComponents.createDirectoryBrowseField(
+        project = project,
+        chooserTitle = "选择数据字典保存目录"
+    )
     private val exportAsBox = ComboBox(arrayOf("pdf", "markdown", "html"))
     private val needFilterDefField = JBCheckBox("过滤自定义项字段 (def1~defN)", true)
 
@@ -82,6 +89,12 @@ class DataDictionaryExportDlg private constructor(
     private val centerPanel: DialogPanel
 
     init {
+        val environment = project?.let { UapProjectEnvironment.getInstance(it) }
+        val defaultDir = YonDevToolsPaths.resolveDefaultExportDir(
+            environment?.lastDataDictExportPath,
+            environment?.mostRecentExportPath()
+        )
+        exportPathField.text = FileUtil.toSystemDependentName(defaultDir.toString())
         filterField.textEditor.emptyText.text = "输入表名过滤（支持通配，多条件以分号 ; 分隔），按回车加载"
 
         centerPanel = panel {
@@ -103,6 +116,9 @@ class DataDictionaryExportDlg private constructor(
             }
 
             group("导出配置") {
+                row("保存目录：") {
+                    cell(exportPathField).align(AlignX.FILL)
+                }
                 row("输出格式：") {
                     cell(exportAsBox)
                     cell(needFilterDefField)
@@ -176,7 +192,12 @@ class DataDictionaryExportDlg private constructor(
         }
 
         filterField.addCurrentTextToHistory()
-        val patterns = StringUtils.split(filterField.text.trim(), ";")
+        val trimmedFilter = filterField.text.trim()
+        val patterns = if (trimmedFilter.isEmpty()) {
+            emptyArray()
+        } else {
+            trimmedFilter.split(';').filter { it.isNotEmpty() }.toTypedArray()
+        }
         clearTableList("正在加载数据表…")
 
         UapBackgroundTasks.run(
@@ -247,19 +268,16 @@ class DataDictionaryExportDlg private constructor(
                 selectedTables.add(TableInfo(name, comment))
             }
         }
-        if (selectedTables.isEmpty()) {
+         if (selectedTables.isEmpty()) {
             UapNotifications.warn(project, "未勾选数据表", "请至少勾选一张需要导出的数据表")
             return
         }
 
-        val desktopDir = File(System.getProperty("user.home"), "Desktop")
-        val descriptor = FileChooserDescriptorFactory.createSingleFolderDescriptor()
-            .withTitle("选择数据字典保存目录")
-        val targetDirVf = FileChooser.chooseFile(
-            descriptor,
-            project,
-            LocalFileSystem.getInstance().findFileByIoFile(desktopDir)
-        ) ?: return
+        val targetDirPath = exportPathField.text.trim()
+        if (targetDirPath.isEmpty()) {
+            UapNotifications.warn(project, "未选择保存目录", "请先选择数据字典导出保存目录")
+            return
+        }
 
         val exportFormat = (exportAsBox.selectedItem as? String) ?: "pdf"
         val filterDefFields = needFilterDefField.isSelected
@@ -281,6 +299,7 @@ class DataDictionaryExportDlg private constructor(
                 setExporting(false)
             },
             backgroundWork = { indicator ->
+                Files.createDirectories(Path.of(targetDirPath))
                 ClassLoaderUtil.getUapJdbcClassLoader(settings.homePath()).use { classLoader ->
                     DbUtil.getConnection(
                         classLoader,
@@ -290,11 +309,12 @@ class DataDictionaryExportDlg private constructor(
                         settings.password()
                     ).use { connection ->
                         DataDictionaryExportTool(connection, indicator)
-                            .export(targetDirVf.path, selectedTables, exportFormat, filterDefFields)
+                            .export(targetDirPath, selectedTables, exportFormat, filterDefFields)
                     }
                 }
             },
             onSuccess = {
+                project?.let { UapProjectEnvironment.getInstance(it)?.lastDataDictExportPath = targetDirPath }
                 progressBar.value = 100
                 if (isCurrentConnection(settings)) {
                     statusLabel.text = "导出完成（共 ${selectedTables.size} 张表）"
@@ -303,7 +323,7 @@ class DataDictionaryExportDlg private constructor(
                     project,
                     "数据字典导出完成",
                     "已导出 ${selectedTables.size} 张表的数据字典 ($exportFormat)",
-                    File(targetDirVf.path)
+                    File(targetDirPath)
                 )
             },
             onFailure = { err ->
@@ -376,7 +396,7 @@ class DataDictionaryExportDlg private constructor(
 
     override fun createActions(): Array<Action> = arrayOf(okAction, cancelAction)
 
-    override fun getDimensionServiceKey(): String = "uap.data.dictionary.dialog.v4"
+    override fun getDimensionServiceKey(): String = "yon.devtools.uap.data.dictionary.dialog"
 
     override fun getPreferredFocusedComponent(): JComponent = filterField
 
@@ -390,6 +410,7 @@ class DataDictionaryExportDlg private constructor(
     fun loadButton(): JButton = loadBtn
     fun table(): JTable = checkableTable.table
     fun filterField(): JTextField = filterField.textEditor
+    fun exportPathField(): JTextField = exportPathField.textField
     fun exportFormatBox(): JComboBox<String> = exportAsBox
     fun filterDefaultFieldsCheckBox(): JCheckBox = needFilterDefField
     fun progressBar(): JProgressBar = progressBar

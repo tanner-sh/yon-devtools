@@ -17,11 +17,11 @@ import com.tanner.prop.entity.ClusterInfo;
 import com.tanner.prop.entity.DomainInfo;
 import com.tanner.prop.entity.IpAndPort;
 import com.tanner.prop.entity.SingleServerInfo;
+import com.intellij.openapi.util.text.StringUtil;
 import com.tanner.prop.xml.PropXml;
-import org.apache.commons.lang3.ArrayUtils;
-import org.apache.commons.lang3.StringUtils;
 
 import java.io.File;
+import java.util.Objects;
 
 import static com.intellij.execution.ShortenCommandLine.CLASSPATH_FILE;
 
@@ -75,7 +75,7 @@ public class CreatApplicationConfigurationUtil {
         //检查并设置nc home
         UapProjectEnvironment environment = UapProjectEnvironment.getInstance(project);
         String homePath = environment.getUapHomePath();
-        if (StringUtils.isBlank(homePath)) {
+        if (StringUtil.isEmptyOrSpaces(homePath)) {
             throw new BusinessException("请先设置NC Home");
         }
         PropXml propXml = new PropXml();
@@ -107,11 +107,11 @@ public class CreatApplicationConfigurationUtil {
                 }
                 if (serverInfo != null) {
                     // 优先http，然后是https，然后是ajp
-                    if (ArrayUtils.isNotEmpty(serverInfo.getHttp())) {
+                    if (serverInfo.getHttp() != null && serverInfo.getHttp().length > 0) {
                         ipAndPort = serverInfo.getHttp()[0];
-                    } else if (ArrayUtils.isNotEmpty(serverInfo.getHttps())) {
+                    } else if (serverInfo.getHttps() != null && serverInfo.getHttps().length > 0) {
                         ipAndPort = serverInfo.getHttps()[0];
-                    } else if (ArrayUtils.isNotEmpty(serverInfo.getAjp())) {
+                    } else if (serverInfo.getAjp() != null && serverInfo.getAjp().length > 0) {
                         ipAndPort = serverInfo.getAjp()[0];
                     }
                 }
@@ -120,7 +120,7 @@ public class CreatApplicationConfigurationUtil {
             }
             //本地调试移动用127.0.0.1
             ipAndPort.setAddress(DEFALUT_IP);
-            String clientIp = StringUtils.isBlank(ipAndPort.getAddress()) ? DEFALUT_IP : ipAndPort.getAddress();
+            String clientIp = StringUtil.isEmptyOrSpaces(ipAndPort.getAddress()) ? DEFALUT_IP : ipAndPort.getAddress();
             String clientPort = String.valueOf(ipAndPort.getPort() == null ? DEFALUT_PORT : ipAndPort.getPort());
             conf.setMainClassName(clientClass);
             conf.setVMParameters(getDefalutsClientVMParameters(feature, clientIp, clientPort));
@@ -177,7 +177,7 @@ public class CreatApplicationConfigurationUtil {
 
     static void appendVmProperty(StringBuilder parameters, String name, String value) {
         parameters.append("-D").append(name).append("=\"")
-                .append(StringUtils.defaultString(value).replace("\"", "\\\""))
+                .append(Objects.toString(value, "").replace("\"", "\\\""))
                 .append("\"\n");
     }
 

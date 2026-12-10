@@ -6,8 +6,8 @@ import com.tanner.base.ModuleFileUtil;
 import com.tanner.base.UapProjectEnvironment;
 import com.tanner.base.XmlUtil;
 import com.tanner.debug.util.CreatApplicationConfigurationUtil;
+import com.intellij.openapi.util.text.StringUtil;
 import com.tanner.ui.BulkTableModel;
-import org.apache.commons.lang3.StringUtils;
 import org.w3c.dom.Document;
 import org.w3c.dom.Element;
 
@@ -67,7 +67,7 @@ public class TableModelUtil {
             if (moduleArr != null) {
                 for (File module : moduleArr) {
                     String moduleName = getNCModuleName(module);
-                    if (StringUtils.isNotBlank(moduleName)) {//判定是nc模块
+                    if (!StringUtil.isEmptyOrSpaces(moduleName)) {//判定是nc模块
                         moduleList.add(module.getName());
                     }
                 }
@@ -78,13 +78,13 @@ public class TableModelUtil {
         //获取模块配置
         Set<String> mustModuleSet = new HashSet<>();
         Set<String> exModuleSet = new HashSet<>();
-        if (StringUtils.isBlank(mustModuleStr)) {
+        if (StringUtil.isEmptyOrSpaces(mustModuleStr)) {
             mustModuleSet = ModuleFileUtil.getMustMoudleSet();
         } else {
             String[] strings = mustModuleStr.split(",");
             mustModuleSet.addAll(Arrays.asList(strings));
         }
-        if (StringUtils.isNotBlank(selModuleStr)) {
+        if (!StringUtil.isEmptyOrSpaces(selModuleStr)) {
             String[] strings = selModuleStr.split(",");
             exModuleSet.addAll(Arrays.asList(strings));
         }
