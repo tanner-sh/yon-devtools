@@ -18,6 +18,7 @@ import com.intellij.ui.dsl.builder.AlignX
 import com.intellij.ui.dsl.builder.panel
 import com.intellij.util.ui.JBUI
 import com.tanner.bip.config.BipCredentialStore
+import com.tanner.bip.config.BipProjectSdkHelper
 import com.tanner.bip.config.BipProjectSettings
 import com.tanner.bip.deps.BipFrontendProjectScanner
 import com.tanner.bip.deps.BipMavenSettingsService
@@ -372,6 +373,9 @@ class YprDiscCenterDialog(private val project: Project) : DialogWrapper(project,
     }
 
     override fun doOKAction() {
+        if (!BipProjectSdkHelper.ensureCompatibleProjectSdkOnEdt(project)) {
+            return
+        }
         val discDir = currentDiscDirectory() ?: return
         val selectedUnits = collectSelectedUnits()
         val selectedCodes = selectedUnits.map { it.code }

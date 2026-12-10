@@ -5,6 +5,7 @@ import com.intellij.openapi.project.DumbAware
 import com.intellij.openapi.ui.MessageDialogBuilder
 import com.intellij.openapi.ui.Messages
 import com.tanner.abs.AbstractAnAction
+import com.tanner.bip.config.BipProjectSdkHelper
 import com.tanner.bip.deps.BipIdeaMavenBridge
 import com.tanner.bip.deps.BipMavenRunner
 import com.tanner.bip.deps.BipMavenSettingsService
@@ -31,6 +32,9 @@ class SyncBipBackendDepsAction : AbstractAnAction(), DumbAware {
         val basePath = project.basePath
         if (basePath.isNullOrBlank()) {
             UapNotifications.warn(project, "无法识别工程目录", "请先打开一个有效的项目目录")
+            return
+        }
+        if (!BipProjectSdkHelper.ensureCompatibleProjectSdkOnEdt(project)) {
             return
         }
         val rootDir = Paths.get(basePath)

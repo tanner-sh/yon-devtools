@@ -20,8 +20,8 @@ import com.intellij.openapi.vfs.VirtualFileManager
 import com.tanner.base.BusinessException
 import com.tanner.bip.client.BipNetworkUtil
 import com.tanner.bip.config.BipCredentialStore
+import com.tanner.bip.config.BipProjectSdkHelper
 import com.tanner.bip.config.BipProjectSettings
-import com.tanner.bip.deps.BipMavenRunner
 import java.nio.file.Files
 import java.nio.file.Path
 import kotlin.io.path.isRegularFile
@@ -156,8 +156,7 @@ object YmsRunConfigGenerator {
         val traceLogDir = ymsHome.resolve("logs")
         Files.createDirectories(traceLogDir)
 
-        val resolvedJdk = BipMavenRunner.resolveFlagshipJdk(project)
-        val jdkFeature = resolvedJdk?.featureVersion ?: 21
+        val jdkFeature = BipProjectSdkHelper.getProjectSdkFeature(project) ?: 21
         val launchParams = LaunchParameters(
             ymsHome = ymsHome,
             libProjectsFile = libListFile,
@@ -184,13 +183,9 @@ object YmsRunConfigGenerator {
         val appConf = runnerSettings.configuration as ApplicationConfiguration
         appConf.mainClassName = YMS_MAIN_CLASS
         appConf.setModule(launcherModule)
-        if (resolvedJdk != null && resolvedJdk.differsFromProjectSdk) {
-            appConf.isAlternativeJrePathEnabled = true
-            appConf.alternativeJrePath = resolvedJdk.homePath.toAbsolutePath().toString()
-        } else {
-            appConf.isAlternativeJrePathEnabled = false
-            appConf.alternativeJrePath = null
-        }
+        // Always inherit the project's Project SDK as the single source of truth
+        appConf.isAlternativeJrePathEnabled = false
+        appConf.alternativeJrePath = null
         appConf.workingDirectory = ymsHome.toAbsolutePath().toString()
         appConf.vmParameters = buildVmParameters(launchParams)
         appConf.envs = buildEnvironmentVariables(launchParams)

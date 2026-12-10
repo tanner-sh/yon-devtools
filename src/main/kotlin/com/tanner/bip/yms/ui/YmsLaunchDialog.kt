@@ -13,6 +13,7 @@ import com.intellij.ui.dsl.builder.panel
 import com.intellij.util.ui.JBUI
 import com.intellij.util.ui.UIUtil
 import com.tanner.bip.client.BipNetworkUtil
+import com.tanner.bip.config.BipProjectSdkHelper
 import com.tanner.bip.config.BipProjectSettings
 import com.tanner.bip.yms.RdbgaCodec
 import com.tanner.bip.yms.YmsConfigSyncService
@@ -212,6 +213,10 @@ class YmsLaunchDialog(private val project: Project) : DialogWrapper(project, tru
         val selectedNames = collectSelectedNames()
         if (selectedNames.isEmpty()) {
             Messages.showWarningDialog(project, "请至少勾选一个需要部署或启动的 YMS 微服务模块", "未选择微服务模块")
+            return
+        }
+
+        if (!BipProjectSdkHelper.ensureCompatibleProjectSdkOnEdt(project)) {
             return
         }
 

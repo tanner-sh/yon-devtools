@@ -1,6 +1,6 @@
 package com.tanner.bip.yms;
 
-import com.tanner.bip.deps.BipMavenRunner;
+import com.tanner.bip.config.BipProjectSdkHelper;
 import org.junit.Assert;
 import org.junit.Rule;
 import org.junit.Test;
@@ -60,15 +60,15 @@ public class YmsRunConfigGeneratorTest {
     }
 
     @Test
-    public void parsesReleaseFileFeatureVersionsAndPrefersJdk21OverJdk8() throws Exception {
-        Assert.assertEquals(Integer.valueOf(8), BipMavenRunner.INSTANCE.parseJavaFeatureVersion$uap_dev("1.8.0_514"));
-        Assert.assertEquals(Integer.valueOf(21), BipMavenRunner.INSTANCE.parseJavaFeatureVersion$uap_dev("21.0.13.1"));
+    public void parsesReleaseFileFeatureVersionsAndDetectsV5V6VsLegacyJdk8Projects() throws Exception {
+        Assert.assertEquals(Integer.valueOf(8), BipProjectSdkHelper.INSTANCE.parseJavaFeatureVersion$uap_dev("1.8.0_514"));
+        Assert.assertEquals(Integer.valueOf(21), BipProjectSdkHelper.INSTANCE.parseJavaFeatureVersion$uap_dev("21.0.13.1"));
 
         Path jdk21Home = tempFolder.newFolder("zulu-21").toPath();
         Files.writeString(jdk21Home.resolve("release"), "JAVA_VERSION=\"21.0.13.1\"\n", StandardCharsets.UTF_8);
-        Assert.assertEquals(Integer.valueOf(21), BipMavenRunner.INSTANCE.readJdkFeatureFromReleaseFile$uap_dev(jdk21Home));
+        Assert.assertEquals(Integer.valueOf(21), BipProjectSdkHelper.INSTANCE.readJdkFeatureFromReleaseFile$uap_dev(jdk21Home));
 
-        kotlin.Pair<Path, Integer> picked = BipMavenRunner.INSTANCE.pickPreferredJdk17Plus$uap_dev(List.of(
+        kotlin.Pair<Path, Integer> picked = BipProjectSdkHelper.INSTANCE.pickPreferredJdk17Plus$uap_dev(List.of(
                 new kotlin.Pair<>(Paths.get("/jvm/jdk-17"), 17),
                 new kotlin.Pair<>(Paths.get("/jvm/jdk-25"), 25),
                 new kotlin.Pair<>(jdk21Home, 21)
@@ -76,5 +76,34 @@ public class YmsRunConfigGeneratorTest {
         Assert.assertNotNull(picked);
         Assert.assertEquals(jdk21Home, picked.getFirst());
         Assert.assertEquals(Integer.valueOf(21), picked.getSecond());
+
+        // V5/V6 pom requires JDK 17/21
+        Assert.assertTrue(BipProjectSdkHelper.INSTANCE.pomRequiresJdk17Plus$uap_dev(
+                "<project><parent><artifactId>yonbip-eco-parent</artifactId><version>5.0.0.0-RELEASE</version></parent></project>"
+        ));
+        Assert.assertTrue(BipProjectSdkHelper.INSTANCE.pomRequiresJdk17Plus$uap_dev(
+                "<project><properties><yms.version>25.7.0-RELEASE</yms.version></properties></project>"
+        ));
+
+        // Legacy R5 / 8.2.x Java 8 pom must NOT falsely require JDK 17/21, and JDK 8 LaunchParameters must omit --add-opens
+        Assert.assertFalse(BipProjectSdkHelper.INSTANCE.pomRequiresJdk17Plus$uap_dev(
+                "<project><properties><yms.version>8.2.95-RELEASE</yms.version><maven.compiler.source>8</maven.compiler.source></properties></project>"
+        ));
+        YmsRunConfigGenerator.LaunchParameters jdk8Params = new YmsRunConfigGenerator.LaunchParameters(
+                Paths.get("/tmp/yms-home"),
+                Paths.get("/tmp/yms-home/.libraryProjects.list"),
+                "127.0.0.1",
+                62871,
+                "dev",
+                "ak",
+                "sk",
+                "8.2.95-RELEASE",
+                List.of("legacy-mod"),
+                "",
+                8
+        );
+        String jdk8Vm = YmsRunConfigGenerator.buildVmParameters(jdk8Params);
+        Assert.assertFalse(jdk8Vm.contains("--add-opens"));
+        Assert.assertFalse(jdk8Vm.contains("--add-exports"));
     }
 }
