@@ -1,12 +1,18 @@
 package com.tanner.bip.config
 
+import com.google.gson.JsonObject
+import com.google.gson.JsonParser
 import com.intellij.openapi.components.PersistentStateComponent
 import com.intellij.openapi.components.State
 import com.intellij.openapi.components.Storage
 import com.intellij.openapi.project.Project
 import com.tanner.bip.client.BipEndpointResolver
+import java.net.URI
+import java.nio.charset.StandardCharsets
+import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.Paths
+import kotlin.io.path.isRegularFile
 
 @State(
     name = "YonBipEnvSetting",
@@ -26,14 +32,23 @@ class BipProjectSettings : PersistentStateComponent<BipProjectSettings.State> {
         var serverBindAddress: String = "",
         var serverBindAddressPattern: String = "",
         var serverPort: Int = DEFAULT_SERVER_PORT,
-        var mavenRepoDomain: String = DEFAULT_MAVEN_REPO_DOMAIN,
-        var npmRegistryUrl: String = DEFAULT_NPM_REGISTRY_URL,
+        var mavenRepoDomain: String = "",
+        var npmRegistryUrl: String = "",
         var nodeBinDirectoryPath: String = "",
         var chromeExecutablePath: String = "",
         var yprCtlVersion: String = DEFAULT_YPR_CTL_VERSION,
         var yprCtlCustomJarPath: String = "",
         var selectedModules: MutableList<String> = mutableListOf(),
         var externalRdbgaEntries: String = ""
+    )
+
+    data class VsCodeYdsConfig(
+        val workbenchUrl: String,
+        val ymsCloudUrl: String,
+        val yprUrl: String,
+        val envCode: String,
+        val accessKey: String,
+        val accessSecret: String
     )
 
     private var myState = State()
@@ -52,6 +67,24 @@ class BipProjectSettings : PersistentStateComponent<BipProjectSettings.State> {
 
     fun effectiveYprOrigin(): String =
         BipEndpointResolver.resolveYprOrigin(myState.workbenchUrl, myState.ymsCloudUrl, myState.yprUrl)
+
+    fun effectiveMavenRepoDomain(project: Project? = null): String {
+        val explicit = myState.mavenRepoDomain.trim()
+        val wbOrigin = effectiveWorkbenchOrigin().ifBlank {
+            project?.let { readVsCodeYdsConfig(it)?.workbenchUrl }
+                ?.let(BipEndpointResolver::normalizeOrigin).orEmpty()
+        }
+        return deriveEffectiveMavenRepoDomain(explicit, wbOrigin)
+    }
+
+    fun effectiveNpmRegistryUrl(project: Project? = null): String {
+        val explicit = myState.npmRegistryUrl.trim()
+        val wbOrigin = effectiveWorkbenchOrigin().ifBlank {
+            project?.let { readVsCodeYdsConfig(it)?.workbenchUrl }
+                ?.let(BipEndpointResolver::normalizeOrigin).orEmpty()
+        }
+        return deriveEffectiveNpmRegistryUrl(explicit, wbOrigin)
+    }
 
     fun effectiveYmsHome(project: Project): Path {
         val raw = myState.ymsHomePath.trim()
@@ -79,8 +112,99 @@ class BipProjectSettings : PersistentStateComponent<BipProjectSettings.State> {
         const val DEFAULT_NPM_REGISTRY_URL: String = "https://repo.yyrd.com/artifactory/api/npm/ynpm-all/"
         const val DEFAULT_YPR_CTL_VERSION: String = "1.0.0-RELEASE"
 
+        private val PUBLIC_CLOUD_HOST_SUFFIXES = listOf(
+            ".yonyoucloud.com",
+            ".yyuap.com",
+            ".diwork.com",
+            ".yonbip.com"
+        )
+
         @JvmStatic
         fun getInstance(project: Project): BipProjectSettings =
             project.getService(BipProjectSettings::class.java)
+
+        @JvmStatic
+        fun isPublicCloudOrigin(originUrl: String?): Boolean {
+            val normalized = BipEndpointResolver.normalizeOrigin(originUrl.orEmpty())
+            if (normalized.isBlank()) return false
+            val host = runCatching { URI.create(normalized).host?.lowercase() }.getOrNull().orEmpty()
+            return PUBLIC_CLOUD_HOST_SUFFIXES.any { suffix ->
+                host == suffix.removePrefix(".") || host.endsWith(suffix)
+            }
+        }
+
+        /**
+         * On private-cloud / on-premise YonBIP environments (e.g. `http://10.16.53.50`), Artifactory
+         * is hosted directly on `{workbenchOrigin}/artifactory/repository/`.
+         * On Yonyou public cloud (`*.yonyoucloud.com`), artifacts live on `https://repo.yyrd.com`.
+         */
+        @JvmStatic
+        fun deriveEffectiveMavenRepoDomain(explicitDomain: String?, workbenchOrigin: String?): String {
+            val cleanExplicit = explicitDomain?.trim().orEmpty()
+            val cleanWb = BipEndpointResolver.normalizeOrigin(workbenchOrigin.orEmpty())
+            if (cleanExplicit.isNotEmpty()) {
+                // If user never customized it (still default public repo) while workbench is private cloud, prefer private cloud
+                if (cleanExplicit.trimEnd('/') == DEFAULT_MAVEN_REPO_DOMAIN &&
+                    cleanWb.isNotEmpty() && !isPublicCloudOrigin(cleanWb)
+                ) {
+                    return cleanWb
+                }
+                return cleanExplicit
+            }
+            if (cleanWb.isNotEmpty() && !isPublicCloudOrigin(cleanWb)) {
+                return cleanWb
+            }
+            return DEFAULT_MAVEN_REPO_DOMAIN
+        }
+
+        @JvmStatic
+        fun deriveEffectiveNpmRegistryUrl(explicitRegistry: String?, workbenchOrigin: String?): String {
+            val cleanExplicit = explicitRegistry?.trim().orEmpty()
+            val cleanWb = BipEndpointResolver.normalizeOrigin(workbenchOrigin.orEmpty())
+            if (cleanExplicit.isNotEmpty()) {
+                if (cleanExplicit.trimEnd('/') == DEFAULT_NPM_REGISTRY_URL.trimEnd('/') &&
+                    cleanWb.isNotEmpty() && !isPublicCloudOrigin(cleanWb)
+                ) {
+                    return "$cleanWb/artifactory/api/npm/ynpm-all/"
+                }
+                return cleanExplicit
+            }
+            if (cleanWb.isNotEmpty() && !isPublicCloudOrigin(cleanWb)) {
+                return "$cleanWb/artifactory/api/npm/ynpm-all/"
+            }
+            return DEFAULT_NPM_REGISTRY_URL
+        }
+
+        @JvmStatic
+        fun readVsCodeYdsConfig(project: Project): VsCodeYdsConfig? {
+            val basePath = project.basePath ?: return null
+            val vsSettings = Paths.get(basePath, ".vscode", "settings.json")
+            if (!vsSettings.isRegularFile()) return null
+            return parseVsCodeYdsJson(runCatching { Files.readString(vsSettings, StandardCharsets.UTF_8) }.getOrNull())
+        }
+
+        @JvmStatic
+        fun parseVsCodeYdsJson(rawJson: String?): VsCodeYdsConfig? {
+            if (rawJson.isNullOrBlank()) return null
+            return try {
+                val obj: JsonObject = JsonParser.parseString(rawJson).asJsonObject
+                fun str(key: String): String =
+                    obj.get(key)?.takeIf { !it.isJsonNull && it.isJsonPrimitive }?.asString?.trim().orEmpty()
+                val wb = str("yds.workbenchUrl")
+                val cloud = str("yds.ymscloudUrl")
+                val ak = str("yds.accessKey")
+                if (wb.isEmpty() && cloud.isEmpty() && ak.isEmpty()) return null
+                VsCodeYdsConfig(
+                    workbenchUrl = wb,
+                    ymsCloudUrl = cloud,
+                    yprUrl = str("yds.yprUrl"),
+                    envCode = str("yds.env").ifBlank { "dev" },
+                    accessKey = ak,
+                    accessSecret = str("yds.accessSecret")
+                )
+            } catch (_: Exception) {
+                null
+            }
+        }
     }
 }

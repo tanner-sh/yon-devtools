@@ -11,6 +11,8 @@ import com.tanner.bip.deps.BipMavenSettingsService
 import com.tanner.bip.deps.BipProcessConsoleRunner
 import com.tanner.ui.UapBackgroundTasks
 import com.tanner.ui.UapNotifications
+import java.nio.charset.StandardCharsets
+import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.Paths
 import kotlin.io.path.isRegularFile
@@ -35,24 +37,35 @@ class SyncBipBackendDepsAction : AbstractAnAction(), DumbAware {
         val rootSettings = rootDir.resolve(BipMavenSettingsService.SETTINGS_FILE_NAME)
         val yoncodeSettings = rootDir.resolve(BipMavenSettingsService.RELATIVE_SETTINGS_DIR)
             .resolve(BipMavenSettingsService.SETTINGS_FILE_NAME)
+        val recommendedDomain = BipMavenSettingsService.resolveRecommendedMavenRepoDomain(project)
 
-        val choice = promptSettingsChoice(project, rootSettings, yoncodeSettings)
+        val choice = promptSettingsChoice(project, rootSettings, yoncodeSettings, recommendedDomain)
         if (choice == SettingsChoice.CANCEL) {
             return
         }
 
         UapBackgroundTasks.run(
             project = project,
-            title = "正在扫描后端 Maven 工程并触发依赖同步…",
+            title = "正在清理失败缓存、绑定私服配置并触发后端 Maven 依赖同步…",
             backgroundWork = {
+                var strippedForeignRepo: String? = null
                 val targetSettings: Path = when (choice) {
-                    SettingsChoice.USE_ROOT_SETTINGS -> rootSettings
+                    SettingsChoice.USE_ROOT_SETTINGS -> {
+                        val sanitized = BipMavenSettingsService.prepareUsableRootSettingsXml(rootSettings, yoncodeSettings)
+                        strippedForeignRepo = sanitized.strippedForeignLocalRepo
+                        sanitized.effectiveSettingsPath
+                    }
                     SettingsChoice.KEEP_YONCODE_SETTINGS ->
                         BipMavenSettingsService.ensureYoncodeSettingsXml(project, overwrite = false)
                     SettingsChoice.REGENERATE_YONCODE_SETTINGS ->
                         BipMavenSettingsService.ensureYoncodeSettingsXml(project, overwrite = true)
                     SettingsChoice.CANCEL -> return@run null
                 }
+
+                // Clear cached *.lastUpdated 404 markers before syncing so changed repo URLs take effect immediately
+                val localRepo = BipMavenRunner.resolveLocalMavenRepository(project)
+                val purgedCount = BipMavenSettingsService.purgeYonyouLastUpdatedCache(localRepo)
+
                 val rootPoms = BipMavenSettingsService.discoverRootPomFiles(rootDir)
                 val outcome = BipIdeaMavenBridge.bindProjectSettingsAndSync(
                     project = project,
@@ -60,13 +73,22 @@ class SyncBipBackendDepsAction : AbstractAnAction(), DumbAware {
                     downloadSources = true,
                     rootPomPaths = rootPoms
                 )
-                targetSettings to outcome
+                SyncTaskSummary(targetSettings, outcome, strippedForeignRepo, purgedCount)
             },
-            onSuccess = { pair ->
-                if (pair == null) return@run
-                val (settingsPath, outcome) = pair
+            onSuccess = { summary ->
+                if (summary == null) return@run
+                val settingsPath = summary.settingsPath
+                val outcome = summary.outcome
                 val relSettings = runCatching { rootDir.relativize(settingsPath).toString() }
                     .getOrDefault(settingsPath.fileName.toString())
+
+                if (!summary.strippedForeignLocalRepo.isNullOrBlank()) {
+                    UapNotifications.info(
+                        project,
+                        "已自动修正不可写的 localRepository 路径",
+                        "根目录 settings.xml 中原配置的 ${summary.strippedForeignLocalRepo} 在本机不可写，已自动克隆到 $relSettings 并改用本机默认仓库（未改动原文件）。"
+                    )
+                }
 
                 if (outcome.discoveredRootPoms.isEmpty()) {
                     UapNotifications.warn(
@@ -87,7 +109,7 @@ class SyncBipBackendDepsAction : AbstractAnAction(), DumbAware {
                             val cmd = BipMavenRunner.buildMavenCommandLine(
                                 project = project,
                                 workingDirectory = pom.parent,
-                                arguments = listOf("dependency:resolve", "-Dmaven.test.skip=true"),
+                                arguments = listOf("-U", "dependency:resolve", "-Dmaven.test.skip=true"),
                                 explicitSettingsXml = settingsPath
                             )
                             BipProcessConsoleRunner.runInRunToolWindow(
@@ -99,10 +121,11 @@ class SyncBipBackendDepsAction : AbstractAnAction(), DumbAware {
                     }
                 }
 
+                val cacheNote = if (summary.purgedCacheFiles > 0) "（已清理 ${summary.purgedCacheFiles} 个旧失败缓存）" else ""
                 val actionNote = if (outcome.newlyRegisteredCount > 0) {
-                    "已自动导入 ${outcome.newlyRegisteredCount} 个后端 Maven 根工程 ($pomLabels)，请在底部「构建 (Build)」窗口查看同步进度。"
+                    "已自动导入 ${outcome.newlyRegisteredCount} 个后端 Maven 根工程 ($pomLabels)$cacheNote，请在底部「构建 (Build)」窗口查看同步进度。"
                 } else {
-                    "已触发后端 Maven 工程 ($pomLabels) 依赖与源码刷新，请在底部「构建 (Build)」窗口查看同步进度。"
+                    "已强制刷新 (-U) 后端 Maven 工程 ($pomLabels) 依赖与源码$cacheNote，请在底部「构建 (Build)」窗口查看同步进度。"
                 }
 
                 UapNotifications.notifyFileExported(
@@ -115,10 +138,18 @@ class SyncBipBackendDepsAction : AbstractAnAction(), DumbAware {
         )
     }
 
+    private data class SyncTaskSummary(
+        val settingsPath: Path,
+        val outcome: BipIdeaMavenBridge.MavenSyncOutcome,
+        val strippedForeignLocalRepo: String?,
+        val purgedCacheFiles: Int
+    )
+
     private fun promptSettingsChoice(
         project: com.intellij.openapi.project.Project,
         rootSettings: Path,
-        yoncodeSettings: Path
+        yoncodeSettings: Path,
+        recommendedDomain: String
     ): SettingsChoice {
         val hasRoot = rootSettings.isRegularFile()
         val hasYoncode = yoncodeSettings.isRegularFile()
@@ -126,9 +157,11 @@ class SyncBipBackendDepsAction : AbstractAnAction(), DumbAware {
         if (hasRoot) {
             val idx = Messages.showDialog(
                 project,
-                "检测到工程根目录下已存在 settings.xml。请选择本次 Maven 同步要绑定的配置文件（均仅作用于当前项目，不会修改全局 ~/.m2/settings.xml）：",
+                "检测到工程根目录下已存在 settings.xml。\n" +
+                    "• 选择「使用根目录 settings.xml」将复用其中的私服配置（若含他人机器不可写的 localRepository 会自动脱敏克隆到 .yoncode/settings.xml）；\n" +
+                    "• 选择「生成 .yoncode/settings.xml」将使用当前推导的私服地址 ($recommendedDomain/artifactory/repository/) 重新生成。",
                 "同步旗舰版后端 Maven 依赖",
-                arrayOf("使用根目录 settings.xml", "生成并绑定 .yoncode/settings.xml", "取消"),
+                arrayOf("使用根目录 settings.xml", "生成 .yoncode/settings.xml ($recommendedDomain)", "取消"),
                 0,
                 Messages.getQuestionIcon()
             )
@@ -140,10 +173,18 @@ class SyncBipBackendDepsAction : AbstractAnAction(), DumbAware {
         }
 
         if (hasYoncode) {
-            val regenerate = MessageDialogBuilder.yesNo(
-                "同步旗舰版后端 Maven 依赖",
-                "检测到项目已存在 .yoncode/settings.xml，是否按当前旗舰版私服设置重新生成后再拉取依赖？（选择“保留现有并拉取”将直接使用现有文件）"
-            ).yesText("重新生成并拉取").noText("保留现有并拉取").ask(project)
+            val existingDomain = BipMavenSettingsService.extractRepoDomainFromSettingsXml(
+                runCatching { Files.readString(yoncodeSettings, StandardCharsets.UTF_8) }.getOrNull()
+            )
+            val msg = if (!existingDomain.isNullOrBlank() && existingDomain != recommendedDomain) {
+                "检测到当前 .yoncode/settings.xml 中的私服为 $existingDomain，与当前环境推导的私服 $recommendedDomain 不一致，建议重新生成后再拉取依赖："
+            } else {
+                "检测到项目已存在 .yoncode/settings.xml ($recommendedDomain)，是否重新生成后再拉取依赖？"
+            }
+            val regenerate = MessageDialogBuilder.yesNo("同步旗舰版后端 Maven 依赖", msg)
+                .yesText("重新生成并拉取")
+                .noText("保留现有并拉取")
+                .ask(project)
             return if (regenerate) {
                 SettingsChoice.REGENERATE_YONCODE_SETTINGS
             } else {

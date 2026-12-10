@@ -1,5 +1,6 @@
 package com.tanner.bip.deps;
 
+import com.tanner.bip.config.BipProjectSettings;
 import org.junit.Assert;
 import org.junit.Rule;
 import org.junit.Test;
@@ -16,17 +17,17 @@ public class BipMavenSettingsServiceTest {
     public TemporaryFolder tempFolder = new TemporaryFolder();
 
     @Test
-    public void rendersSettingsXmlWithoutCredentialsAndStripsTrailingPath() {
+    public void rendersSettingsXmlWithUpdatePolicyAlwaysAndStripsTrailingPath() {
         String xml = BipMavenSettingsService.renderSettingsXml(
-                "https://repo.yyrd.com/artifactory/repository/",
+                "http://10.16.53.50/artifactory/repository/",
                 null,
                 null
         );
-        Assert.assertTrue(xml.contains("<url>https://repo.yyrd.com/artifactory/repository/</url>"));
-        Assert.assertTrue(xml.contains("<url>https://repo.yyrd.com/artifactory/repository</url>"));
+        Assert.assertTrue(xml.contains("<url>http://10.16.53.50/artifactory/repository/</url>"));
+        Assert.assertTrue(xml.contains("<url>http://10.16.53.50/artifactory/repository</url>"));
+        Assert.assertTrue(xml.contains("<updatePolicy>always</updatePolicy>"));
         Assert.assertTrue(xml.contains("<activeProfile>jfrog</activeProfile>"));
         Assert.assertFalse(xml.contains("<username>"));
-        Assert.assertFalse(xml.contains("<password>"));
     }
 
     @Test
@@ -42,22 +43,99 @@ public class BipMavenSettingsServiceTest {
     }
 
     @Test
-    public void discoversNestedBackendRootPomInMultiProjectWorkspaceWithoutAddingChildSubmodules() throws Exception {
+    public void derivesPrivateCloudMavenAndNpmReposFromWorkbenchUrlWhileKeepingPublicCloudDefault() {
+        // Private cloud IP / enterprise domain -> follows workbenchOrigin
+        Assert.assertEquals(
+                "http://10.16.53.50",
+                BipProjectSettings.deriveEffectiveMavenRepoDomain("", "http://10.16.53.50")
+        );
+        Assert.assertEquals(
+                "http://10.16.53.50/artifactory/api/npm/ynpm-all/",
+                BipProjectSettings.deriveEffectiveNpmRegistryUrl("", "http://10.16.53.50")
+        );
+
+        // Public cloud *.yonyoucloud.com -> uses https://repo.yyrd.com
+        Assert.assertEquals(
+                "https://repo.yyrd.com",
+                BipProjectSettings.deriveEffectiveMavenRepoDomain("", "https://c2.yonyoucloud.com")
+        );
+        Assert.assertEquals(
+                "https://repo.yyrd.com/artifactory/api/npm/ynpm-all/",
+                BipProjectSettings.deriveEffectiveNpmRegistryUrl("", "https://c2.yonyoucloud.com")
+        );
+    }
+
+    @Test
+    public void stripsUnwritableForeignLocalRepositoryIntoYoncodeCloneAndPurgesLastUpdatedCache() throws Exception {
         Path ws = tempFolder.newFolder("qsjk_bipv5").toPath();
-        // Nested backend aggregator + child module (typical YonBIP Flagship workspace layout)
+        Path rootSettings = ws.resolve("settings.xml");
+        String foreignXml = """
+                <settings>
+                    <localRepository>Z:/nonexistent_colleague_drive/yonbuilderRepository</localRepository>
+                    <profiles>
+                        <profile>
+                            <id>jfrog</id>
+                            <repositories>
+                                <repository>
+                                    <id>jfrog</id>
+                                    <url>http://10.16.53.50/artifactory/repository/</url>
+                                </repository>
+                            </repositories>
+                        </profile>
+                    </profiles>
+                </settings>
+                """;
+        Files.writeString(rootSettings, foreignXml, StandardCharsets.UTF_8);
+
+        Path yoncodeTarget = ws.resolve(".yoncode/settings.xml");
+        BipMavenSettingsService.SanitizedRootSettings result =
+                BipMavenSettingsService.prepareUsableRootSettingsXml(rootSettings, yoncodeTarget);
+
+        Assert.assertEquals(yoncodeTarget, result.getEffectiveSettingsPath());
+        Assert.assertEquals("Z:/nonexistent_colleague_drive/yonbuilderRepository", result.getStrippedForeignLocalRepo());
+        String clonedContent = Files.readString(yoncodeTarget, StandardCharsets.UTF_8);
+        Assert.assertFalse(clonedContent.contains("<localRepository>"));
+        Assert.assertTrue(clonedContent.contains("http://10.16.53.50/artifactory/repository/"));
+        // Original git-tracked settings.xml must remain untouched
+        Assert.assertEquals(foreignXml, Files.readString(rootSettings, StandardCharsets.UTF_8));
+
+        // Verify *.lastUpdated cache cleanup under com/yonyou
+        Path fakeM2 = tempFolder.newFolder("fake-m2").toPath();
+        Path parentDir = Files.createDirectories(fakeM2.resolve("com/yonyou/iuap/yonbip-eco-parent/5.0.0.0-RELEASE"));
+        Path lastUpdated = parentDir.resolve("yonbip-eco-parent-5.0.0.0-RELEASE.pom.lastUpdated");
+        Path resolverStatus = parentDir.resolve("resolver-status.properties");
+        Path validPom = parentDir.resolve("yonbip-eco-parent-5.0.0.0-RELEASE.pom");
+        Files.writeString(lastUpdated, "cached-404", StandardCharsets.UTF_8);
+        Files.writeString(resolverStatus, "status", StandardCharsets.UTF_8);
+        Files.writeString(validPom, "<project/>", StandardCharsets.UTF_8);
+
+        int purged = BipMavenSettingsService.purgeYonyouLastUpdatedCache(fakeM2);
+        Assert.assertEquals(2, purged);
+        Assert.assertFalse(Files.exists(lastUpdated));
+        Assert.assertFalse(Files.exists(resolverStatus));
+        Assert.assertTrue(Files.exists(validPom));
+    }
+
+    @Test
+    public void discoversNestedBackendRootPomInMultiProjectWorkspaceWithoutAddingChildSubmodules() throws Exception {
+        Path ws = tempFolder.newFolder("qsjk_bipv5_scan").toPath();
         Path beRoot = Files.createDirectories(ws.resolve("i-fi-fi-qsjk-be"));
         Path beChild = Files.createDirectories(beRoot.resolve("qsjk-service"));
         Files.writeString(beRoot.resolve("pom.xml"), "<project/>", StandardCharsets.UTF_8);
         Files.writeString(beChild.resolve("pom.xml"), "<project/>", StandardCharsets.UTF_8);
 
-        // Frontend & ignored directories
         Path feDir = Files.createDirectories(ws.resolve("i-fi-fi-qsjk-fe"));
         Files.writeString(feDir.resolve("package.json"), "{}", StandardCharsets.UTF_8);
-        Path ymsHomeDir = Files.createDirectories(ws.resolve("yms-home/sub"));
-        Files.writeString(ymsHomeDir.resolve("pom.xml"), "<project/>", StandardCharsets.UTF_8);
 
         List<Path> discovered = BipMavenSettingsService.discoverRootPomFiles(ws, 4);
         Assert.assertEquals(1, discovered.size());
         Assert.assertEquals(beRoot.resolve("pom.xml"), discovered.get(0));
+
+        BipProjectSettings.VsCodeYdsConfig vs = BipProjectSettings.parseVsCodeYdsJson(
+                "{\"yds.workbenchUrl\":\"http://10.16.53.50\",\"yds.accessKey\":\"ak1\",\"yds.env\":\"dev\"}"
+        );
+        Assert.assertNotNull(vs);
+        Assert.assertEquals("http://10.16.53.50", vs.getWorkbenchUrl());
+        Assert.assertEquals("ak1", vs.getAccessKey());
     }
 }

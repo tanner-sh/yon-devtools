@@ -334,7 +334,7 @@ object BipFrontendDepsService {
         feProject: BipFrontendProjectScanner.FeProjectInfo,
         onComplete: ((Int) -> Unit)? = null
     ) {
-        val registryUrl = BipProjectSettings.getInstance(project).state.npmRegistryUrl
+        val registryUrl = BipProjectSettings.getInstance(project).effectiveNpmRegistryUrl(project)
         upsertProjectNpmrc(feProject.directory, registryUrl)
         val cmd = buildNpmInstallCommandLine(feProject, project)
         BipProcessConsoleRunner.runInRunToolWindow(

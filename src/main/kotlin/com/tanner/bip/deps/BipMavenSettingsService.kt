@@ -1,6 +1,7 @@
 package com.tanner.bip.deps
 
 import com.intellij.openapi.project.Project
+import com.intellij.openapi.util.SystemInfo
 import com.intellij.openapi.util.text.StringUtil
 import com.tanner.bip.config.BipCredentialStore
 import com.tanner.bip.config.BipProjectSettings
@@ -19,6 +20,9 @@ object BipMavenSettingsService {
 
     const val RELATIVE_SETTINGS_DIR: String = ".yoncode"
     const val SETTINGS_FILE_NAME: String = "settings.xml"
+
+    private val LOCAL_REPO_TAG_REGEX = Regex("<localRepository>\\s*([^<]+?)\\s*</localRepository>", RegexOption.DOT_MATCHES_ALL)
+    private val REPO_URL_TAG_REGEX = Regex("<url>\\s*(https?://[^<]+?)\\s*</url>", RegexOption.IGNORE_CASE)
 
     private val IGNORED_POM_SCAN_DIRS = setOf(
         ".git",
@@ -39,6 +43,11 @@ object BipMavenSettingsService {
         "NGINX_OSS"
     )
 
+    data class SanitizedRootSettings(
+        val effectiveSettingsPath: Path,
+        val strippedForeignLocalRepo: String?
+    )
+
     @JvmStatic
     fun resolveProjectSettingsXmlPath(project: Project): Path {
         BipIdeaMavenBridge.getProjectUserSettingsFile(project)
@@ -56,12 +65,6 @@ object BipMavenSettingsService {
         }
     }
 
-    /**
-     * Scans the workspace (up to [maxDepth]) for top-level Maven aggregator/root `pom.xml` files.
-     * Supports YonBIP multi-directory workspaces where `pom.xml` sits inside `<workspace>/<app>-be/pom.xml`
-     * instead of `<workspace>/pom.xml`. Once a directory containing `pom.xml` is found, its child
-     * submodules are skipped because Maven imports `<modules>` from the parent reactor POM automatically.
-     */
     @JvmStatic
     fun discoverRootPomFiles(workspaceRoot: Path, maxDepth: Int = 4): List<Path> {
         if (!workspaceRoot.exists() || !workspaceRoot.isDirectory()) {
@@ -110,8 +113,15 @@ object BipMavenSettingsService {
         val chosenPath = if (!overwriteExisting) {
             val currentlyBound = BipIdeaMavenBridge.getProjectUserSettingsFile(project)?.takeIf { it.isRegularFile() }
             when {
-                currentlyBound != null && currentlyBound.startsWith(root) -> currentlyBound
-                rootSettings.isRegularFile() && !yoncodeSettings.isRegularFile() -> rootSettings
+                currentlyBound != null && currentlyBound.startsWith(root) -> {
+                    if (currentlyBound == rootSettings) {
+                        prepareUsableRootSettingsXml(rootSettings, yoncodeSettings).effectiveSettingsPath
+                    } else {
+                        currentlyBound
+                    }
+                }
+                rootSettings.isRegularFile() && !yoncodeSettings.isRegularFile() ->
+                    prepareUsableRootSettingsXml(rootSettings, yoncodeSettings).effectiveSettingsPath
                 else -> ensureYoncodeSettingsXml(project, overwrite = false)
             }
         } else {
@@ -123,14 +133,126 @@ object BipMavenSettingsService {
     }
 
     @JvmStatic
+    fun resolveRecommendedMavenRepoDomain(project: Project): String {
+        val bipSettings = BipProjectSettings.getInstance(project)
+        val fromSettings = bipSettings.effectiveMavenRepoDomain(project)
+        if (fromSettings != BipProjectSettings.DEFAULT_MAVEN_REPO_DOMAIN ||
+            bipSettings.state.mavenRepoDomain.isNotBlank()
+        ) {
+            return normalizeRepoDomain(fromSettings)
+        }
+        // Check if root settings.xml has a private artifactory domain
+        val basePath = project.basePath
+        if (!basePath.isNullOrBlank()) {
+            val rootSettings = Paths.get(basePath, SETTINGS_FILE_NAME)
+            if (rootSettings.isRegularFile()) {
+                val extracted = extractRepoDomainFromSettingsXml(
+                    runCatching { Files.readString(rootSettings, StandardCharsets.UTF_8) }.getOrNull()
+                )
+                if (!extracted.isNullOrBlank()) {
+                    return normalizeRepoDomain(extracted)
+                }
+            }
+        }
+        return normalizeRepoDomain(fromSettings)
+    }
+
+    @JvmStatic
+    fun extractRepoDomainFromSettingsXml(xmlContent: String?): String? {
+        if (xmlContent.isNullOrBlank()) return null
+        val match = REPO_URL_TAG_REGEX.find(xmlContent) ?: return null
+        val rawUrl = match.groupValues[1].trim()
+        return normalizeRepoDomain(rawUrl)
+    }
+
+    /**
+     * Checks whether `rootSettings` contains a hardcoded `<localRepository>` from another colleague's machine
+     * (e.g. `/Users/zy/...` on macOS or `D:\...` on Unix). If unreachable/unwritable, clones `rootSettings`
+     * into `.yoncode/settings.xml` with `<localRepository>` stripped so git-tracked `settings.xml` is untouched.
+     */
+    @JvmStatic
+    fun prepareUsableRootSettingsXml(
+        rootSettings: Path,
+        yoncodeFallbackTarget: Path
+    ): SanitizedRootSettings {
+        val rawXml = Files.readString(rootSettings, StandardCharsets.UTF_8)
+        val localRepoMatch = LOCAL_REPO_TAG_REGEX.find(rawXml) ?: return SanitizedRootSettings(rootSettings, null)
+        val declaredRepo = localRepoMatch.groupValues[1].trim()
+        if (isLocalRepositoryPathUsable(declaredRepo)) {
+            return SanitizedRootSettings(rootSettings, null)
+        }
+
+        val sanitizedXml = rawXml.replace(LOCAL_REPO_TAG_REGEX, "")
+        Files.createDirectories(yoncodeFallbackTarget.parent)
+        Files.writeString(yoncodeFallbackTarget, sanitizedXml, StandardCharsets.UTF_8)
+        return SanitizedRootSettings(yoncodeFallbackTarget, declaredRepo)
+    }
+
+    @JvmStatic
+    fun isLocalRepositoryPathUsable(rawPath: String): Boolean {
+        val trimmed = rawPath.trim()
+        if (trimmed.isEmpty()) return true
+        // Windows drive path on Unix/macOS
+        if (!SystemInfo.isWindows && Regex("^[a-zA-Z]:[\\\\/]").containsMatchIn(trimmed)) {
+            return false
+        }
+        val expanded = if (trimmed.startsWith("~/")) {
+            System.getProperty("user.home").orEmpty() + trimmed.removePrefix("~")
+        } else {
+            trimmed.replace("\${user.home}", System.getProperty("user.home").orEmpty())
+        }
+        return try {
+            val path = Paths.get(expanded).toAbsolutePath().normalize()
+            if (Files.isDirectory(path)) {
+                return Files.isWritable(path)
+            }
+            var ancestor: Path? = path.parent
+            while (ancestor != null && !Files.exists(ancestor)) {
+                ancestor = ancestor.parent
+            }
+            ancestor != null && Files.isDirectory(ancestor) && Files.isWritable(ancestor)
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    /**
+     * Deletes cached `*.lastUpdated` and `resolver-status.properties` failure markers under `com/yonyou`
+     * so switching from a wrong repository (e.g. public `repo.yyrd.com` 404) to a private Artifactory
+     * retries artifact resolution immediately without waiting 24 hours.
+     */
+    @JvmStatic
+    fun purgeYonyouLastUpdatedCache(localMavenRepo: Path): Int {
+        var deleted = 0
+        for (sub in listOf("com/yonyou", "cn/yonyou")) {
+            val root = localMavenRepo.resolve(sub)
+            if (!root.isDirectory()) continue
+            runCatching {
+                Files.walkFileTree(root, object : SimpleFileVisitor<Path>() {
+                    override fun visitFile(file: Path, attrs: BasicFileAttributes): FileVisitResult {
+                        val name = file.fileName?.toString().orEmpty()
+                        if (name.endsWith(".lastUpdated") || name == "resolver-status.properties") {
+                            if (Files.deleteIfExists(file)) {
+                                deleted++
+                            }
+                        }
+                        return FileVisitResult.CONTINUE
+                    }
+                })
+            }
+        }
+        return deleted
+    }
+
+    @JvmStatic
     fun ensureYoncodeSettingsXml(project: Project, overwrite: Boolean): Path {
         val basePath = project.basePath ?: throw IllegalStateException("未找到项目根目录")
         val targetPath = Paths.get(basePath, RELATIVE_SETTINGS_DIR, SETTINGS_FILE_NAME)
         if (overwrite || !targetPath.exists()) {
-            val settings = BipProjectSettings.getInstance(project).state
+            val effectiveDomain = resolveRecommendedMavenRepoDomain(project)
             val creds = BipCredentialStore.getMavenRepoCredentials(project)
             val xml = renderSettingsXml(
-                repoDomain = settings.mavenRepoDomain,
+                repoDomain = effectiveDomain,
                 username = creds?.first,
                 password = creds?.second
             )
@@ -174,10 +296,12 @@ object BipMavenSettingsService {
             appendLine("                    <url>$escapedDomain/artifactory/repository/</url>")
             appendLine("                    <releases>")
             appendLine("                        <enabled>true</enabled>")
+            appendLine("                        <updatePolicy>always</updatePolicy>")
             appendLine("                        <checksumPolicy>ignore</checksumPolicy>")
             appendLine("                    </releases>")
             appendLine("                    <snapshots>")
             appendLine("                        <enabled>true</enabled>")
+            appendLine("                        <updatePolicy>always</updatePolicy>")
             appendLine("                        <checksumPolicy>ignore</checksumPolicy>")
             appendLine("                    </snapshots>")
             appendLine("                </repository>")
@@ -189,10 +313,12 @@ object BipMavenSettingsService {
             appendLine("                    <url>$escapedDomain/artifactory/repository</url>")
             appendLine("                    <releases>")
             appendLine("                        <enabled>true</enabled>")
+            appendLine("                        <updatePolicy>always</updatePolicy>")
             appendLine("                        <checksumPolicy>ignore</checksumPolicy>")
             appendLine("                    </releases>")
             appendLine("                    <snapshots>")
             appendLine("                        <enabled>true</enabled>")
+            appendLine("                        <updatePolicy>always</updatePolicy>")
             appendLine("                        <checksumPolicy>ignore</checksumPolicy>")
             appendLine("                    </snapshots>")
             appendLine("                </pluginRepository>")
@@ -224,6 +350,8 @@ object BipMavenSettingsService {
         } else {
             "https://$trimmed"
         }
-        return withScheme.trimEnd('/').removeSuffix("/artifactory/repository")
+        return withScheme.trimEnd('/')
+            .removeSuffix("/artifactory/repository")
+            .trimEnd('/')
     }
 }

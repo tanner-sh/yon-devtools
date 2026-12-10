@@ -73,7 +73,7 @@ class BipConfigPanel(private val project: Project) : Disposable {
     }
 
     val mavenRepoDomainField = JBTextField().apply {
-        emptyText.text = BipProjectSettings.DEFAULT_MAVEN_REPO_DOMAIN
+        emptyText.text = "选填，留空则私有云自动跟随工作台地址，公有云默认 ${BipProjectSettings.DEFAULT_MAVEN_REPO_DOMAIN}"
     }
     val mavenRepoUserField = JBTextField().apply {
         emptyText.text = "选填，私服需要认证时填写用户名"
@@ -82,7 +82,7 @@ class BipConfigPanel(private val project: Project) : Disposable {
         emptyText.text = "选填，私服密码（加密存储）"
     }
     val npmRegistryField = JBTextField().apply {
-        emptyText.text = BipProjectSettings.DEFAULT_NPM_REGISTRY_URL
+        emptyText.text = "选填，留空则私有云自动使用 <工作台>/artifactory/api/npm/ynpm-all/，公有云用 repo.yyrd.com"
     }
     val nodeDirBrowseField = UapUiComponents.createDirectoryBrowseField(
         project = project,
@@ -107,6 +107,10 @@ class BipConfigPanel(private val project: Project) : Disposable {
         emptyText.text = "选填，默认从联调 Chrome 自动提取 yht_access_token；也可在此手动覆盖"
     }
 
+    private val importVsCodeBtn = JButton("从 .vscode 导入").apply {
+        toolTipText = "从项目 .vscode/settings.json 导入 YonCode 已配置的工作台地址与 AK/SK"
+        isVisible = BipProjectSettings.readVsCodeYdsConfig(project) != null
+    }
     private val testConnBtn = JButton("测试平台连接")
     private val statusLabel = JBLabel("所有凭证通过 IDEA PasswordSafe 存储，不污染系统环境变量或全局 Maven/npm 配置").apply {
         foreground = UIUtil.getContextHelpForeground()
@@ -131,6 +135,7 @@ class BipConfigPanel(private val project: Project) : Disposable {
                 }
                 row("环境编码 (env)：") {
                     cell(envCodeField).align(AlignX.FILL).resizableColumn()
+                    cell(importVsCodeBtn)
                     cell(testConnBtn)
                 }
                 row("AccessKey：") {
@@ -215,6 +220,23 @@ class BipConfigPanel(private val project: Project) : Disposable {
 
         testConnBtn.addActionListener {
             runConnectionTest()
+        }
+        importVsCodeBtn.addActionListener {
+            val imported = BipProjectSettings.readVsCodeYdsConfig(project)
+            if (imported != null) {
+                if (imported.workbenchUrl.isNotBlank()) workbenchUrlField.text = imported.workbenchUrl
+                if (imported.ymsCloudUrl.isNotBlank()) ymsCloudUrlField.text = imported.ymsCloudUrl
+                if (imported.yprUrl.isNotBlank()) yprUrlField.text = imported.yprUrl
+                if (imported.envCode.isNotBlank()) envCodeField.text = imported.envCode
+                if (imported.accessKey.isNotBlank()) accessKeyField.text = imported.accessKey
+                if (imported.accessSecret.isNotBlank()) accessSecretField.text = imported.accessSecret
+                dirty = true
+                UapNotifications.showInlineBalloon(
+                    importVsCodeBtn,
+                    "已从 .vscode/settings.json 填入平台地址与 AK/SK，点击应用即可保存",
+                    MessageType.INFO
+                )
+            }
         }
     }
 
@@ -318,8 +340,8 @@ class BipConfigPanel(private val project: Project) : Disposable {
         settings.bindPatternSafeAssign(bindPatternField.text.trim())
         settings.serverPort = parsedPort
         settings.externalRdbgaEntries = externalRdbgaField.text.trim()
-        settings.mavenRepoDomain = mavenRepoDomainField.text.trim().ifBlank { BipProjectSettings.DEFAULT_MAVEN_REPO_DOMAIN }
-        settings.npmRegistryUrl = npmRegistryField.text.trim().ifBlank { BipProjectSettings.DEFAULT_NPM_REGISTRY_URL }
+        settings.mavenRepoDomain = mavenRepoDomainField.text.trim()
+        settings.npmRegistryUrl = npmRegistryField.text.trim()
         settings.nodeBinDirectoryPath = nodeDirBrowseField.text.trim()
         settings.chromeExecutablePath = chromePathBrowseField.text.trim()
         settings.yprCtlVersion = yprCtlVersionField.text.trim().ifBlank { BipProjectSettings.DEFAULT_YPR_CTL_VERSION }
@@ -362,11 +384,11 @@ class BipConfigPanel(private val project: Project) : Disposable {
             bindPatternField.text = s.serverBindAddressPattern
             serverPortField.text = s.serverPort.toString()
             externalRdbgaField.text = s.externalRdbgaEntries
-            mavenRepoDomainField.text = s.mavenRepoDomain.ifBlank { BipProjectSettings.DEFAULT_MAVEN_REPO_DOMAIN }
+            mavenRepoDomainField.text = s.mavenRepoDomain
             val repoCreds = BipCredentialStore.getMavenRepoCredentials(project)
             mavenRepoUserField.text = repoCreds?.first.orEmpty()
             mavenRepoPassField.text = repoCreds?.second.orEmpty()
-            npmRegistryField.text = s.npmRegistryUrl.ifBlank { BipProjectSettings.DEFAULT_NPM_REGISTRY_URL }
+            npmRegistryField.text = s.npmRegistryUrl
             nodeDirBrowseField.text = s.nodeBinDirectoryPath
             chromePathBrowseField.text = s.chromeExecutablePath
             yprCtlVersionField.text = s.yprCtlVersion.ifBlank { BipProjectSettings.DEFAULT_YPR_CTL_VERSION }

@@ -64,6 +64,7 @@ object BipIdeaMavenBridge {
             if (project.isDisposed) return@Runnable
             val manager = MavenProjectsManager.getInstance(project)
             manager.generalSettings.setUserSettingsFile(settingsXml.toAbsolutePath().toString())
+            manager.forceUpdateSnapshots = true
             if (downloadSources) {
                 manager.importingSettings.isDownloadSourcesAutomatically = true
             }

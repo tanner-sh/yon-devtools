@@ -136,7 +136,7 @@ class StartBipFrontendDevAction : AnAction() {
             scriptName: String
         ) {
             try {
-                val registryUrl = BipProjectSettings.getInstance(project).state.npmRegistryUrl
+                val registryUrl = BipProjectSettings.getInstance(project).effectiveNpmRegistryUrl(project)
                 BipFrontendDepsService.upsertProjectNpmrc(feProject.directory, registryUrl)
                 val cmd = BipFrontendDepsService.buildNpmScriptCommandLine(
                     feDirectory = feProject.directory,
