@@ -1,5 +1,6 @@
 package com.tanner.prop.xml;
 
+import com.tanner.prop.entity.DataSourceMeta;
 import org.w3c.dom.Document;
 import org.w3c.dom.Element;
 import org.w3c.dom.Node;
@@ -33,15 +34,24 @@ public class ObjectToXML {
         Element nod = doc.createElement("root");
         Node root = (new ObjectToXML()).getDocument(doc, nod, o, 0, defaultClass, null);
         doc.appendChild(root);
-        Path output = Path.of(fileName).toAbsolutePath().normalize();
+        writeDocument(doc, Path.of(fileName).toAbsolutePath().normalize(), "GB2312");
+    }
+
+    static Element dataSourceElement(Document document, DataSourceMeta meta)
+            throws Exception {
+        Element element = document.createElement("dataSource");
+        return (Element) new ObjectToXML().getDocument(
+                document, element, meta, 0, meta.getClass(), null);
+    }
+
+    static void writeDocument(Document doc, Path output, String encoding) throws Exception {
         if (output.getParent() != null) {
             Files.createDirectories(output.getParent());
         }
         TransformerFactory factory = TransformerFactory.newInstance();
         factory.setFeature(XMLConstants.FEATURE_SECURE_PROCESSING, true);
         Transformer transformer = factory.newTransformer();
-        transformer.setOutputProperty(OutputKeys.ENCODING, "GB2312");
-        transformer.setOutputProperty(OutputKeys.INDENT, "yes");
+        transformer.setOutputProperty(OutputKeys.ENCODING, encoding);
         try (var outputStream = Files.newOutputStream(output)) {
             transformer.transform(new DOMSource(doc), new StreamResult(outputStream));
         }

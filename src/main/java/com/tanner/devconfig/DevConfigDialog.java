@@ -1,6 +1,7 @@
 package com.tanner.devconfig;
 
 import com.intellij.openapi.actionSystem.AnActionEvent;
+import com.intellij.ui.DocumentAdapter;
 import com.intellij.ui.components.JBLabel;
 import com.intellij.ui.components.JBTextField;
 import com.intellij.ui.table.JBTable;
@@ -31,6 +32,7 @@ import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
 import javax.swing.*;
+import javax.swing.event.DocumentEvent;
 import java.awt.*;
 import java.awt.event.ActionEvent;
 
@@ -60,6 +62,7 @@ public class DevConfigDialog extends AbstractDataSourceDialog {
     private final JBTable selTable = new JBTable();
     private final DataSourcePanel dataSourcePanel;
     private final ConfigTabbedChangeListener moduleListener;
+    private final Timer homeReloadTimer;
     private Action applyDialogAction;
 
     private boolean libFlag;
@@ -68,6 +71,13 @@ public class DevConfigDialog extends AbstractDataSourceDialog {
         super(event.getProject());
         dataSourcePanel = new DataSourcePanel(this, true);
         moduleListener = new ConfigTabbedChangeListener(this);
+        homeReloadTimer = new Timer(400, ignored -> {
+            DataSourceUtil.initDataSourceAsync(this);
+            if (getTabIndex() == 1) {
+                moduleListener.reloadModules();
+            }
+        });
+        homeReloadTimer.setRepeats(false);
         buildUi();
         registerComponents();
         setTitle("集成配置");
@@ -75,6 +85,15 @@ public class DevConfigDialog extends AbstractDataSourceDialog {
         init();
         initListeners();
         initPath();
+        homeText.getDocument().addDocumentListener(new DocumentAdapter() {
+            @Override
+            protected void textChanged(@NotNull DocumentEvent event) {
+                beginDataSourceLoad();
+                moduleListener.invalidate();
+                setLibFlag(false);
+                homeReloadTimer.restart();
+            }
+        });
     }
 
     private void buildUi() {
@@ -262,11 +281,10 @@ public class DevConfigDialog extends AbstractDataSourceDialog {
         this.libFlag = libFlag;
     }
 
-    public void invalidateModules() {
-        moduleListener.invalidate();
-        if (tabbedPane.getSelectedIndex() == 1) {
-            moduleListener.reloadModules();
-        }
+    @Override
+    protected void dispose() {
+        homeReloadTimer.stop();
+        super.dispose();
     }
 
     public boolean isModulesInitialized() {

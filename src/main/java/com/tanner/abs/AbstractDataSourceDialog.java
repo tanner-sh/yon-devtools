@@ -23,6 +23,7 @@ public abstract class AbstractDataSourceDialog extends AbstractDialog {
     private final Map<String, DriverInfo> driverInfoMap = new HashMap<>();
     private final AtomicBoolean dataSourceLoading = new AtomicBoolean();
     private final AtomicLong dataSourceLoadVersion = new AtomicLong();
+    private String loadedDataSourceHome;
     //当前数据源
     private DataSourceMeta currMeta;
 
@@ -51,7 +52,16 @@ public abstract class AbstractDataSourceDialog extends AbstractDialog {
     }
 
     public long beginDataSourceLoad() {
+        loadedDataSourceHome = null;
         return dataSourceLoadVersion.incrementAndGet();
+    }
+
+    public void markDataSourcesLoaded(String homePath) {
+        loadedDataSourceHome = homePath;
+    }
+
+    public boolean isDataSourceLoadedFor(String homePath) {
+        return loadedDataSourceHome != null && loadedDataSourceHome.equals(homePath);
     }
 
     public boolean isCurrentDataSourceLoad(long version) {

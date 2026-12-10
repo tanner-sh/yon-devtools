@@ -26,29 +26,35 @@ import java.util.Map;
 public class DataSourceUtil {
 
     public static void initDataSource(AbstractDataSourceDialog dialog) {
+        dialog.beginDataSourceLoad();
         String homePath = getHomePath(dialog);
         if (StringUtils.isBlank(homePath)) {
             return;
         }
         try {
             applyDataSourceSnapshot(dialog, loadDataSourceSnapshot(homePath));
+            dialog.markDataSourcesLoaded(homePath);
         } catch (Exception exception) {
             Messages.showErrorDialog("加载数据源配置失败:\n" + exception.getMessage(), "错误");
         }
     }
 
     public static void initDataSourceAsync(AbstractDataSourceDialog dialog) {
+        long loadVersion = dialog.beginDataSourceLoad();
         String homePath = getHomePath(dialog);
         if (StringUtils.isBlank(homePath)) {
+            setLoading(dialog, false);
             return;
         }
-        long loadVersion = dialog.beginDataSourceLoad();
         setLoading(dialog, true);
         ApplicationManager.getApplication().executeOnPooledThread(() -> {
             DataSourceSnapshot snapshot = null;
             Exception failure = null;
             try {
                 snapshot = loadDataSourceSnapshot(homePath);
+                if (dialog instanceof DevConfigDialog && snapshot.sourceMetas().length == 0) {
+                    throw new BusinessException("找不到数据源配置: " + homePath + "/ierp/bin/prop.xml");
+                }
             } catch (Exception exception) {
                 failure = exception;
             }
@@ -73,6 +79,7 @@ public class DataSourceUtil {
                                 "加载数据源配置失败:\n" + finalFailure.getMessage(), "错误");
                     } else {
                         applyDataSourceSnapshot(dialog, finalSnapshot);
+                        dialog.markDataSourcesLoaded(homePath);
                     }
                 } catch (RuntimeException exception) {
                     Messages.showErrorDialog(dialog.getProjectContext(),
@@ -324,18 +331,10 @@ public class DataSourceUtil {
     public static void saveDesignDataSourceMeta(DevConfigDialog dlg) throws BusinessException {
         ensureDataSourceLoaded(dlg);
         try {
-            UapProjectEnvironment service = UapProjectEnvironment.getInstance(
-                    dlg.getProjectContext());
             if (dlg.getCurrMeta() != null) {
                 syncCurrDataSourceValue(dlg);
             }
-            String nchome = dlg.homeField().getText();
-            if (StringUtils.isBlank(nchome)) {
-                nchome = service.getUapHomePath();
-            }
-            if (StringUtils.isBlank(nchome)) {
-                throw new BusinessException("请先设置 NC Home");
-            }
+            String nchome = getHomePath(dlg);
             String filename = nchome + "/ierp/bin/prop.xml";
             File file = new File(filename);
             if (!file.exists()) {
@@ -357,6 +356,13 @@ public class DataSourceUtil {
             throws BusinessException {
         if (dialog.isDataSourceLoading()) {
             throw new BusinessException("数据源配置正在加载，请稍候");
+        }
+        String homePath = getHomePath(dialog);
+        if (StringUtils.isBlank(homePath)) {
+            throw new BusinessException("请先设置 NC Home");
+        }
+        if (!dialog.isDataSourceLoadedFor(homePath)) {
+            throw new BusinessException("当前 NC Home 的数据源配置尚未成功加载");
         }
     }
 

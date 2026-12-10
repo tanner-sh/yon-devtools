@@ -1,14 +1,21 @@
 package com.tanner.prop.xml;
 
 import com.tanner.dbdriver.entity.DatabaseDriverSetInfo;
+import com.tanner.base.XmlUtil;
 import com.tanner.prop.entity.DataSourceMeta;
 import com.tanner.prop.entity.PropInfo;
+import org.w3c.dom.Document;
+import org.w3c.dom.Element;
+import org.w3c.dom.Node;
 
 import java.io.File;
 import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.util.LinkedHashMap;
+import java.util.Map;
+import java.util.Objects;
 
 public class PropXml {
 
@@ -49,9 +56,17 @@ public class PropXml {
     }
 
     public void saveMeta(String nchome, DataSourceMeta[] metas, String uapHomePath) throws Exception {
-        PropInfo propinfo = loadPropInfo(nchome);
-        propinfo.setDataSource(metas, uapHomePath);
         Path target = Path.of(nchome).toAbsolutePath().normalize();
+        Document document = XmlUtil.parse(target.toFile());
+        PropInfo original = (PropInfo) XMLToObject.getJavaObjectFromDocument(
+                document, PropInfo.class, true);
+        Map<String, DataSourceMeta> originalMetas = new LinkedHashMap<>();
+        for (DataSourceMeta meta : original.getDataSource(uapHomePath)) {
+            originalMetas.put(meta.getDataSourceName(), meta);
+        }
+        original.setDataSource(metas, uapHomePath);
+        original.setEncode(false);
+        updateDataSources(document, originalMetas, metas, original.getDataSource(uapHomePath));
         Path parent = target.getParent();
         if (parent == null) {
             throw new IllegalArgumentException("Invalid prop.xml path: " + nchome);
@@ -59,7 +74,8 @@ public class PropXml {
         Files.createDirectories(parent);
         Path temporary = Files.createTempFile(parent, target.getFileName().toString(), ".tmp");
         try {
-            storePorpInfo(temporary.toString(), propinfo);
+            String encoding = Objects.requireNonNullElse(document.getXmlEncoding(), "GB2312");
+            ObjectToXML.writeDocument(document, temporary, encoding);
             try {
                 Files.move(temporary, target, StandardCopyOption.ATOMIC_MOVE,
                         StandardCopyOption.REPLACE_EXISTING);
@@ -71,8 +87,59 @@ public class PropXml {
         }
     }
 
-    private void storePorpInfo(String propfile, PropInfo propInfo) throws Exception {
-        ObjectToXML.saveAsXmlFile(propfile, propInfo);
+    private void updateDataSources(Document document, Map<String, DataSourceMeta> originalMetas,
+                                   DataSourceMeta[] edited, DataSourceMeta[] stored) throws Exception {
+        Element root = document.getDocumentElement();
+        Map<String, Element> existing = new LinkedHashMap<>();
+        for (Node node = root.getFirstChild(); node != null; ) {
+            Node next = node.getNextSibling();
+            if (node instanceof Element element && "dataSource".equals(element.getTagName())) {
+                if ("null".equals(element.getAttribute("arrayValue"))) {
+                    root.removeChild(element);
+                } else {
+                    Element name = child(element, "dataSourceName");
+                    String key = name == null ? "design" : "null".equals(name.getAttribute("value"))
+                            ? null : name.getTextContent().trim();
+                    if (existing.putIfAbsent(key, element) != null) {
+                        throw new IllegalArgumentException("重复的数据源名称: " + key);
+                    }
+                }
+            }
+            node = next;
+        }
+        for (int i = 0; i < stored.length; i++) {
+            String name = edited[i].getDataSourceName();
+            Element current = existing.remove(name);
+            Element replacement = ObjectToXML.dataSourceElement(document, stored[i]);
+            if (current == null) {
+                root.insertBefore(replacement, "design".equals(name) ? child(root, "dataSource") : null);
+            } else {
+                Element before = ObjectToXML.dataSourceElement(document, originalMetas.get(name));
+                Element after = ObjectToXML.dataSourceElement(document, edited[i]);
+                for (Node node = replacement.getFirstChild(); node != null; node = node.getNextSibling()) {
+                    String field = node.getNodeName();
+                    if (!child(before, field).isEqualNode(child(after, field))) {
+                        Element oldField = child(current, field);
+                        Node newField = node.cloneNode(true);
+                        if (oldField == null) {
+                            current.appendChild(newField);
+                        } else {
+                            current.replaceChild(newField, oldField);
+                        }
+                    }
+                }
+            }
+        }
+        existing.values().forEach(root::removeChild);
+    }
+
+    private Element child(Element parent, String name) {
+        for (Node node = parent.getFirstChild(); node != null; node = node.getNextSibling()) {
+            if (node instanceof Element element && name.equals(element.getTagName())) {
+                return element;
+            }
+        }
+        return null;
     }
 
     public DatabaseDriverSetInfo getDriverSet(String nchome) throws Exception {

@@ -9,7 +9,6 @@ import com.intellij.openapi.vfs.VirtualFile;
 import com.tanner.abs.AbstractButtonAction;
 import com.tanner.base.UapProjectEnvironment;
 import com.tanner.devconfig.DevConfigDialog;
-import com.tanner.devconfig.util.DataSourceUtil;
 import org.apache.commons.lang3.StringUtils;
 
 import javax.swing.*;
@@ -40,8 +39,5 @@ public class SelHomePathAction extends AbstractButtonAction {
         }
         //设置文本框显示
         ((DevConfigDialog) getDialog()).homeField().setText(virtualFile.getPath());
-        ((DevConfigDialog) getDialog()).invalidateModules();
-        //根据最新路径重新加载数据源
-        DataSourceUtil.initDataSourceAsync((DevConfigDialog) getDialog());
     }
 }

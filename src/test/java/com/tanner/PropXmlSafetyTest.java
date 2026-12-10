@@ -26,6 +26,39 @@ public class PropXmlSafetyTest {
     public TemporaryFolder temporaryFolder = new TemporaryFolder();
 
     @Test
+    public void savingKeepsUnmodeledXmlInRootAndEditedDatasource() throws Exception {
+        File home = temporaryFolder.newFolder();
+        File propFile = new File(home, "prop.xml");
+        Files.writeString(propFile.toPath(), """
+                <?xml version="1.0" encoding="UTF-8"?>
+                <root vendor="keep">
+                  <!-- retain comment -->
+                  <extension>保留</extension>
+                  <dataSource>
+                    <dataSourceName>design</dataSourceName>
+                    <user>before</user>
+                    <vendorOption>保留</vendorOption>
+                  </dataSource>
+                  <dataSource><dataSourceName>removed</dataSourceName></dataSource>
+                </root>
+                """);
+        PropXml propXml = new PropXml();
+        DataSourceMeta design = propXml.loadPropInfo(propFile).getDataSource(home.getPath())[0];
+        design.setUser("after");
+        propXml.saveMeta(propFile.getPath(), new DataSourceMeta[]{design}, home.getPath());
+
+        var document = XmlUtil.parse(propFile);
+        assertEquals("UTF-8", document.getXmlEncoding());
+        assertEquals("keep", document.getDocumentElement().getAttribute("vendor"));
+        assertEquals("保留", document.getElementsByTagName("extension").item(0).getTextContent());
+        assertEquals("保留", document.getElementsByTagName("vendorOption").item(0).getTextContent());
+        assertEquals("after", document.getElementsByTagName("user").item(0).getTextContent());
+        assertEquals(1, document.getElementsByTagName("dataSource").getLength());
+        assertEquals(0, document.getElementsByTagName("driverClassName").getLength());
+        assertTrue(Files.readString(propFile.toPath()).contains("<!-- retain comment -->"));
+    }
+
+    @Test
     public void missingDesignUsesCloneAndPreservesOriginalDatasource() throws Exception {
         File home = temporaryFolder.newFolder("home");
         File propFile = new File(home, "ierp/bin/prop.xml");

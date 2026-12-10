@@ -78,9 +78,6 @@ public class ConfigTabbedChangeListener extends AbstractTabListener {
         }
         String homePath = dialog.homeField().getText();
         if (homePath == null || homePath.isBlank()) {
-            homePath = environment.getUapHomePath();
-        }
-        if (homePath == null || homePath.isBlank()) {
             loading.set(false);
             setBusy(mustTable, false);
             setBusy(selectedTable, false);
