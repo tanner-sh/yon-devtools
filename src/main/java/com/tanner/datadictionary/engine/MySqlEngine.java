@@ -39,7 +39,7 @@ public class MySqlEngine implements IEngine {
             }
             sql.append(")");
             for (String pattern : tableNamePattern) {
-                parameters.add(pattern.toUpperCase());
+                parameters.add(pattern.toUpperCase(Locale.ROOT));
             }
         }
         sql.append(" ORDER BY TABLE_NAME");
@@ -48,12 +48,9 @@ public class MySqlEngine implements IEngine {
         for (Map<String, Object> row : DbUtil.executeQuery(
                 connection, sql.toString(), parameters, indicator)) {
             String tableName = Objects.toString(row.get("TABLE_NAME"), "");
-            String comment = getMetadataTableComment(connection, tableName, indicator);
-            if (comment.isEmpty()) {
-                comment = Objects.toString(row.get("TABLE_COMMENT"), "");
-            }
-            tables.add(new TableInfo(tableName, comment));
+            tables.add(new TableInfo(tableName, Objects.toString(row.get("TABLE_COMMENT"), "")));
         }
+        NcTableComments.apply(connection, tables, indicator);
         return tables;
     }
 
@@ -104,18 +101,6 @@ public class MySqlEngine implements IEngine {
             return catalog;
         } catch (SQLException e) {
             throw new BusinessException("读取 MySQL 数据库名称失败: " + e.getMessage());
-        }
-    }
-
-    private String getMetadataTableComment(Connection connection, String tableName,
-                                           @Nullable ProgressIndicator indicator) {
-        try {
-            List<Map<String, Object>> rows = DbUtil.executeQuery(connection,
-                    "SELECT DISPLAYNAME FROM MD_CLASS WHERE UPPER(DEFAULTTABLENAME) = ?",
-                    Collections.singletonList(tableName.toUpperCase()), indicator);
-            return rows.isEmpty() ? "" : Objects.toString(rows.get(0).get("DISPLAYNAME"), "");
-        } catch (BusinessException ignored) {
-            return "";
         }
     }
 

@@ -6,7 +6,6 @@ import com.tanner.base.DbUtil;
 import com.tanner.datadictionary.entity.ColumnInfo;
 import com.tanner.datadictionary.entity.TableInfo;
 import org.apache.commons.lang3.ArrayUtils;
-import org.apache.commons.lang3.StringUtils;
 import org.jetbrains.annotations.Nullable;
 
 import java.math.BigDecimal;
@@ -22,8 +21,6 @@ import java.util.regex.Pattern;
 
 public class OracleEngine implements IEngine {
 
-    private static final int ORACLE_IN_CLAUSE_BATCH_SIZE = 900;
-
     @Override
     public List<TableInfo> getAllTableInfo(Connection connection, String userName,
                                            String[] tableNamePattern,
@@ -36,7 +33,7 @@ public class OracleEngine implements IEngine {
             querySql.append(" AND ( 1 = 2 ");
             for (String key : tableNamePattern) {
                 querySql.append(" or upper(TABLE_NAME) LIKE ?");
-                parameters.add(key.toUpperCase());
+                parameters.add(key.toUpperCase(Locale.ROOT));
             }
             querySql.append(" ) ");
         }
@@ -48,51 +45,8 @@ public class OracleEngine implements IEngine {
             tableInfoList.add(new TableInfo(tableName,
                     (String) stringObjectMap.get("COMMENTS")));
         }
-        applyTableCommentsFromMD(connection, tableInfoList, indicator);
+        NcTableComments.apply(connection, tableInfoList, indicator);
         return tableInfoList;
-    }
-
-    private void applyTableCommentsFromMD(Connection connection,
-                                          List<TableInfo> tableInfoList,
-                                          @Nullable ProgressIndicator indicator) {
-        if (tableInfoList.isEmpty()) {
-            return;
-        }
-        Map<String, TableInfo> tablesByName = new HashMap<>();
-        for (TableInfo tableInfo : tableInfoList) {
-            tablesByName.put(tableInfo.getTableName().toUpperCase(Locale.ROOT), tableInfo);
-        }
-        for (int start = 0; start < tableInfoList.size();
-             start += ORACLE_IN_CLAUSE_BATCH_SIZE) {
-            int end = Math.min(start + ORACLE_IN_CLAUSE_BATCH_SIZE,
-                    tableInfoList.size());
-            List<Object> parameters = new ArrayList<>(end - start);
-            for (int index = start; index < end; index++) {
-                parameters.add(tableInfoList.get(index).getTableName()
-                        .toUpperCase(Locale.ROOT));
-            }
-            String placeholders = String.join(",",
-                    Collections.nCopies(parameters.size(), "?"));
-            String querySql = "SELECT UPPER(DEFAULTTABLENAME) AS TABLE_NAME, "
-                    + "MAX(DISPLAYNAME) AS DISPLAYNAME FROM MD_CLASS "
-                    + "WHERE UPPER(DEFAULTTABLENAME) IN (" + placeholders + ") "
-                    + "GROUP BY UPPER(DEFAULTTABLENAME)";
-            try {
-                for (Map<String, Object> row : DbUtil.executeQuery(
-                        connection, querySql, parameters, indicator)) {
-                    String tableName = Objects.toString(row.get("TABLE_NAME"), "");
-                    String displayName = Objects.toString(row.get("DISPLAYNAME"), "");
-                    TableInfo tableInfo = tablesByName.get(
-                            tableName.toUpperCase(Locale.ROOT));
-                    if (tableInfo != null && StringUtils.isNotEmpty(displayName)) {
-                        tableInfo.setComment(displayName);
-                    }
-                }
-            } catch (BusinessException ignored) {
-                // 部分项目没有 NC 元数据表，保留 USER_TAB_COMMENTS 中的标准备注。
-                return;
-            }
-        }
     }
 
     @Override
