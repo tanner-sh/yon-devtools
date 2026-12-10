@@ -163,6 +163,12 @@
                 id="dev.bip.yms.copyrdbga"
                 text="复制 RDBGA 路由串"/>
 
+        <action class="com.tanner.bip.script.action.BipDownloadScriptsAction"
+                description="从旗舰版平台下载 YonBuilder 引擎脚本、UIMeta 单据模板、元数据组件与预置数据"
+                icon="AllIcons.ToolbarDecorator.Export"
+                id="dev.bip.script.download"
+                text="下载平台脚本与元数据…"/>
+
         <group description="YonBIP 旗舰版开发辅助与联调工具"
                icon="/img/logo.svg"
                id="dev.bip.group"
@@ -180,6 +186,8 @@
             <separator/>
             <reference id="dev.bip.yms.syncconfig"/>
             <reference id="dev.bip.yms.clean"/>
+            <separator/>
+            <reference id="dev.bip.script.download"/>
         </group>
 
         <group class="com.tanner.debug.action.AppGroupAction"
