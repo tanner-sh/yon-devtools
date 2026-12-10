@@ -134,7 +134,7 @@ class BipProjectSettings : PersistentStateComponent<BipProjectSettings.State> {
         }
 
         /**
-         * On private-cloud / on-premise YonBIP environments (e.g. `http://10.16.53.50`), Artifactory
+         * On private-cloud / on-premise YonBIP environments (e.g. `http://192.0.2.10`), Artifactory
          * is hosted directly on `{workbenchOrigin}/artifactory/repository/`.
          * On Yonyou public cloud (`*.yonyoucloud.com`), artifacts live on `https://repo.yyrd.com`.
          */

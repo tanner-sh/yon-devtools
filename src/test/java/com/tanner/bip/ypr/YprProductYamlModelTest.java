@@ -88,7 +88,7 @@ public class YprProductYamlModelTest {
 
     @Test
     public void initializesStandardXmlAndMigratesLegacyProperties() throws Exception {
-        Path ws = tempFolder.newFolder("gsik_bipv5").toPath();
+        Path ws = tempFolder.newFolder("demo_bipv5").toPath();
         Path legacyDisc = Files.createDirectories(ws.resolve("disks/legacy-disc"));
         Files.writeString(
                 legacyDisc.resolve("product.properties"),
@@ -122,7 +122,7 @@ public class YprProductYamlModelTest {
 
         // Default guess from workspace name containing 'bipv5' chooses V5 (5.0.2507)
         YprProductYamlModel.YprProductConfig guessed =
-                YprProductYamlModel.createPresetDiscConfig("c-gsik", ws.getFileName().toString());
+                YprProductYamlModel.createPresetDiscConfig("c-demo", ws.getFileName().toString());
         assertEquals("c.5.0.2507", guessed.getShowVersion());
         assertFalse(guessed.getNeedMultilang());
     }
