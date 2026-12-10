@@ -1,6 +1,10 @@
 package com.tanner.bip.yms
 
+import com.intellij.openapi.project.Project
+import com.tanner.bip.client.BipNetworkUtil
+import com.tanner.bip.config.BipProjectSettings
 import java.nio.charset.StandardCharsets
+import java.nio.file.Paths
 import java.util.Base64
 
 object RdbgaCodec {
@@ -23,6 +27,14 @@ object RdbgaCodec {
 
         fun formatEntry(): String = "${module.trim()},${normalizedContext()}@${host.trim()}:$port"
     }
+
+    data class ResolvedProjectRdbga(
+        val plain: String,
+        val base64: String,
+        val bindIp: String,
+        val port: Int,
+        val items: List<RdbgaItem>
+    )
 
     @JvmStatic
     fun mergeAndFormatPlain(
@@ -74,5 +86,45 @@ object RdbgaCodec {
             }
         }
         return result
+    }
+
+    @JvmStatic
+    fun resolveForProject(project: Project): ResolvedProjectRdbga {
+        val bipSettings = BipProjectSettings.getInstance(project)
+        val state = bipSettings.state
+        val bindIp = BipNetworkUtil.resolveLocalBindIpv4(state.serverBindAddress, state.serverBindAddressPattern)
+        val port = state.serverPort
+        val ymsHome = bipSettings.effectiveYmsHome(project)
+
+        val contextByModule = LinkedHashMap<String, String>()
+        for (dep in YmsHomeDeployService.scanDeployedModules(ymsHome)) {
+            contextByModule[dep.name] = dep.context
+        }
+        val basePath = project.basePath
+        if (!basePath.isNullOrBlank()) {
+            for (ms in YmsWorkspaceScanner.scan(Paths.get(basePath)).microservices) {
+                contextByModule.putIfAbsent(ms.moduleName, ms.contextPath)
+            }
+        }
+
+        val targetNames = if (state.selectedModules.isNotEmpty()) {
+            state.selectedModules.filter { it.isNotBlank() }
+        } else {
+            contextByModule.keys.toList()
+        }
+
+        val localItems = targetNames.distinct().map { modName ->
+            val ctx = contextByModule[modName] ?: "/$modName"
+            RdbgaItem(modName, ctx, bindIp, port)
+        }
+        val plain = mergeAndFormatPlain(localItems, state.externalRdbgaEntries)
+        val encoded = encodeBase64(plain)
+        return ResolvedProjectRdbga(
+            plain = plain,
+            base64 = encoded,
+            bindIp = bindIp,
+            port = port,
+            items = parsePlain(plain)
+        )
     }
 }

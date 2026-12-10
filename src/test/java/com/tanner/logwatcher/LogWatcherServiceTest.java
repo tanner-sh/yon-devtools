@@ -5,6 +5,7 @@ import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
 
 import java.nio.charset.Charset;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.concurrent.ConcurrentLinkedQueue;
@@ -95,6 +96,30 @@ public class LogWatcherServiceTest {
             org.junit.Assert.assertTrue(firstBatch.startsWith("[提示] 暂停或高吞吐期间已省略 250 行旧日志\n"));
             org.junit.Assert.assertTrue(firstBatch.contains("line-250\nline-251\nline-252\n"));
             assertEquals(0L, watcher.droppedLineCount());
+        } finally {
+            watcher.dispose();
+        }
+    }
+
+    @Test
+    public void watchesAllUtf8YmsLogFilesAndCanSwitchBackToNcHomeMode() throws Exception {
+        Path ymsLogs = temporaryFolder.newFolder("yms-logs").toPath();
+        Path ncLogs = temporaryFolder.newFolder("nc-logs").toPath();
+        LogWatcherService watcher = new LogWatcherService();
+        try {
+            Files.writeString(ymsLogs.resolve("yms.log"), "YMS 容器启动完成\n", StandardCharsets.UTF_8);
+            Files.writeString(ymsLogs.resolve("remote-service-trace.log"), "RPC 调用耗时 12ms\n", StandardCharsets.UTF_8);
+            Files.writeString(ymsLogs.resolve("ignored.txt"), "not a log\n", StandardCharsets.UTF_8);
+
+            watcher.restartWatching(ymsLogs, LogWatcherService.YMS_LOG_CHARSET, LogWatcherService.YMS_LOG_FILE_FILTER);
+            awaitWatchCount(watcher, 2);
+            assertEquals(StandardCharsets.UTF_8, watcher.logCharset());
+
+            Files.writeString(ncLogs.resolve("nc-log.log"), "NC 启动\n", Charset.forName("GB2312"));
+            Files.writeString(ncLogs.resolve("other.log"), "忽略\n", Charset.forName("GB2312"));
+            watcher.restartWatching(ncLogs);
+            awaitWatchCount(watcher, 1);
+            assertEquals(Charset.forName("GB2312"), watcher.logCharset());
         } finally {
             watcher.dispose();
         }

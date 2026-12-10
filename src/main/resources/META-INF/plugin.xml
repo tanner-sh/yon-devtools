@@ -145,6 +145,24 @@
                 id="dev.bip.yms.clean"
                 text="清理本地 YMS Home"/>
 
+        <action class="com.tanner.bip.yms.action.StartBipFrontendDevAction"
+                description="在 IDEA 原生运行控制台启动旗舰版前端本地开发服务 (npm run dev/start)"
+                icon="AllIcons.Actions.Execute"
+                id="dev.bip.fe.start"
+                text="启动前端本地开发服务…"/>
+
+        <action class="com.tanner.bip.yms.action.OpenBipWorkbenchAction"
+                description="拉起项目级独立 Chrome 并通过 CDP 自动注入 rdbga Cookie 打开联调工作台"
+                icon="AllIcons.General.Web"
+                id="dev.bip.yms.workbench"
+                text="打开联调工作台 (Chrome 注入 RDBGA)"/>
+
+        <action class="com.tanner.bip.yms.action.CopyRdbgaAction"
+                description="计算当前启用微服务的 RDBGA Base64 路由串并复制到剪贴板"
+                icon="AllIcons.Actions.Copy"
+                id="dev.bip.yms.copyrdbga"
+                text="复制 RDBGA 路由串"/>
+
         <group description="YonBIP 旗舰版开发辅助与联调工具"
                icon="/img/logo.svg"
                id="dev.bip.group"
@@ -156,6 +174,10 @@
             <reference id="dev.bip.deps.frontend"/>
             <separator/>
             <reference id="dev.bip.yms.launch"/>
+            <reference id="dev.bip.fe.start"/>
+            <reference id="dev.bip.yms.workbench"/>
+            <reference id="dev.bip.yms.copyrdbga"/>
+            <separator/>
             <reference id="dev.bip.yms.syncconfig"/>
             <reference id="dev.bip.yms.clean"/>
         </group>

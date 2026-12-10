@@ -7,10 +7,10 @@ import com.intellij.openapi.application.ApplicationManager;
 import org.apache.commons.io.FileUtils;
 import org.apache.commons.io.input.Tailer;
 import org.apache.commons.io.input.TailerListenerAdapter;
-import org.apache.commons.lang3.ArrayUtils;
 
 import java.io.File;
 import java.nio.charset.Charset;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
@@ -25,17 +25,21 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Predicate;
 
 public class LogWatcherService implements Disposable {
 
     static final int MAX_PENDING_LINES = 5000;
+    public static final Charset NC_LOG_CHARSET = Charset.forName("GB2312");
+    public static final Charset YMS_LOG_CHARSET = StandardCharsets.UTF_8;
+    public static final Predicate<File> NC_LOG_FILE_FILTER = file -> "nc-log.log".equals(file.getName());
+    public static final Predicate<File> YMS_LOG_FILE_FILTER = file -> file.getName().endsWith(".log");
 
-    private final String[] logFileNames = {"nc-log.log"};
     private volatile boolean disposed;
     private volatile boolean paused;
     private volatile long watchVersion;
     private volatile ConsoleView consoleView;
-    private final Charset charset = Charset.forName("GB2312");
+    private volatile Charset activeCharset = NC_LOG_CHARSET;
     private final List<Tailer> tailers = new ArrayList<>();
     private final Set<Path> watchedFiles = ConcurrentHashMap.newKeySet();
     private final Object outputLock = new Object();
@@ -63,9 +67,20 @@ public class LogWatcherService implements Disposable {
     }
 
     public synchronized void restartWatching(Path rootDirectory) {
+        restartWatching(rootDirectory, NC_LOG_CHARSET, NC_LOG_FILE_FILTER);
+    }
+
+    public synchronized void restartWatching(
+            Path rootDirectory,
+            Charset charset,
+            Predicate<File> fileFilter
+    ) {
         if (disposed) {
             return;
         }
+        Charset targetCharset = charset != null ? charset : NC_LOG_CHARSET;
+        Predicate<File> targetFilter = fileFilter != null ? fileFilter : NC_LOG_FILE_FILTER;
+        this.activeCharset = targetCharset;
         Path normalizedRoot = rootDirectory.toAbsolutePath().normalize();
         long version = ++watchVersion;
         scanner.execute(() -> {
@@ -73,10 +88,11 @@ public class LogWatcherService implements Disposable {
                 return;
             }
             resetWatcher();
-            scanLogFiles(normalizedRoot, true, version);
+            scanLogFiles(normalizedRoot, targetCharset, targetFilter, true, version);
             if (isCurrentWatch(version)) {
                 scanTask = scanner.scheduleWithFixedDelay(
-                        () -> scanLogFiles(normalizedRoot, false, version), 1, 1, TimeUnit.SECONDS);
+                        () -> scanLogFiles(normalizedRoot, targetCharset, targetFilter, false, version),
+                        1, 1, TimeUnit.SECONDS);
                 String status = Files.isDirectory(normalizedRoot)
                         ? "Log watcher started for directory: " : "Waiting for log directory: ";
                 appendLog(status + normalizedRoot);
@@ -88,7 +104,13 @@ public class LogWatcherService implements Disposable {
         return !disposed && watchVersion == version;
     }
 
-    private void scanLogFiles(Path rootDirectory, boolean startAtEnd, long version) {
+    private void scanLogFiles(
+            Path rootDirectory,
+            Charset targetCharset,
+            Predicate<File> targetFilter,
+            boolean startAtEnd,
+            long version
+    ) {
         if (!isCurrentWatch(version) || !Files.isDirectory(rootDirectory)) {
             return;
         }
@@ -96,8 +118,8 @@ public class LogWatcherService implements Disposable {
             Collection<File> logFiles = FileUtils.listFiles(rootDirectory.toFile(),
                     new String[]{"log"}, true);
             logFiles.stream()
-                    .filter(logFile -> ArrayUtils.contains(logFileNames, logFile.getName()))
-                    .forEach(file -> addLogFile(rootDirectory, file, startAtEnd, version));
+                    .filter(targetFilter)
+                    .forEach(file -> addLogFile(rootDirectory, file, targetCharset, startAtEnd, version));
         } catch (Exception e) {
             if (isCurrentWatch(version)) {
                 appendLog("Failed to scan log directory: " + e.getMessage());
@@ -105,7 +127,13 @@ public class LogWatcherService implements Disposable {
         }
     }
 
-    private void addLogFile(Path rootDirectory, File file, boolean startAtEnd, long version) {
+    private void addLogFile(
+            Path rootDirectory,
+            File file,
+            Charset targetCharset,
+            boolean startAtEnd,
+            long version
+    ) {
         Path filePath = file.toPath().toAbsolutePath().normalize();
         if (!isCurrentWatch(version) || !watchedFiles.add(filePath)) {
             return;
@@ -121,7 +149,7 @@ public class LogWatcherService implements Disposable {
         try {
             tailer = Tailer.builder()
                     .setFile(file)
-                    .setCharset(charset)
+                    .setCharset(targetCharset)
                     .setTailerListener(new TailerListenerAdapter() {
                         @Override
                         public void handle(String line) {
@@ -264,7 +292,7 @@ public class LogWatcherService implements Disposable {
     }
 
     Charset logCharset() {
-        return charset;
+        return activeCharset;
     }
 
     @Override

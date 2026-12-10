@@ -1,0 +1,144 @@
+package com.tanner.bip.yms.action
+
+import com.intellij.openapi.actionSystem.ActionUpdateThread
+import com.intellij.openapi.actionSystem.AnAction
+import com.intellij.openapi.actionSystem.AnActionEvent
+import com.intellij.openapi.project.Project
+import com.intellij.openapi.ui.ComboBox
+import com.intellij.openapi.ui.DialogWrapper
+import com.intellij.ui.dsl.builder.AlignX
+import com.intellij.ui.dsl.builder.panel
+import com.tanner.bip.config.BipProjectSettings
+import com.tanner.bip.deps.BipFrontendDepsService
+import com.tanner.bip.deps.BipFrontendProjectScanner
+import com.tanner.bip.deps.BipProcessConsoleRunner
+import com.tanner.ui.UapBackgroundTasks
+import com.tanner.ui.UapNotifications
+import java.nio.file.Path
+import java.nio.file.Paths
+import javax.swing.DefaultComboBoxModel
+import javax.swing.JComponent
+
+class StartBipFrontendDevAction : AnAction() {
+
+    override fun getActionUpdateThread(): ActionUpdateThread = ActionUpdateThread.BGT
+
+    override fun update(e: AnActionEvent) {
+        e.presentation.isEnabled = e.project != null
+    }
+
+    override fun actionPerformed(e: AnActionEvent) {
+        val project = e.project ?: return
+        val basePath = project.basePath ?: return
+        val workspaceRoot = Paths.get(basePath)
+
+        UapBackgroundTasks.run(
+            project = project,
+            title = "正在扫描工作区前端工程…",
+            backgroundWork = {
+                BipFrontendProjectScanner.scanWorkspace(workspaceRoot)
+            },
+            onSuccess = { feProjects ->
+                if (feProjects.isEmpty()) {
+                    UapNotifications.warn(project, "未检测到前端工程", "工作区下未扫描到包含 package.json 的前端子目录")
+                    return@run
+                }
+                if (feProjects.size == 1) {
+                    val only = feProjects.first()
+                    val preferredScript = pickDefaultDevScript(only.scripts)
+                    if (preferredScript != null) {
+                        launchFrontendScript(project, only, preferredScript)
+                        return@run
+                    }
+                }
+                FrontendLaunchChooserDialog(project, workspaceRoot, feProjects).show()
+            }
+        )
+    }
+
+    private class FrontendLaunchChooserDialog(
+        private val project: Project,
+        private val workspaceRoot: Path,
+        private val feProjects: List<BipFrontendProjectScanner.FeProjectInfo>
+    ) : DialogWrapper(project, true) {
+
+        private val projectCombo = ComboBox(feProjects.toTypedArray()).apply {
+            renderer = com.intellij.ui.SimpleListCellRenderer.create("") { info ->
+                info?.displayLabel(workspaceRoot).orEmpty()
+            }
+        }
+        private val scriptCombo = ComboBox<String>()
+
+        init {
+            title = "启动旗舰版前端本地开发服务"
+            setOKButtonText("启动开发服务")
+            projectCombo.addActionListener { refreshScripts() }
+            refreshScripts()
+            init()
+        }
+
+        private fun refreshScripts() {
+            val selected = projectCombo.selectedItem as? BipFrontendProjectScanner.FeProjectInfo ?: return
+            val ordered = orderScriptsForDev(selected.scripts)
+            scriptCombo.model = DefaultComboBoxModel(ordered.toTypedArray())
+            val preferred = pickDefaultDevScript(selected.scripts)
+            if (preferred != null) {
+                scriptCombo.selectedItem = preferred
+            }
+        }
+
+        override fun createCenterPanel(): JComponent = panel {
+            row("前端子工程：") {
+                cell(projectCombo).align(AlignX.FILL)
+            }
+            row("启动脚本 (npm run)：") {
+                cell(scriptCombo).align(AlignX.FILL)
+                    .comment("将在 IDEA 底部 Run 工具窗口启动隔离的本地前端服务，不污染全局环境")
+            }
+        }
+
+        override fun doOKAction() {
+            val selectedProj = projectCombo.selectedItem as? BipFrontendProjectScanner.FeProjectInfo ?: return
+            val scriptName = scriptCombo.selectedItem as? String
+            if (scriptName.isNullOrBlank()) {
+                UapNotifications.warn(project, "缺少可执行脚本", "${selectedProj.name} 的 package.json 中未定义 scripts")
+                return
+            }
+            super.doOKAction()
+            launchFrontendScript(project, selectedProj, scriptName)
+        }
+    }
+
+    companion object {
+        private val DEV_SCRIPT_PRIORITY = listOf("dev", "start", "serve", "debug", "watch")
+
+        internal fun pickDefaultDevScript(scripts: Set<String>): String? {
+            return DEV_SCRIPT_PRIORITY.firstOrNull { it in scripts }
+        }
+
+        internal fun orderScriptsForDev(scripts: Set<String>): List<String> {
+            val prioritized = DEV_SCRIPT_PRIORITY.filter { it in scripts }
+            val rest = scripts.filter { it !in prioritized }.sorted()
+            return prioritized + rest
+        }
+
+        private fun launchFrontendScript(
+            project: Project,
+            feProject: BipFrontendProjectScanner.FeProjectInfo,
+            scriptName: String
+        ) {
+            try {
+                val registryUrl = BipProjectSettings.getInstance(project).state.npmRegistryUrl
+                BipFrontendDepsService.upsertProjectNpmrc(feProject.directory, registryUrl)
+                val cmd = BipFrontendDepsService.buildNpmScriptCommandLine(feProject.directory, scriptName)
+                BipProcessConsoleRunner.runInRunToolWindow(
+                    project = project,
+                    tabTitle = "YonBIP FE:${feProject.name} ($scriptName)",
+                    commandLine = cmd
+                )
+            } catch (e: Exception) {
+                UapNotifications.error(project, "启动前端开发服务失败", e.message ?: e.javaClass.simpleName)
+            }
+        }
+    }
+}

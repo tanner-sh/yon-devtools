@@ -1,0 +1,609 @@
+package com.tanner.bip.yms
+
+import com.google.gson.Gson
+import com.google.gson.JsonArray
+import com.google.gson.JsonObject
+import com.google.gson.JsonParser
+import com.intellij.execution.configurations.GeneralCommandLine
+import com.intellij.openapi.project.Project
+import com.intellij.openapi.util.SystemInfo
+import com.tanner.base.BusinessException
+import com.tanner.bip.client.BipEndpointResolver
+import com.tanner.bip.client.BipNetworkUtil
+import com.tanner.bip.config.BipProjectSettings
+import java.io.File
+import java.net.ServerSocket
+import java.net.URI
+import java.net.http.HttpClient
+import java.net.http.HttpRequest
+import java.net.http.HttpResponse
+import java.net.http.WebSocket
+import java.nio.charset.StandardCharsets
+import java.nio.file.Files
+import java.nio.file.Path
+import java.nio.file.Paths
+import java.security.MessageDigest
+import java.time.Duration
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.CompletionStage
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
+import kotlin.io.path.exists
+import kotlin.io.path.isDirectory
+import kotlin.io.path.isRegularFile
+
+/**
+ * Launches or reuses a project-isolated Google Chrome debug instance and injects the `rdbga`
+ * routing cookie (plus reads authenticated session cookies) via Chrome DevTools Protocol (CDP)
+ * over pure JDK 21 WebSocket.
+ */
+object ChromeCdpLauncher {
+
+    private const val CDP_PORT_START: Int = 9222
+    private const val CDP_PORT_END: Int = 9399
+    private const val PORT_MARKER_FILE: String = ".cdp-port"
+    private val IPV4_LITERAL_REGEX = Regex("^\\d{1,3}(\\.\\d{1,3}){3}$")
+    private val gson = Gson()
+    private val activePortsByProfile = ConcurrentHashMap<String, Int>()
+
+    private val localHttpClient: HttpClient by lazy {
+        HttpClient.newBuilder()
+            .connectTimeout(Duration.ofSeconds(2))
+            .build()
+    }
+
+    data class CdpPageTarget(
+        val id: String,
+        val url: String,
+        val webSocketDebuggerUrl: String
+    )
+
+    data class LaunchOutcome(
+        val debugPort: Int,
+        val reusedExistingChrome: Boolean,
+        val workbenchUrl: String,
+        val plainRdbga: String,
+        val base64Rdbga: String
+    )
+
+    @JvmStatic
+    @Throws(BusinessException::class)
+    fun openWorkbenchWithRdbga(
+        project: Project,
+        targetUrlOverride: String? = null
+    ): LaunchOutcome {
+        val bipSettings = BipProjectSettings.getInstance(project)
+        val workbenchOrigin = bipSettings.effectiveWorkbenchOrigin()
+        if (workbenchOrigin.isBlank()) {
+            throw BusinessException("请先在「Tools -> UAP Dev -> YonBIP 旗舰版」中配置旗舰版工作台地址")
+        }
+        val targetUrl = targetUrlOverride?.trim()?.takeIf { it.isNotEmpty() } ?: workbenchOrigin
+        val resolvedRdbga = RdbgaCodec.resolveForProject(project)
+        val profileDir = resolveProfileDirectory(project)
+        Files.createDirectories(profileDir)
+
+        val existingPort = findAliveDebugPort(profileDir)
+        val reused: Boolean
+        val port: Int
+        if (existingPort != null) {
+            port = existingPort
+            reused = true
+        } else {
+            val chromeExe = resolveChromeExecutable(bipSettings.state.chromeExecutablePath)
+            port = allocateDebugPort()
+            val args = buildChromeArguments(port, profileDir, "about:blank")
+            try {
+                GeneralCommandLine(chromeExe.toAbsolutePath().toString())
+                    .withParameters(args)
+                    .createProcess()
+            } catch (e: Exception) {
+                throw BusinessException("启动独立 Chrome 实例失败 (${chromeExe}): ${e.message}")
+            }
+            rememberDebugPort(profileDir, port)
+            reused = false
+        }
+
+        val targetHost = runCatching { URI.create(workbenchOrigin).host }.getOrNull()
+        val pageTarget = awaitOrCreatePageTarget(port, targetHost)
+        injectCookieAndNavigate(
+            wsUrl = pageTarget.webSocketDebuggerUrl,
+            currentTabUrl = pageTarget.url,
+            workbenchOrigin = workbenchOrigin,
+            navigateUrl = targetUrl,
+            base64Rdbga = resolvedRdbga.base64
+        )
+
+        return LaunchOutcome(
+            debugPort = port,
+            reusedExistingChrome = reused,
+            workbenchUrl = targetUrl,
+            plainRdbga = resolvedRdbga.plain,
+            base64Rdbga = resolvedRdbga.base64
+        )
+    }
+
+    /**
+     * Queries the project's active debug Chrome instance (if running) via CDP to extract
+     * session cookies (`yht_access_token`, etc.) for [originUrl]. Never spawns Chrome on its own.
+     */
+    @JvmStatic
+    fun extractCookiesForOrigin(project: Project, originUrl: String): String? {
+        if (originUrl.isBlank()) return null
+        val normalizedOrigin = BipEndpointResolver.normalizeOrigin(originUrl)
+        val profileDir = runCatching { resolveProfileDirectory(project) }.getOrNull() ?: return null
+        val alivePort = findAliveDebugPort(profileDir) ?: return null
+
+        return try {
+            val targetHost = runCatching { URI.create(normalizedOrigin).host }.getOrNull()
+            val listResp = httpGetLocal("http://127.0.0.1:$alivePort/json", timeoutMs = 1200)
+            val pageTarget = if (listResp != null) selectPageTarget(listResp, targetHost) else null
+
+            if (pageTarget != null) {
+                CdpWebSocketSession.connect(pageTarget.webSocketDebuggerUrl).use { session ->
+                    session.send("Network.enable", JsonObject())
+                    val params = JsonObject().apply {
+                        add("urls", JsonArray().apply { add(normalizedOrigin) })
+                    }
+                    val resp = session.send("Network.getCookies", params)
+                    val cookies = resp.getAsJsonObject("result")?.getAsJsonArray("cookies") ?: return null
+                    filterAndFormatCookiesForOrigin(cookies, normalizedOrigin)
+                }
+            } else {
+                val verResp = httpGetLocal("http://127.0.0.1:$alivePort/json/version", timeoutMs = 1200)
+                    ?: return null
+                val browserWs = JsonParser.parseString(verResp).asJsonObject
+                    .get("webSocketDebuggerUrl")?.asString?.takeIf { it.isNotBlank() } ?: return null
+                CdpWebSocketSession.connect(browserWs).use { session ->
+                    val resp = session.send("Storage.getCookies", JsonObject())
+                    val cookies = resp.getAsJsonObject("result")?.getAsJsonArray("cookies") ?: return null
+                    filterAndFormatCookiesForOrigin(cookies, normalizedOrigin)
+                }
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    @JvmStatic
+    fun buildChromeArguments(
+        port: Int,
+        profileDir: Path,
+        initialUrl: String = "about:blank"
+    ): List<String> = listOf(
+        "--remote-debugging-port=$port",
+        "--user-data-dir=${profileDir.toAbsolutePath()}",
+        "--remote-allow-origins=*",
+        "--no-first-run",
+        "--no-default-browser-check",
+        "--test-type",
+        "--ignore-certificate-errors",
+        "--disable-web-security",
+        "--allow-running-insecure-content",
+        initialUrl
+    )
+
+    @JvmStatic
+    fun buildSetRdbgaCookiePayload(
+        id: Int,
+        targetOriginUrl: String,
+        base64Rdbga: String
+    ): String {
+        val normalizedOrigin = BipEndpointResolver.normalizeOrigin(targetOriginUrl)
+        val uri = URI.create(normalizedOrigin)
+        val host = uri.host?.trim().orEmpty()
+        val params = JsonObject().apply {
+            addProperty("name", RdbgaCodec.COOKIE_NAME)
+            addProperty("value", base64Rdbga)
+            addProperty("url", normalizedOrigin)
+            if (host.isNotEmpty() && !isIpLiteralOrLocalhost(host)) {
+                addProperty("domain", host)
+            }
+            addProperty("path", "/")
+        }
+        val root = JsonObject().apply {
+            addProperty("id", id)
+            addProperty("method", "Network.setCookie")
+            add("params", params)
+        }
+        return gson.toJson(root)
+    }
+
+    @JvmStatic
+    fun selectPageTarget(jsonArrayText: String, preferredHost: String?): CdpPageTarget? {
+        return try {
+            val arr = JsonParser.parseString(jsonArrayText).asJsonArray
+            val pages = mutableListOf<CdpPageTarget>()
+            for (el in arr) {
+                if (!el.isJsonObject) continue
+                val obj = el.asJsonObject
+                val type = obj.get("type")?.asString.orEmpty()
+                val wsUrl = obj.get("webSocketDebuggerUrl")?.asString.orEmpty()
+                if (type == "page" && wsUrl.isNotBlank()) {
+                    pages.add(
+                        CdpPageTarget(
+                            id = obj.get("id")?.asString.orEmpty(),
+                            url = obj.get("url")?.asString.orEmpty(),
+                            webSocketDebuggerUrl = wsUrl
+                        )
+                    )
+                }
+            }
+            if (pages.isEmpty()) return null
+            if (!preferredHost.isNullOrBlank()) {
+                val matching = pages.firstOrNull { page ->
+                    val pageHost = runCatching { URI.create(page.url).host }.getOrNull()
+                    pageHost != null && pageHost.equals(preferredHost, ignoreCase = true)
+                }
+                if (matching != null) return matching
+            }
+            pages.first()
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    @JvmStatic
+    fun filterAndFormatCookiesForOrigin(cookiesArray: JsonArray, originUrl: String): String? {
+        val normalizedOrigin = BipEndpointResolver.normalizeOrigin(originUrl)
+        val targetHost = runCatching { URI.create(normalizedOrigin).host?.lowercase() }.getOrNull()
+            ?.takeIf { it.isNotBlank() } ?: return null
+
+        val matched = LinkedHashMap<String, String>()
+        for (el in cookiesArray) {
+            if (!el.isJsonObject) continue
+            val obj = el.asJsonObject
+            val name = obj.get("name")?.asString?.trim().orEmpty()
+            val value = obj.get("value")?.asString.orEmpty()
+            val rawDomain = obj.get("domain")?.asString?.trim()?.lowercase().orEmpty()
+            val cleanDomain = rawDomain.trimStart('.')
+            if (name.isEmpty()) continue
+            val domainMatches = cleanDomain.isEmpty() ||
+                targetHost == cleanDomain ||
+                targetHost.endsWith(".$cleanDomain")
+            if (domainMatches) {
+                matched[name] = value
+            }
+        }
+
+        // Only treat as valid web session if at least one non-rdbga cookie exists
+        val hasSessionCookie = matched.keys.any { !it.equals(RdbgaCodec.COOKIE_NAME, ignoreCase = true) }
+        if (!hasSessionCookie) {
+            return null
+        }
+        return matched.entries.joinToString("; ") { "${it.key}=${it.value}" }
+    }
+
+    @JvmStatic
+    @Throws(BusinessException::class)
+    fun resolveChromeExecutable(configuredPath: String?): Path {
+        val custom = configuredPath?.trim().orEmpty()
+        if (custom.isNotEmpty()) {
+            val customPath = Paths.get(custom)
+            if (SystemInfo.isMac && customPath.isDirectory() && custom.endsWith(".app")) {
+                val macInner = resolveMacAppExecutable(customPath)
+                if (macInner != null) return macInner
+            }
+            if (customPath.isRegularFile()) {
+                return customPath
+            }
+            throw BusinessException("配置的 Chrome 可执行文件不存在: $custom")
+        }
+
+        val candidates = mutableListOf<Path>()
+        val userHome = System.getProperty("user.home").orEmpty()
+        when {
+            SystemInfo.isMac -> {
+                candidates.add(Paths.get("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"))
+                if (userHome.isNotEmpty()) {
+                    candidates.add(Paths.get(userHome, "Applications/Google Chrome.app/Contents/MacOS/Google Chrome"))
+                }
+                candidates.add(Paths.get("/Applications/Chromium.app/Contents/MacOS/Chromium"))
+                candidates.add(Paths.get("/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge"))
+            }
+            SystemInfo.isWindows -> {
+                listOfNotNull(
+                    System.getenv("ProgramFiles"),
+                    System.getenv("ProgramFiles(x86)"),
+                    System.getenv("LocalAppData")
+                ).filter { it.isNotBlank() }.forEach { root ->
+                    candidates.add(Paths.get(root, "Google/Chrome/Application/chrome.exe"))
+                    candidates.add(Paths.get(root, "Microsoft/Edge/Application/msedge.exe"))
+                }
+            }
+            else -> {
+                val linuxNames = listOf("google-chrome", "google-chrome-stable", "chromium-browser", "chromium")
+                val pathDirs = System.getenv("PATH").orEmpty()
+                    .split(File.pathSeparator)
+                    .filter { it.isNotBlank() }
+                    .map { Paths.get(it) } + listOf(Paths.get("/usr/bin"), Paths.get("/usr/local/bin"))
+                for (dir in pathDirs.distinct()) {
+                    for (bin in linuxNames) {
+                        candidates.add(dir.resolve(bin))
+                    }
+                }
+            }
+        }
+
+        for (candidate in candidates) {
+            if (candidate.exists() && candidate.isRegularFile()) {
+                return candidate
+            }
+        }
+        throw BusinessException("未在系统中检测到 Google Chrome，请在「Tools -> UAP Dev -> YonBIP 旗舰版」中指定 Chrome 可执行文件路径")
+    }
+
+    @JvmStatic
+    fun resolveProfileDirectory(project: Project): Path {
+        val userHome = System.getProperty("user.home").takeIf { !it.isNullOrBlank() } ?: "."
+        val safeProjName = project.name.replace(Regex("[^a-zA-Z0-9._-]"), "_").ifBlank { "project" }
+        val keySource = project.basePath ?: project.name
+        val digest = MessageDigest.getInstance("SHA-256")
+            .digest(keySource.toByteArray(StandardCharsets.UTF_8))
+            .take(4)
+            .joinToString("") { "%02x".format(it) }
+        return Paths.get(userHome, ".uap-dev", "chrome", "$safeProjName-$digest")
+    }
+
+    internal fun isIpLiteralOrLocalhost(host: String): Boolean {
+        val lower = host.lowercase()
+        return lower == "localhost" || IPV4_LITERAL_REGEX.matches(lower) || lower.contains(':')
+    }
+
+    private fun resolveMacAppExecutable(appBundle: Path): Path? {
+        val macOsDir = appBundle.resolve("Contents/MacOS")
+        if (!macOsDir.isDirectory()) return null
+        val standard = macOsDir.resolve("Google Chrome")
+        if (standard.isRegularFile()) return standard
+        return runCatching {
+            Files.list(macOsDir).use { stream ->
+                stream.filter { it.isRegularFile() }.findFirst().orElse(null)
+            }
+        }.getOrNull()
+    }
+
+    private fun findAliveDebugPort(profileDir: Path): Int? {
+        val key = profileDir.toAbsolutePath().normalize().toString()
+        val cached = activePortsByProfile[key]
+        if (cached != null && isCdpEndpointAlive(cached)) {
+            return cached
+        }
+        val marker = profileDir.resolve(PORT_MARKER_FILE)
+        if (marker.isRegularFile()) {
+            val saved = runCatching { Files.readString(marker, StandardCharsets.UTF_8).trim().toIntOrNull() }
+                .getOrNull()
+            if (saved != null && isCdpEndpointAlive(saved)) {
+                activePortsByProfile[key] = saved
+                return saved
+            }
+        }
+        activePortsByProfile.remove(key)
+        return null
+    }
+
+    private fun rememberDebugPort(profileDir: Path, port: Int) {
+        val key = profileDir.toAbsolutePath().normalize().toString()
+        activePortsByProfile[key] = port
+        runCatching {
+            Files.createDirectories(profileDir)
+            Files.writeString(profileDir.resolve(PORT_MARKER_FILE), port.toString(), StandardCharsets.UTF_8)
+        }
+    }
+
+    private fun isCdpEndpointAlive(port: Int): Boolean {
+        val body = httpGetLocal("http://127.0.0.1:$port/json/version", timeoutMs = 700) ?: return false
+        return body.contains("webSocketDebuggerUrl")
+    }
+
+    private fun allocateDebugPort(): Int {
+        for (port in CDP_PORT_START..CDP_PORT_END) {
+            if (BipNetworkUtil.isLocalPortAvailable(port)) {
+                return port
+            }
+        }
+        return try {
+            ServerSocket(0).use { it.localPort }
+        } catch (e: Exception) {
+            throw BusinessException("无法分配可用的 Chrome 远程调试端口: ${e.message}")
+        }
+    }
+
+    private fun awaitOrCreatePageTarget(port: Int, preferredHost: String?): CdpPageTarget {
+        val deadline = System.currentTimeMillis() + 10_000L
+        var endpointReady = false
+        while (System.currentTimeMillis() < deadline) {
+            val listText = httpGetLocal("http://127.0.0.1:$port/json", timeoutMs = 1000)
+            if (listText != null) {
+                endpointReady = true
+                val target = selectPageTarget(listText, preferredHost)
+                if (target != null) {
+                    return target
+                }
+                val created = createNewBlankTab(port)
+                if (created != null) {
+                    return created
+                }
+            }
+            Thread.sleep(250)
+        }
+        val reason = if (endpointReady) "未获取到可用的页面调试句柄" else "Chrome CDP 端口 $port 响应超时"
+        throw BusinessException("连接独立 Chrome 远程调试端口失败: $reason")
+    }
+
+    private fun createNewBlankTab(port: Int): CdpPageTarget? {
+        for (method in listOf("PUT", "GET")) {
+            try {
+                val reqBuilder = HttpRequest.newBuilder(URI.create("http://127.0.0.1:$port/json/new?about:blank"))
+                    .timeout(Duration.ofSeconds(2))
+                val req = if (method == "PUT") {
+                    reqBuilder.PUT(HttpRequest.BodyPublishers.noBody()).build()
+                } else {
+                    reqBuilder.GET().build()
+                }
+                val resp = localHttpClient.send(req, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8))
+                if (resp.statusCode() in 200..299) {
+                    val obj = JsonParser.parseString(resp.body()).asJsonObject
+                    val wsUrl = obj.get("webSocketDebuggerUrl")?.asString.orEmpty()
+                    if (wsUrl.isNotBlank()) {
+                        return CdpPageTarget(
+                            id = obj.get("id")?.asString.orEmpty(),
+                            url = obj.get("url")?.asString.orEmpty(),
+                            webSocketDebuggerUrl = wsUrl
+                        )
+                    }
+                }
+            } catch (_: Exception) {
+                // try fallback method
+            }
+        }
+        return null
+    }
+
+    private fun injectCookieAndNavigate(
+        wsUrl: String,
+        currentTabUrl: String,
+        workbenchOrigin: String,
+        navigateUrl: String,
+        base64Rdbga: String
+    ) {
+        CdpWebSocketSession.connect(wsUrl).use { session ->
+            session.send("Page.enable", JsonObject())
+            session.send("Network.enable", JsonObject())
+
+            if (base64Rdbga.isNotBlank()) {
+                val rawCookieCmd = buildSetRdbgaCookiePayload(
+                    id = session.nextId(),
+                    targetOriginUrl = workbenchOrigin,
+                    base64Rdbga = base64Rdbga
+                )
+                session.sendRawWithId(rawCookieCmd)
+            } else {
+                val host = runCatching { URI.create(workbenchOrigin).host }.getOrNull().orEmpty()
+                val delParams = JsonObject().apply {
+                    addProperty("name", RdbgaCodec.COOKIE_NAME)
+                    addProperty("url", workbenchOrigin)
+                    if (host.isNotEmpty() && !isIpLiteralOrLocalhost(host)) {
+                        addProperty("domain", host)
+                    }
+                    addProperty("path", "/")
+                }
+                session.send("Network.deleteCookies", delParams)
+            }
+
+            val currentHost = runCatching { URI.create(currentTabUrl).host }.getOrNull()
+            val targetHost = runCatching { URI.create(navigateUrl).host }.getOrNull()
+            val alreadyOnWorkbench = currentHost != null && targetHost != null &&
+                currentHost.equals(targetHost, ignoreCase = true)
+
+            if (alreadyOnWorkbench) {
+                session.send("Page.reload", JsonObject())
+            } else {
+                val navParams = JsonObject().apply { addProperty("url", navigateUrl) }
+                session.send("Page.navigate", navParams)
+            }
+            session.send("Page.bringToFront", JsonObject())
+        }
+    }
+
+    private fun httpGetLocal(url: String, timeoutMs: Long): String? {
+        return try {
+            val req = HttpRequest.newBuilder(URI.create(url))
+                .timeout(Duration.ofMillis(timeoutMs))
+                .GET()
+                .build()
+            val resp = localHttpClient.send(req, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8))
+            if (resp.statusCode() in 200..299) resp.body() else null
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private class CdpWebSocketSession private constructor(
+        private val idSeq: AtomicInteger,
+        private val pending: ConcurrentHashMap<Int, CompletableFuture<JsonObject>>,
+        private val webSocket: WebSocket
+    ) : AutoCloseable {
+
+        fun nextId(): Int = idSeq.incrementAndGet()
+
+        fun send(method: String, params: JsonObject): JsonObject {
+            val id = nextId()
+            val payload = JsonObject().apply {
+                addProperty("id", id)
+                addProperty("method", method)
+                add("params", params)
+            }
+            return sendWithFuture(id, gson.toJson(payload))
+        }
+
+        fun sendRawWithId(rawJson: String): JsonObject {
+            val id = JsonParser.parseString(rawJson).asJsonObject.get("id").asInt
+            return sendWithFuture(id, rawJson)
+        }
+
+        private fun sendWithFuture(id: Int, jsonText: String): JsonObject {
+            val future = CompletableFuture<JsonObject>()
+            pending[id] = future
+            return try {
+                webSocket.sendText(jsonText, true).get(5, TimeUnit.SECONDS)
+                val resp = future.get(8, TimeUnit.SECONDS)
+                if (resp.has("error")) {
+                    val errMsg = resp.getAsJsonObject("error")?.get("message")?.asString ?: resp.toString()
+                    throw BusinessException("Chrome CDP 指令执行失败: $errMsg")
+                }
+                resp
+            } catch (e: BusinessException) {
+                throw e
+            } catch (e: Exception) {
+                throw BusinessException("Chrome CDP WebSocket 通信异常: ${e.message ?: e.javaClass.simpleName}")
+            } finally {
+                pending.remove(id)
+            }
+        }
+
+        override fun close() {
+            runCatching {
+                webSocket.sendClose(WebSocket.NORMAL_CLOSURE, "done").get(1, TimeUnit.SECONDS)
+            }.onFailure {
+                runCatching { webSocket.abort() }
+            }
+        }
+
+        companion object {
+            fun connect(wsUrl: String): CdpWebSocketSession {
+                val pending = ConcurrentHashMap<Int, CompletableFuture<JsonObject>>()
+                val frameBuffer = StringBuilder()
+                val listener = object : WebSocket.Listener {
+                    override fun onText(webSocket: WebSocket, data: CharSequence, last: Boolean): CompletionStage<*>? {
+                        frameBuffer.append(data)
+                        if (last) {
+                            val fullText = frameBuffer.toString()
+                            frameBuffer.setLength(0)
+                            runCatching {
+                                val obj = JsonParser.parseString(fullText).asJsonObject
+                                if (obj.has("id") && !obj.get("id").isJsonNull) {
+                                    pending[obj.get("id").asInt]?.complete(obj)
+                                }
+                            }
+                        }
+                        webSocket.request(1)
+                        return null
+                    }
+
+                    override fun onError(webSocket: WebSocket, error: Throwable) {
+                        pending.values.forEach { it.completeExceptionally(error) }
+                    }
+                }
+                val ws = try {
+                    localHttpClient.newWebSocketBuilder()
+                        .connectTimeout(Duration.ofSeconds(5))
+                        .buildAsync(URI.create(wsUrl), listener)
+                        .get(5, TimeUnit.SECONDS)
+                } catch (e: Exception) {
+                    throw BusinessException("无法连接 Chrome CDP WebSocket ($wsUrl): ${e.message}")
+                }
+                return CdpWebSocketSession(AtomicInteger(0), pending, ws)
+            }
+        }
+    }
+}

@@ -1,9 +1,10 @@
 package com.tanner.bip.client
 
+import com.intellij.openapi.project.Project
 import com.tanner.base.BusinessException
 import com.tanner.bip.config.BipCredentialStore
 import com.tanner.bip.config.BipProjectSettings
-import com.intellij.openapi.project.Project
+import com.tanner.bip.yms.ChromeCdpLauncher
 import java.io.InputStream
 import java.net.Socket
 import java.net.URI
@@ -36,7 +37,7 @@ object BipHttpClient {
     }
 
     @Volatile
-    var cdpCookieResolver: ((Project, String) -> String?)? = null
+    var cdpCookieResolver: ((Project, String) -> String?)? = ChromeCdpLauncher::extractCookiesForOrigin
 
     private val client: HttpClient by lazy {
         HttpClient.newBuilder()

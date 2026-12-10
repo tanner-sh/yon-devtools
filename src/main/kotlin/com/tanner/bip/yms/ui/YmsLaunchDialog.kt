@@ -19,6 +19,7 @@ import com.tanner.bip.yms.YmsConfigSyncService
 import com.tanner.bip.yms.YmsHomeDeployService
 import com.tanner.bip.yms.YmsRunConfigGenerator
 import com.tanner.bip.yms.YmsWorkspaceScanner
+import com.tanner.logwatcher.UapToolWindowContentBuilder
 import com.tanner.ui.BulkTableModel
 import com.tanner.ui.CheckableTablePanel
 import com.tanner.ui.TableUiSupport
@@ -270,10 +271,12 @@ class YmsLaunchDialog(private val project: Project) : DialogWrapper(project, tru
                     }
                     when (mode) {
                         LaunchActionMode.DEBUG -> {
+                            UapToolWindowContentBuilder.activateYmsLogWatcherTab(project)
                             YmsRunConfigGenerator.executeRunConfiguration(runSettings, debugMode = true)
                             UapNotifications.info(project, "正在以 Debug 模式启动 YMS", "已加载 ${activeModules.size} 个微服务并注入 RDBGA 路由")
                         }
                         LaunchActionMode.RUN -> {
+                            UapToolWindowContentBuilder.activateYmsLogWatcherTab(project)
                             YmsRunConfigGenerator.executeRunConfiguration(runSettings, debugMode = false)
                             UapNotifications.info(project, "正在启动 YMS 微服务", "已加载 ${activeModules.size} 个微服务并注入 RDBGA 路由")
                         }
