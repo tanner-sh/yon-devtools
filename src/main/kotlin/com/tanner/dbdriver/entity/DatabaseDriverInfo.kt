@@ -1,28 +1,19 @@
-package com.tanner.dbdriver.entity;
+package com.tanner.dbdriver.entity
 
-public class DatabaseDriverInfo {
+class DatabaseDriverInfo {
 
-    private String databaseType;
+    var databaseType: String? = null
 
-    private DriverInfo[] driver;
+    // 字段名 driver 需与 prop.xml 节点名一致（XMLToObject 按字段反射赋值），访问器保持 getDatabase/setDatabase
+    private var driver: Array<DriverInfo>? = null
 
-    public DriverInfo[] getDatabase() {
-        return this.driver;
-    }
+    var database: Array<DriverInfo>?
+        get() = this.driver
+        set(driver) {
+            this.driver = driver
+        }
 
-    public void setDatabase(DriverInfo[] driver) {
-        this.driver = driver;
-    }
-
-    public String getDatabaseType() {
-        return this.databaseType;
-    }
-
-    public void setDatabaseType(String databaseType) {
-        this.databaseType = databaseType;
-    }
-
-    public String toString() {
-        return getDatabaseType();
+    override fun toString(): String {
+        return databaseType.orEmpty()
     }
 }

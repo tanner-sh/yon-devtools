@@ -1,14 +1,6 @@
-package com.tanner.dbdriver.entity;
+package com.tanner.dbdriver.entity
 
-public class DatabaseDriverSetInfo {
+class DatabaseDriverSetInfo {
 
-    private DatabaseDriverInfo[] database;
-
-    public DatabaseDriverInfo[] getDatabase() {
-        return this.database;
-    }
-
-    public void setDatabase(DatabaseDriverInfo[] database) {
-        this.database = database;
-    }
+    var database: Array<DatabaseDriverInfo>? = null
 }

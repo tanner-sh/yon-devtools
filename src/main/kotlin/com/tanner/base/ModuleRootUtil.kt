@@ -1,28 +1,25 @@
-package com.tanner.base;
+package com.tanner.base
 
-import com.intellij.openapi.module.Module;
-import com.intellij.openapi.roots.ModuleRootManager;
-import com.intellij.openapi.vfs.VirtualFile;
-import org.jetbrains.annotations.Nullable;
+import com.intellij.openapi.module.Module
+import com.intellij.openapi.roots.ModuleRootManager
+import com.intellij.openapi.vfs.VirtualFile
 
 /**
  * Resolves module content roots through the public IntelliJ workspace-model API.
  */
-public final class ModuleRootUtil {
+object ModuleRootUtil {
 
-    private ModuleRootUtil() {
-    }
-
-    public static @Nullable VirtualFile findPrimaryContentRoot(Module module) {
-        VirtualFile[] roots = ModuleRootManager.getInstance(module).getContentRoots();
-        if (roots.length == 0) {
-            return null;
+    @JvmStatic
+    fun findPrimaryContentRoot(module: Module): VirtualFile? {
+        val roots = ModuleRootManager.getInstance(module).contentRoots
+        if (roots.isEmpty()) {
+            return null
         }
-        for (VirtualFile root : roots) {
+        for (root in roots) {
             if (root.findFileByRelativePath("META-INF/module.xml") != null) {
-                return root;
+                return root
             }
         }
-        return roots[0];
+        return roots[0]
     }
 }

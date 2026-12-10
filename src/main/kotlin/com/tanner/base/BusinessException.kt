@@ -1,27 +1,23 @@
-package com.tanner.base;
+package com.tanner.base
 
-public class BusinessException extends Exception {
+open class BusinessException : Exception {
 
-    public int status;
+    @JvmField
+    var status: Int = 0
 
-    public BusinessException(String msg) {
-        super(msg);
+    constructor(msg: String?) : super(msg)
+
+    constructor(msg: String?, cause: Throwable?) : super(msg, cause)
+
+    constructor(status: Int, msg: String?) : super(msg) {
+        this.status = status
     }
 
-    public BusinessException(String msg, Throwable cause) {
-        super(msg, cause);
+    fun getStatus(): Int {
+        return this.status
     }
 
-    public BusinessException(int status, String msg) {
-        super(msg);
-        this.status = status;
-    }
-
-    public int getStatus() {
-        return this.status;
-    }
-
-    public void setStatus(int status) {
-        this.status = status;
+    fun setStatus(status: Int) {
+        this.status = status
     }
 }

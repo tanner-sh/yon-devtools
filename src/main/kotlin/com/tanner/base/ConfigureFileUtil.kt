@@ -1,14 +1,15 @@
-package com.tanner.base;
+package com.tanner.base
 
-import java.io.BufferedReader;
-import java.io.File;
-import java.io.IOException;
-import java.io.InputStream;
-import java.io.InputStreamReader;
-import java.io.OutputStreamWriter;
-import java.nio.charset.StandardCharsets;
+import java.io.BufferedReader
+import java.io.File
+import java.io.IOException
+import java.io.InputStream
+import java.io.InputStreamReader
+import java.io.OutputStreamWriter
+import java.nio.charset.StandardCharsets
+import java.nio.file.Files
 
-public class ConfigureFileUtil {
+class ConfigureFileUtil {
 
     /**
      * 读取输入模版
@@ -16,9 +17,10 @@ public class ConfigureFileUtil {
      * @param fileName fileName
      * @return String
      */
-    public String readTemplate(String fileName) throws BusinessException {
-        InputStream in = this.getClass().getResourceAsStream("../../../template/" + fileName);
-        return readTemplate(in);
+    @Throws(BusinessException::class)
+    fun readTemplate(fileName: String): String {
+        val input = javaClass.getResourceAsStream("../../../template/$fileName")
+        return readTemplate(input)
     }
 
     /**
@@ -28,31 +30,40 @@ public class ConfigureFileUtil {
      * @return String
      * @throws BusinessException BusinessException
      */
-    public String readTemplate(File file) throws BusinessException {
-        try (InputStream input = java.nio.file.Files.newInputStream(file.toPath())) {
-            return readTemplate(input);
-        } catch (IOException e) {
-            throw new BusinessException("读取模板文件失败: " + file, e);
+    @Throws(BusinessException::class)
+    fun readTemplate(file: File): String {
+        try {
+            Files.newInputStream(file.toPath()).use { input ->
+                return readTemplate(input)
+            }
+        } catch (e: IOException) {
+            throw BusinessException("读取模板文件失败: $file", e)
         }
     }
 
-    private String readTemplate(InputStream in) throws BusinessException {
-        if (in == null) {
-            throw new BusinessException("找不到模板文件");
+    @Throws(BusinessException::class)
+    private fun readTemplate(input: InputStream?): String {
+        if (input == null) {
+            throw BusinessException("找不到模板文件")
         }
-        StringBuilder tempBuilder = new StringBuilder();
-        try (InputStream input = in;
-             InputStreamReader isr = new InputStreamReader(input, StandardCharsets.UTF_8);
-             BufferedReader br = new BufferedReader(isr)) {
-            String lineTxt;
-            while ((lineTxt = br.readLine()) != null) {
-                tempBuilder.append(lineTxt);
-                tempBuilder.append("\r\n");
+        val tempBuilder = StringBuilder()
+        try {
+            input.use { stream ->
+                InputStreamReader(stream, StandardCharsets.UTF_8).use { isr ->
+                    BufferedReader(isr).use { br ->
+                        var lineTxt = br.readLine()
+                        while (lineTxt != null) {
+                            tempBuilder.append(lineTxt)
+                            tempBuilder.append("\r\n")
+                            lineTxt = br.readLine()
+                        }
+                    }
+                }
             }
-        } catch (IOException e) {
-            throw new BusinessException("读取模板内容失败", e);
+        } catch (e: IOException) {
+            throw BusinessException("读取模板内容失败", e)
         }
-        return tempBuilder.toString();
+        return tempBuilder.toString()
     }
 
     /**
@@ -61,24 +72,25 @@ public class ConfigureFileUtil {
      * @param file    file
      * @param content content
      */
-    public void outFile(File file, String content, String charset, boolean bomFlag)
-            throws BusinessException {
+    @Throws(BusinessException::class)
+    fun outFile(file: File, content: String, charset: String, bomFlag: Boolean) {
         try {
-            File parent = file.getParentFile();
+            val parent = file.parentFile
             if (parent != null && !parent.exists() && !parent.mkdirs()) {
-                throw new IOException("无法创建目录: " + parent.getPath());
+                throw IOException("无法创建目录: " + parent.path)
             }
-            try (var output = java.nio.file.Files.newOutputStream(file.toPath())) {
+            Files.newOutputStream(file.toPath()).use { output ->
                 if (bomFlag) {
-                    output.write(new byte[]{(byte) 0xEF, (byte) 0xBB, (byte) 0xBF});
+                    output.write(byteArrayOf(0xEF.toByte(), 0xBB.toByte(), 0xBF.toByte()))
                 }
-                OutputStreamWriter writer = new OutputStreamWriter(output, charset);
-                writer.write(content);
-                writer.flush();
+                val writer = OutputStreamWriter(output, charset)
+                writer.write(content)
+                writer.flush()
             }
-        } catch (IOException e) {
-            throw new BusinessException(
-                    "写入文件失败: " + file.getPath() + "\n" + e.getMessage(), e);
+        } catch (e: IOException) {
+            throw BusinessException(
+                "写入文件失败: " + file.path + "\n" + e.message, e
+            )
         }
     }
 }

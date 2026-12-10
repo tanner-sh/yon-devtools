@@ -1,86 +1,73 @@
-package com.tanner.ui;
+package com.tanner.ui
 
-import javax.swing.table.AbstractTableModel;
-import java.util.ArrayList;
-import java.util.List;
-import java.util.Set;
+import javax.swing.table.AbstractTableModel
 
 /**
  * A table model that replaces or updates rows with a single Swing model event.
  */
-public class BulkTableModel extends AbstractTableModel {
+open class BulkTableModel(
+    columnNames: Array<String>,
+    columnClasses: Array<Class<*>>,
+    editableColumns: Set<Int>
+) : AbstractTableModel() {
 
-    private final String[] columnNames;
-    private final Class<?>[] columnClasses;
-    private final Set<Integer> editableColumns;
-    private final List<Object[]> rows = new ArrayList<>();
+    private val columnNames: Array<String> = columnNames.clone()
+    private val columnClasses: Array<Class<*>> = columnClasses.clone()
+    private val editableColumns: Set<Int> = java.util.Set.copyOf(editableColumns)
+    private val rows: MutableList<Array<Any?>> = ArrayList()
 
-    public BulkTableModel(String[] columnNames, Class<?>[] columnClasses,
-                          Set<Integer> editableColumns) {
-        this.columnNames = columnNames.clone();
-        this.columnClasses = columnClasses.clone();
-        this.editableColumns = Set.copyOf(editableColumns);
+    override fun getRowCount(): Int {
+        return rows.size
     }
 
-    @Override
-    public int getRowCount() {
-        return rows.size();
+    override fun getColumnCount(): Int {
+        return columnNames.size
     }
 
-    @Override
-    public int getColumnCount() {
-        return columnNames.length;
+    override fun getColumnName(column: Int): String {
+        return columnNames[column]
     }
 
-    @Override
-    public String getColumnName(int column) {
-        return columnNames[column];
+    override fun getColumnClass(columnIndex: Int): Class<*> {
+        return columnClasses[columnIndex]
     }
 
-    @Override
-    public Class<?> getColumnClass(int columnIndex) {
-        return columnClasses[columnIndex];
+    override fun getValueAt(rowIndex: Int, columnIndex: Int): Any? {
+        return rows[rowIndex][columnIndex]
     }
 
-    @Override
-    public Object getValueAt(int rowIndex, int columnIndex) {
-        return rows.get(rowIndex)[columnIndex];
+    override fun setValueAt(value: Any?, row: Int, column: Int) {
+        rows[row][column] = value
+        fireTableCellUpdated(row, column)
     }
 
-    @Override
-    public void setValueAt(Object value, int row, int column) {
-        rows.get(row)[column] = value;
-        fireTableCellUpdated(row, column);
+    override fun isCellEditable(row: Int, column: Int): Boolean {
+        return editableColumns.contains(column)
     }
 
-    @Override
-    public boolean isCellEditable(int row, int column) {
-        return editableColumns.contains(column);
-    }
-
-    public void replaceRows(List<Object[]> rows) {
-        this.rows.clear();
-        for (Object[] row : rows) {
-            this.rows.add(row.clone());
+    fun replaceRows(rows: List<Array<Any?>>) {
+        this.rows.clear()
+        for (row in rows) {
+            this.rows.add(row.clone())
         }
-        fireTableDataChanged();
+        fireTableDataChanged()
     }
 
-    public void clearRows() {
+    fun clearRows() {
         if (rows.isEmpty()) {
-            return;
+            return
         }
-        rows.clear();
-        fireTableDataChanged();
+        rows.clear()
+        fireTableDataChanged()
     }
 
-    public void setBooleanColumn(int column, boolean selected) {
+    fun setBooleanColumn(column: Int, selected: Boolean) {
         if (rows.isEmpty()) {
-            return;
+            return
         }
-        for (Object[] row : rows) {
-            row[column] = selected;
+        for (row in rows) {
+            row[column] = selected
         }
-        fireTableRowsUpdated(0, getRowCount() - 1);
+        fireTableRowsUpdated(0, rowCount - 1)
     }
 }

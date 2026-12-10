@@ -1,18 +1,18 @@
-package com.tanner.base;
+package com.tanner.base
 
-import com.intellij.openapi.util.text.StringUtil;
-import com.tanner.devconfig.util.AESEncode;
-import com.tanner.devconfig.util.Encode;
+import com.intellij.openapi.util.text.StringUtil
+import com.tanner.devconfig.util.AESEncode
+import com.tanner.devconfig.util.Encode
+import java.io.File
+import java.io.FileInputStream
+import java.io.IOException
+import java.util.Locale
+import java.util.Properties
+import java.util.regex.Pattern
 
-import java.io.File;
-import java.io.FileInputStream;
-import java.io.IOException;
-import java.util.Properties;
-import java.util.regex.Pattern;
+object UapUtil {
 
-public final class UapUtil {
-
-    private static final Encode encode = new Encode();
+    private val encode = Encode()
 
     /**
      * 根据home获取home版本
@@ -20,37 +20,38 @@ public final class UapUtil {
      * @param ncHomePath ncHomePath
      * @return String
      */
-    public static String getUapVersion(String ncHomePath) {
-        String ncscriptPath = ncHomePath + File.separator + "ncscript";
-        File versionFile = new File(ncscriptPath, "uapServer" + File.separator + "setup.ini");
+    @JvmStatic
+    fun getUapVersion(ncHomePath: String?): String? {
+        val ncscriptPath = ncHomePath + File.separator + "ncscript"
+        var versionFile = File(ncscriptPath, "uapServer" + File.separator + "setup.ini")
         if (!versionFile.exists()) {
-            versionFile = new File(ncscriptPath, "uap" + File.separator + "setup.ini");
+            versionFile = File(ncscriptPath, "uap" + File.separator + "setup.ini")
             if (!versionFile.exists()) {
-                return "unknown";
+                return "unknown"
             }
         }
-        Properties properties = new Properties();
+        val properties = Properties()
         // 读
-        try (FileInputStream fis = new FileInputStream(versionFile)) {
-            properties.load(fis);
-        } catch (IOException e) {
-            return null;
+        try {
+            FileInputStream(versionFile).use { fis -> properties.load(fis) }
+        } catch (e: IOException) {
+            return null
         }
-        String version = (String) properties.get("version");
-        if (StringUtil.isEmptyOrSpaces(version)) {
-            return "unknown";
+        val rawVersion = properties["version"] as String?
+        if (rawVersion == null || StringUtil.isEmptyOrSpaces(rawVersion)) {
+            return "unknown"
         }
-        version = version.replaceAll("\\s+", "").toLowerCase();
-        version = version.replaceAll("\\.", "");
+        var version = rawVersion.replace(Regex("\\s+"), "").lowercase(Locale.getDefault())
+        version = version.replace(Regex("\\."), "")
         if (Pattern.matches("[0-9].*", version)) {
-            return "nc" + version.substring(0, 2);
+            return "nc" + version.substring(0, 2)
         } else if (version.startsWith("nccloud")) {
-            if (version.length() >= 13) {
-                version = version.substring(0, 7) + version.substring(9, 13);
+            if (version.length >= 13) {
+                version = version.substring(0, 7) + version.substring(9, 13)
             }
-            return version.replace("nccloud", "ncc");
+            return version.replace("nccloud", "ncc")
         }
-        return version;
+        return version
     }
 
     /**
@@ -60,12 +61,13 @@ public final class UapUtil {
      * @param text     text
      * @return String
      */
-    public static String decodeDbPwd(String text, String homePath) {
-        File propFile = new File(homePath, "/ierp/bin/key.properties");
-        if (propFile.exists()) {
-            return AESEncode.decrypt(text, homePath);
+    @JvmStatic
+    fun decodeDbPwd(text: String?, homePath: String?): String? {
+        val propFile = File(homePath, "/ierp/bin/key.properties")
+        return if (propFile.exists()) {
+            AESEncode.decrypt(text, homePath)
         } else {
-            return encode.decode(text);
+            encode.decode(text)
         }
     }
 
@@ -76,14 +78,13 @@ public final class UapUtil {
      * @param text     text
      * @return String
      */
-    public static String encodeDbPwd(String text, String homePath) {
-        File propFile = new File(homePath, "/ierp/bin/key.properties");
-        if (propFile.exists()) {
-            return AESEncode.encrypt(text, homePath);
+    @JvmStatic
+    fun encodeDbPwd(text: String?, homePath: String?): String? {
+        val propFile = File(homePath, "/ierp/bin/key.properties")
+        return if (propFile.exists()) {
+            AESEncode.encrypt(text, homePath)
         } else {
-            return encode.encode(text);
+            encode.encode(text)
         }
     }
-
 }
-

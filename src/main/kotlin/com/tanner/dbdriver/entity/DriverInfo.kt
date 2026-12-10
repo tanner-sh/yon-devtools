@@ -1,68 +1,20 @@
-package com.tanner.dbdriver.entity;
+package com.tanner.dbdriver.entity
 
-public class DriverInfo {
+class DriverInfo {
 
-    private String driverType;
+    var driverType: String? = null
 
-    private String driverLib;
+    var driverLib: String? = null
 
-    private String driverClass;
+    var driverClass: String? = null
 
-    private String driverUrl;
+    var driverUrl: String? = null
 
-    private Integer maxCon;
+    var maxCon: Int? = null
 
-    private Integer minCon;
+    var minCon: Int? = null
 
-    public String getDriverClass() {
-        return this.driverClass;
-    }
-
-    public void setDriverClass(String driverClass) {
-        this.driverClass = driverClass;
-    }
-
-    public String getDriverLib() {
-        return this.driverLib;
-    }
-
-    public void setDriverLib(String driverLib) {
-        this.driverLib = driverLib;
-    }
-
-    public String getDriverType() {
-        return this.driverType;
-    }
-
-    public void setDriverType(String driverType) {
-        this.driverType = driverType;
-    }
-
-    public String getDriverUrl() {
-        return this.driverUrl;
-    }
-
-    public void setDriverUrl(String driverUrl) {
-        this.driverUrl = driverUrl;
-    }
-
-    public Integer getMaxCon() {
-        return this.maxCon;
-    }
-
-    public void setMaxCon(Integer maxCon) {
-        this.maxCon = maxCon;
-    }
-
-    public Integer getMinCon() {
-        return this.minCon;
-    }
-
-    public void setMinCon(Integer minCon) {
-        this.minCon = minCon;
-    }
-
-    public String toString() {
-        return getDriverType();
+    override fun toString(): String {
+        return driverType.orEmpty()
     }
 }

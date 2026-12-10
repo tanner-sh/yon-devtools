@@ -1,97 +1,84 @@
-package com.tanner.abs;
+package com.tanner.abs
 
-import com.intellij.openapi.actionSystem.ActionUpdateThread;
-import com.intellij.openapi.actionSystem.AnAction;
-import com.intellij.openapi.actionSystem.AnActionEvent;
-import com.intellij.openapi.actionSystem.CommonDataKeys;
-import com.intellij.openapi.actionSystem.LangDataKeys;
-import com.intellij.openapi.module.Module;
-import com.intellij.openapi.module.ModuleUtil;
-import com.intellij.openapi.project.DumbAware;
-import com.intellij.openapi.project.Project;
-import com.intellij.openapi.vfs.VirtualFile;
-import com.tanner.base.ModuleRootUtil;
-import org.jetbrains.annotations.NotNull;
+import com.intellij.openapi.actionSystem.ActionUpdateThread
+import com.intellij.openapi.actionSystem.AnAction
+import com.intellij.openapi.actionSystem.AnActionEvent
+import com.intellij.openapi.actionSystem.CommonDataKeys
+import com.intellij.openapi.actionSystem.LangDataKeys
+import com.intellij.openapi.module.Module
+import com.intellij.openapi.module.ModuleUtil
+import com.intellij.openapi.project.DumbAware
+import com.intellij.openapi.vfs.VirtualFile
+import com.tanner.base.ModuleRootUtil
 
 /**
  * IDEA Action 抽象基类（默认后台线程 BGT 更新状态，全部基于内存 VFS 检查，支持索引期 DumbAware）
  */
-public abstract class AbstractAnAction extends AnAction implements DumbAware {
+abstract class AbstractAnAction : AnAction(), DumbAware {
 
-    @Override
-    public @NotNull ActionUpdateThread getActionUpdateThread() {
-        return ActionUpdateThread.BGT;
+    override fun getActionUpdateThread(): ActionUpdateThread {
+        return ActionUpdateThread.BGT
     }
 
-    @Override
-    public void actionPerformed(@NotNull AnActionEvent anActionEvent) {
-        doAction(anActionEvent);
+    override fun actionPerformed(anActionEvent: AnActionEvent) {
+        doAction(anActionEvent)
     }
 
-    public abstract void doAction(AnActionEvent event);
+    abstract fun doAction(event: AnActionEvent)
 
-    public VirtualFile getSelectFile(AnActionEvent event) {
-        return event.getData(CommonDataKeys.VIRTUAL_FILE);
+    fun getSelectFile(event: AnActionEvent): VirtualFile? {
+        return event.getData(CommonDataKeys.VIRTUAL_FILE)
     }
 
-    public VirtualFile[] getSelectFileArr(AnActionEvent event) {
-        return event.getData(CommonDataKeys.VIRTUAL_FILE_ARRAY);
+    fun getSelectFileArr(event: AnActionEvent): Array<VirtualFile>? {
+        return event.getData(CommonDataKeys.VIRTUAL_FILE_ARRAY)
     }
 
     /**
      * 是否 UAP/NC 模块根目录（纯 VFS 判断，零磁盘阻塞 I/O）
      */
-    public boolean isUapMoudle(@NotNull AnActionEvent event) {
-        VirtualFile selectFile = getSelectFile(event);
-        if (selectFile == null || !selectFile.isDirectory()) {
-            return false;
+    fun isUapMoudle(event: AnActionEvent): Boolean {
+        val selectFile = getSelectFile(event)
+        if (selectFile == null || !selectFile.isDirectory) {
+            return false
         }
-        Project project = event.getProject();
-        if (project == null || project.isDisposed()) {
-            return false;
+        val project = event.project
+        if (project == null || project.isDisposed) {
+            return false
         }
-        Module module = ModuleUtil.findModuleForFile(selectFile, project);
-        if (module == null) {
-            return false;
-        }
-        return module.getName().equals(selectFile.getName())
-                && selectFile.findFileByRelativePath("META-INF/module.xml") != null;
+        val module = ModuleUtil.findModuleForFile(selectFile, project) ?: return false
+        return module.name == selectFile.name
+                && selectFile.findFileByRelativePath("META-INF/module.xml") != null
     }
 
-    public boolean isModuleChild(VirtualFile file, AnActionEvent event) {
+    fun isModuleChild(file: VirtualFile?, event: AnActionEvent): Boolean {
         if (file == null) {
-            return false;
+            return false
         }
-        Project project = event.getProject();
-        if (project == null || project.isDisposed()) {
-            return false;
+        val project = event.project
+        if (project == null || project.isDisposed) {
+            return false
         }
-        Module module = ModuleUtil.findModuleForFile(file, project);
-        if (module == null) {
-            return false;
-        }
-        VirtualFile moduleRoot = ModuleRootUtil.findPrimaryContentRoot(module);
+        val module = ModuleUtil.findModuleForFile(file, project) ?: return false
+        val moduleRoot = ModuleRootUtil.findPrimaryContentRoot(module)
         return moduleRoot != null
-                && moduleRoot.findFileByRelativePath("META-INF/module.xml") != null;
+                && moduleRoot.findFileByRelativePath("META-INF/module.xml") != null
     }
 
-    public boolean isMavenModuleChild(VirtualFile file, AnActionEvent event) {
+    fun isMavenModuleChild(file: VirtualFile?, event: AnActionEvent): Boolean {
         if (file == null) {
-            return false;
+            return false
         }
-        Project project = event.getProject();
-        if (project == null || project.isDisposed()) {
-            return false;
+        val project = event.project
+        if (project == null || project.isDisposed) {
+            return false
         }
-        Module module = ModuleUtil.findModuleForFile(file, project);
-        if (module == null) {
-            return false;
-        }
-        VirtualFile moduleRoot = ModuleRootUtil.findPrimaryContentRoot(module);
-        return moduleRoot != null && moduleRoot.findChild("pom.xml") != null;
+        val module = ModuleUtil.findModuleForFile(file, project) ?: return false
+        val moduleRoot = ModuleRootUtil.findPrimaryContentRoot(module)
+        return moduleRoot != null && moduleRoot.findChild("pom.xml") != null
     }
 
-    public Module getSelectModule(AnActionEvent event) {
-        return event.getData(LangDataKeys.MODULE);
+    fun getSelectModule(event: AnActionEvent): Module? {
+        return event.getData(LangDataKeys.MODULE)
     }
 }

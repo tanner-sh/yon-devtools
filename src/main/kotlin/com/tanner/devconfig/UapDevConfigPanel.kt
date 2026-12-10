@@ -434,7 +434,7 @@ class UapDevConfigPanel(
 
         if (environment != null) {
             environment.uapHomePath = homePath
-            environment.uapVersion = UapUtil.getUapVersion(homePath)
+            environment.uapVersion = UapUtil.getUapVersion(homePath).orEmpty()
         }
 
         if (homeChanged && !isLibSynced) {
