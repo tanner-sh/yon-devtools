@@ -16,7 +16,8 @@
   - `./gradlew runIde` launches a sandbox IntelliJ instance with the plugin.
   - `./gradlew verifyPlugin` runs IntelliJ plugin verification checks.
 - If needed once on a fresh clone: `chmod +x gradlew`.
-- Requirements: JDK 17 and IntelliJ Platform `2022.2` (see `build.gradle.kts`).
+- Requirements: JDK 21, the Gradle Wrapper, and IntelliJ Platform `2024.2.4` for development. The plugin's minimum supported IDE version is IntelliJ IDEA `2024.2`.
+- GitHub Actions runs a clean build with unit tests and `verifyPlugin` on pull requests and pushes to `main`.
 
 ## Coding Style & Naming Conventions
 - Follow standard Java conventions with 4-space indentation and UTF-8 source files.

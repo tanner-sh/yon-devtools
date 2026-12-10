@@ -34,6 +34,8 @@
 
 - JDK 21
 - Gradle 9.6.1（请使用仓库内的 Gradle Wrapper）
+- 本地验证：`./gradlew clean build verifyPlugin`
+- GitHub Actions 在 PR 和 `main` 分支推送时打包、运行测试并检查 IntelliJ IDEA 兼容性
 
 ## TODO
 
