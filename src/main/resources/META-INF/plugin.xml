@@ -240,21 +240,21 @@
             <reference id="dev.langsearch"/>
         </group>
 
-        <group description="UAP 开发辅助菜单"
+        <group description="Yon DevTools 开发辅助菜单"
                icon="/img/logo.svg"
                id="dev.project.popup"
                popup="true"
-               text="UAP Dev">
+               text="Yon DevTools">
             <add-to-group anchor="last" group-id="ProjectViewPopupMenu"/>
             <reference id="dev.classic.project.group"/>
             <reference id="dev.bip.group"/>
         </group>
 
-        <group description="UAP 开发工具与环境配置"
+        <group description="Yon DevTools 开发工具与环境配置"
                icon="/img/logo.svg"
                id="dev.group"
                popup="true"
-               text="UAP Dev">
+               text="Yon DevTools">
             <add-to-group anchor="first" group-id="ToolbarRunGroup"/>
             <add-to-group anchor="last" group-id="ToolsMenu"/>
             <reference id="dev.classic.group"/>
@@ -265,9 +265,10 @@
     <change-notes><![CDATA[
       <h3>2.0.0-SNAPSHOT</h3>
       <ul>
+          <li>产品正式升级更名为 <b>Yon DevTools</b>，统一覆盖传统 UAP / NC6x / NCC 与 YonBIP 旗舰版双栈研发场景。</li>
           <li>Java 基线升级到 21，最低支持 IntelliJ IDEA 2024.2。</li>
           <li>基于 Kotlin UI DSL v2 全面重构插件 UI，移除旧版 Swing .form 与原生文件选择器，对齐 IDEA 原生交互规范。</li>
-          <li>集成配置接入 IDE Settings (Tools -> UAP Dev)，整合底部 UAP Dev 多标签工具窗口（日志监控 + 多语编辑器直跳检索），并将 Action 搜索接入 Search Everywhere。</li>
+          <li>集成配置接入 IDE Settings (Tools -> Yon DevTools)，整合底部 Yon DevTools 多标签工具窗口（日志监控 + 多语编辑器直跳检索），并将 Action 搜索接入 Search Everywhere。</li>
           <li>升级构建体系、PDF、数据库与配置解析依赖，全面适配浅色/暗色主题图标与非阻塞气泡通知。</li>
           <li>新增 YonBIP 旗舰版全流程原生支持（零全局环境污染、零外部 SDK 提取）：项目级 Maven/npm 依赖托管、本地 YMS 微服务部署与 Debug、独立 Chrome CDP 自动注入 RDBGA 联调、平台脚本下载抽取及 YPR 安装盘/QP 补丁构建中心。</li>
       </ul>
@@ -275,12 +276,15 @@
     </change-notes>
 
     <description><![CDATA[
-      UAP-DEV is an IntelliJ IDEA plugin for UAP, NC6x, NCC, and YonBIP Flagship Edition development.<br>
-      一款面向 UAP、NC6x、NCC 及 YonBIP 旗舰版开发场景的 IntelliJ IDEA 插件。<br>
+      <b>Yon DevTools</b> (formerly uap-dev) is an IntelliJ IDEA plugin for UAP, NC65, NC6x, NCC, and YonBIP Flagship Edition development.<br>
+      一款面向 UAP、NC65、NC6x、NCC 及 YonBIP 旗舰版开发场景的 IntelliJ IDEA 效率插件。<br>
       提供模块与组件创建、开发环境配置、补丁与脚本导出、数据字典生成、
       多语检索、运行配置、日志查看，以及旗舰版前后端依赖托管、本地 YMS 微服务联调调试、平台脚本下载和 YPR 制盘/补丁构建等核心能力。<br>
       <p>
-        支持在项目级别保存 NC Home 与数据源设置，帮助开发者减少重复配置和手工文件操作。
+        支持在项目级别保存 NC Home、数据源及 YonBIP 旗舰版联调设置，帮助开发者减少重复配置和手工文件操作。
+      </p>
+      <p>
+        <i>注：本插件为第三方开源社区开发辅助工具，非用友官方出品。（Note: Independent community-driven developer tool, not an official Yonyou product.）</i>
       </p>
     ]]></description>
 
@@ -288,7 +292,7 @@
         <projectConfigurable
                 id="com.tanner.devconfig.configurable"
                 parentId="tools"
-                displayName="UAP Dev"
+                displayName="Yon DevTools"
                 instance="com.tanner.devconfig.UapDevConfigurable"/>
         <projectConfigurable
                 id="com.tanner.bip.config.configurable"
@@ -298,22 +302,22 @@
         <searchEverywhereContributor
                 implementation="com.tanner.actionsearch.UapActionSearchEverywhereContributor$Factory"/>
         <toolWindow
-                id="UAP Dev"
+                id="Yon DevTools"
                 factoryClass="com.tanner.logwatcher.LogWatcherToolWindowFactory"
                 anchor="bottom"
                 icon="/img/log.svg"/>
         <moduleType id="NCCMODULE" implementationClass="com.tanner.module.UapModuleType"/>
         <projectService serviceImplementation="com.tanner.base.UapProjectEnvironment"/>
         <projectService serviceImplementation="com.tanner.bip.config.BipProjectSettings"/>
-        <notificationGroup id="Task Notification Group" displayType="BALLOON"/>
+        <notificationGroup id="Yon DevTools" displayType="BALLOON"/>
     </extensions>
 
-    <id>uap-dev-2022</id>
+    <id>com.tanner.yon-devtools</id>
     <idea-version since-build="242"/>
     <depends>com.intellij.modules.platform</depends>
     <depends>com.intellij.java</depends>
-    <depends optional="true" config-file="uap-dev-maven.xml">org.jetbrains.idea.maven</depends>
-    <name>uap-dev</name>
+    <depends optional="true" config-file="yon-devtools-maven.xml">org.jetbrains.idea.maven</depends>
+    <name>Yon DevTools</name>
     <vendor email="bianhuakai1994@gmail.com" url="https://tanner-sh.github.io/home/">tanner</vendor>
     <version>2.0.0-SNAPSHOT</version>
 </idea-plugin>

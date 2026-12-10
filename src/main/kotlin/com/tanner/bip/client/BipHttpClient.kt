@@ -189,7 +189,7 @@ object BipHttpClient {
         val ak = settings.state.accessKey.trim()
         val sk = BipCredentialStore.getAccessSecret(project).trim()
         if (ak.isEmpty() || sk.isEmpty()) {
-            throw BusinessException("请先在「Tools -> UAP Dev -> YonBIP 旗舰版」中配置 AccessKey 与 AccessSecret")
+            throw BusinessException("请先在「Tools -> Yon DevTools -> YonBIP 旗舰版」中配置 AccessKey 与 AccessSecret")
         }
         return ak to sk
     }

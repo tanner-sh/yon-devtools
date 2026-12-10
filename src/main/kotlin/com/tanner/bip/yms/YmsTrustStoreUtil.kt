@@ -40,7 +40,7 @@ object YmsTrustStoreUtil {
         ).firstOrNull { it.isRegularFile() }
             ?: throw BusinessException("在 JDK 目录 ($jdkHome) 下未找到标准 lib/security/cacerts 文件")
 
-        val tempFile = Files.createTempFile("uap-dev-yms-cacerts-", ".jks")
+        val tempFile = Files.createTempFile("yon-devtools-yms-cacerts-", ".jks")
         try {
             Files.copy(sourceCacerts, tempFile, StandardCopyOption.REPLACE_EXISTING)
             val passwordChars = DEFAULT_TRUSTSTORE_PASSWORD.toCharArray()

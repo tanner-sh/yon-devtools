@@ -123,6 +123,7 @@ class StartBipFrontendDevAction : AnAction() {
         private val DEV_SCRIPT_PRIORITY = listOf("dev", "start", "serve", "debug", "watch")
         private val MDF_DEV_SCRIPT_PRIORITY = listOf("debug", "dev", "start", "serve", "watch")
 
+        @JvmName("pickDefaultDevScript")
         @JvmOverloads
         internal fun pickDefaultDevScript(
             scripts: Set<String>,

@@ -77,7 +77,7 @@ object ChromeCdpLauncher {
         val bipSettings = BipProjectSettings.getInstance(project)
         val workbenchOrigin = bipSettings.effectiveWorkbenchOrigin(project)
         if (workbenchOrigin.isBlank()) {
-            throw BusinessException("请先在「Tools -> UAP Dev -> YonBIP 旗舰版」中配置旗舰版工作台地址")
+            throw BusinessException("请先在「Tools -> Yon DevTools -> YonBIP 旗舰版」中配置旗舰版工作台地址")
         }
         val targetUrl = targetUrlOverride?.trim()?.takeIf { it.isNotEmpty() } ?: workbenchOrigin
         val resolvedRdbga = RdbgaCodec.resolveForProject(project)
@@ -568,7 +568,7 @@ object ChromeCdpLauncher {
                 return candidate
             }
         }
-        throw BusinessException("未在系统中检测到 Google Chrome，请在「Tools -> UAP Dev -> YonBIP 旗舰版」中指定 Chrome 可执行文件路径")
+        throw BusinessException("未在系统中检测到 Google Chrome，请在「Tools -> Yon DevTools -> YonBIP 旗舰版」中指定 Chrome 可执行文件路径")
     }
 
     @JvmStatic
@@ -580,7 +580,7 @@ object ChromeCdpLauncher {
             .digest(keySource.toByteArray(StandardCharsets.UTF_8))
             .take(4)
             .joinToString("") { "%02x".format(it) }
-        return Paths.get(userHome, ".uap-dev", "chrome", "$safeProjName-$digest")
+        return Paths.get(userHome, ".yon-devtools", "chrome", "$safeProjName-$digest")
     }
 
     internal fun isIpLiteralOrLocalhost(host: String): Boolean {

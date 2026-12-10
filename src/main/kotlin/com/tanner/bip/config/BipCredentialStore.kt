@@ -8,7 +8,7 @@ import com.intellij.openapi.project.Project
 
 object BipCredentialStore {
 
-    private const val SUBSYSTEM = "uap-dev.yonbip"
+    private const val SUBSYSTEM = "yon-devtools.yonbip"
 
     @JvmStatic
     fun getAccessSecret(project: Project): String {

@@ -292,7 +292,7 @@ object BipFrontendDepsService {
         }
 
         throw BusinessException(
-            "未在系统中找到 $toolName。若使用自定义路径安装 Node.js，可在「Tools -> UAP Dev -> YonBIP 旗舰版 -> 高级配置 -> Node.js 目录」中指定。"
+            "未在系统中找到 $toolName。若使用自定义路径安装 Node.js，可在「Tools -> Yon DevTools -> YonBIP 旗舰版 -> 高级配置 -> Node.js 目录」中指定。"
         )
     }
 

@@ -157,7 +157,7 @@ public class BipFrontendDepsServiceTest {
         Assert.assertFalse(mdf.getScripts().contains("_debug-s_"));
         Assert.assertEquals(
                 "debug",
-                StartBipFrontendDevAction.Companion.pickDefaultDevScript$uap_dev(mdf.getScripts(), mdf.getFramework())
+                StartBipFrontendDevAction.Companion.pickDefaultDevScript(mdf.getScripts(), mdf.getFramework())
         );
 
         BipFrontendProjectScanner.FeProjectInfo ynf = projects.stream()

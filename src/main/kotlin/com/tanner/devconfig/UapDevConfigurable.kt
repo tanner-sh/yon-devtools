@@ -13,7 +13,7 @@ class UapDevConfigurable(private val project: Project) : SearchableConfigurable 
 
     companion object {
         const val CONFIGURABLE_ID: String = "com.tanner.devconfig.configurable"
-        const val DISPLAY_NAME: String = "UAP Dev"
+        const val DISPLAY_NAME: String = "Yon DevTools"
     }
 
     private var configPanel: UapDevConfigPanel? = null

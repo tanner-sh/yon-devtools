@@ -48,7 +48,7 @@ object YmsConfigSyncService {
         val state = settings.state
         val ymsCloudOrigin = settings.effectiveYmsCloudOrigin(project)
         if (ymsCloudOrigin.isBlank()) {
-            throw BusinessException("请先在「Tools -> UAP Dev -> YonBIP 旗舰版」中配置工作台或 YMSCloud 地址")
+            throw BusinessException("请先在「Tools -> Yon DevTools -> YonBIP 旗舰版」中配置工作台或 YMSCloud 地址")
         }
 
         val configDir = ymsHome.resolve("config")

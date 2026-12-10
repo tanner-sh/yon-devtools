@@ -19,7 +19,7 @@ public class ChromeCdpProtocolTest {
 
     @Test
     public void buildsOfficialIsolatedChromeArguments() {
-        Path profileDir = Paths.get("/tmp/uap-dev-chrome-test");
+        Path profileDir = Paths.get("/tmp/yon-devtools-chrome-test");
         List<String> args = ChromeCdpLauncher.buildChromeArguments(9225, profileDir, "about:blank");
 
         assertTrue(args.contains("--remote-debugging-port=9225"));

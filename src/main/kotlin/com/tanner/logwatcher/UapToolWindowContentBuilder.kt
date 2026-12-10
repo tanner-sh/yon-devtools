@@ -37,7 +37,7 @@ import javax.swing.Timer
 
 object UapToolWindowContentBuilder {
 
-    const val TOOL_WINDOW_ID: String = "UAP Dev"
+    const val TOOL_WINDOW_ID: String = "Yon DevTools"
     const val TAB_LOG_WATCHER: String = "日志监控"
     const val TAB_LANG_SEARCH: String = "多语检索"
     private val LANG_PANEL_KEY: Key<LangSearchPanel> = Key.create("uap.dev.lang.search.panel")

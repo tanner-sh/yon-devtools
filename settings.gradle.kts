@@ -1,1 +1,1 @@
-rootProject.name = "uap-dev"
+rootProject.name = "yon-devtools"

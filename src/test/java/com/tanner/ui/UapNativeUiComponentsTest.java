@@ -83,7 +83,7 @@ public class UapNativeUiComponentsTest extends BasePlatformTestCase {
 
         UapDevConfigurable configurable = new UapDevConfigurable(getProject());
         try {
-            assertEquals("UAP Dev", configurable.getDisplayName());
+            assertEquals("Yon DevTools", configurable.getDisplayName());
             JComponent component = configurable.createComponent();
             assertNotNull(component);
             assertFalse(configurable.isModified());

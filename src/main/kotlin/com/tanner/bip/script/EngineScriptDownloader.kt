@@ -88,7 +88,7 @@ object EngineScriptDownloader {
         settings.hydrateFromVsCodeIfMissing(project)
         val origin = settings.effectiveWorkbenchOrigin(project)
         if (origin.isBlank()) {
-            throw BusinessException("请先在「Tools -> UAP Dev -> YonBIP 旗舰版」中配置旗舰版工作台地址")
+            throw BusinessException("请先在「Tools -> Yon DevTools -> YonBIP 旗舰版」中配置旗舰版工作台地址")
         }
         val url = buildDownloadUrl(origin, projectCode)
 

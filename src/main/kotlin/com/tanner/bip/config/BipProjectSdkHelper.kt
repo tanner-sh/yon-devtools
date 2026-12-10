@@ -92,6 +92,7 @@ object BipProjectSdkHelper {
         return false
     }
 
+    @JvmName("pomRequiresJdk17Plus")
     internal fun pomRequiresJdk17Plus(pomContent: String): Boolean {
         ECO_PARENT_VER_REGEX.find(pomContent)?.groupValues?.getOrNull(1)?.toIntOrNull()?.let { major ->
             if (major >= 5) return true
@@ -261,6 +262,7 @@ object BipProjectSdkHelper {
         return targetSdk!!
     }
 
+    @JvmName("pickPreferredJdk17Plus")
     internal fun pickPreferredJdk17Plus(candidates: List<Pair<Path, Int>>): Pair<Path, Int>? {
         if (candidates.isEmpty()) return null
         return candidates.sortedWith(
@@ -270,6 +272,7 @@ object BipProjectSdkHelper {
         ).first()
     }
 
+    @JvmName("readJdkFeatureFromReleaseFile")
     internal fun readJdkFeatureFromReleaseFile(jdkHome: Path): Int? {
         val releaseFile = jdkHome.resolve("release")
         if (!releaseFile.isRegularFile()) return null
@@ -283,6 +286,7 @@ object BipProjectSdkHelper {
         }
     }
 
+    @JvmName("parseJavaFeatureVersion")
     internal fun parseJavaFeatureVersion(rawVersion: String): Int? {
         if (rawVersion.isBlank()) return null
         val parts = rawVersion.split('.', '_', '-', '+').filter { it.isNotBlank() }
