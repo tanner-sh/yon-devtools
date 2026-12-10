@@ -84,6 +84,11 @@ class BipConfigPanel(private val project: Project) : Disposable {
     val npmRegistryField = JBTextField().apply {
         emptyText.text = BipProjectSettings.DEFAULT_NPM_REGISTRY_URL
     }
+    val nodeDirBrowseField = UapUiComponents.createDirectoryBrowseField(
+        project = project,
+        chooserTitle = "选择 Node.js / npm 所在目录",
+        emptyText = "选填，留空自动探测 fnm / nvm / volta / mise / Homebrew 安装的 Node.js"
+    )
     val chromePathBrowseField = UapUiComponents.createFileBrowseField(
         project = project,
         chooserTitle = "选择 Google Chrome 可执行文件",
@@ -167,6 +172,9 @@ class BipConfigPanel(private val project: Project) : Disposable {
                 row("前端 npm 私服源：") {
                     cell(npmRegistryField).align(AlignX.FILL)
                 }
+                row("Node.js 目录：") {
+                    cell(nodeDirBrowseField).align(AlignX.FILL)
+                }
                 row("YPR 平台地址：") {
                     cell(yprUrlField).align(AlignX.FILL)
                 }
@@ -228,6 +236,7 @@ class BipConfigPanel(private val project: Project) : Disposable {
         mavenRepoUserField,
         mavenRepoPassField,
         npmRegistryField,
+        nodeDirBrowseField.textField,
         chromePathBrowseField.textField,
         yprCtlVersionField,
         yprCtlCustomJarField.textField,
@@ -311,6 +320,7 @@ class BipConfigPanel(private val project: Project) : Disposable {
         settings.externalRdbgaEntries = externalRdbgaField.text.trim()
         settings.mavenRepoDomain = mavenRepoDomainField.text.trim().ifBlank { BipProjectSettings.DEFAULT_MAVEN_REPO_DOMAIN }
         settings.npmRegistryUrl = npmRegistryField.text.trim().ifBlank { BipProjectSettings.DEFAULT_NPM_REGISTRY_URL }
+        settings.nodeBinDirectoryPath = nodeDirBrowseField.text.trim()
         settings.chromeExecutablePath = chromePathBrowseField.text.trim()
         settings.yprCtlVersion = yprCtlVersionField.text.trim().ifBlank { BipProjectSettings.DEFAULT_YPR_CTL_VERSION }
         settings.yprCtlCustomJarPath = yprCtlCustomJarField.text.trim()
@@ -357,6 +367,7 @@ class BipConfigPanel(private val project: Project) : Disposable {
             mavenRepoUserField.text = repoCreds?.first.orEmpty()
             mavenRepoPassField.text = repoCreds?.second.orEmpty()
             npmRegistryField.text = s.npmRegistryUrl.ifBlank { BipProjectSettings.DEFAULT_NPM_REGISTRY_URL }
+            nodeDirBrowseField.text = s.nodeBinDirectoryPath
             chromePathBrowseField.text = s.chromeExecutablePath
             yprCtlVersionField.text = s.yprCtlVersion.ifBlank { BipProjectSettings.DEFAULT_YPR_CTL_VERSION }
             yprCtlCustomJarField.text = s.yprCtlCustomJarPath

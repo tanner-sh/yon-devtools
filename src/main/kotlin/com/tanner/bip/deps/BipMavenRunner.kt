@@ -5,6 +5,7 @@ import com.intellij.openapi.application.PathManager
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.roots.ProjectRootManager
 import com.intellij.openapi.util.SystemInfo
+import com.intellij.util.EnvironmentUtil
 import com.tanner.base.BusinessException
 import java.io.File
 import java.nio.file.Files
@@ -89,28 +90,37 @@ object BipMavenRunner {
             if (bin.isRegularFile()) return bin
         }
 
-        // 2. IDEA bundled maven3 inside plugins/maven/lib/maven3
+        // 2. IDEA bundled maven3 inside plugins/maven or plugins/maven-plugin (IDEA 2025.3+/2026.x)
         runCatching {
             val pluginsDir = Paths.get(PathManager.getPluginsPath())
             val bundledPluginDir = Paths.get(PathManager.getPreInstalledPluginsPath())
             for (root in listOf(bundledPluginDir, pluginsDir)) {
-                val candidate = root.resolve("maven").resolve("lib").resolve("maven3").resolve("bin").resolve(exeName)
-                if (candidate.isRegularFile()) return candidate
+                for (pluginFolder in listOf("maven", "maven-plugin")) {
+                    val candidate = root.resolve(pluginFolder).resolve("lib").resolve("maven3").resolve("bin").resolve(exeName)
+                    if (candidate.isRegularFile()) return candidate
+                }
             }
         }
 
-        // 3. MAVEN_HOME / M2_HOME / common Unix paths / system PATH
+        // 3. MAVEN_HOME / M2_HOME / SDKMAN / common Unix paths / IDEA login PATH / system PATH
         for (envKey in listOf("MAVEN_HOME", "M2_HOME")) {
-            val envHome = System.getenv(envKey)?.trim().orEmpty()
+            val envHome = (EnvironmentUtil.getValue(envKey) ?: System.getenv(envKey))?.trim().orEmpty()
             if (envHome.isNotEmpty()) {
                 val candidate = Paths.get(envHome, "bin", exeName)
                 if (candidate.isRegularFile()) return candidate
             }
         }
 
+        val userHome = System.getProperty("user.home").orEmpty()
         val pathDirs = buildList {
+            EnvironmentUtil.getValue("PATH")?.split(File.pathSeparator)?.filter { it.isNotBlank() }?.let { addAll(it) }
             System.getenv("PATH")?.split(File.pathSeparator)?.filter { it.isNotBlank() }?.let { addAll(it) }
             if (!SystemInfo.isWindows) {
+                if (userHome.isNotEmpty()) {
+                    add(Paths.get(userHome, ".sdkman/candidates/maven/current/bin").toString())
+                    add(Paths.get(userHome, ".local/share/mise/shims").toString())
+                    add(Paths.get(userHome, ".asdf/shims").toString())
+                }
                 add("/opt/homebrew/bin")
                 add("/usr/local/bin")
             }

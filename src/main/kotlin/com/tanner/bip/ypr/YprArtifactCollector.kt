@@ -135,8 +135,12 @@ object YprArtifactCollector {
             BipFrontendDepsService.upsertProjectNpmrc(fe.directory, registryUrl)
 
             val buildCmd = when {
-                "build" in fe.scripts -> BipFrontendDepsService.buildNpmScriptCommandLine(fe.directory, "build")
-                fe.directory.resolve("build.js").isRegularFile() -> buildNodeBuildJsCommandLine(fe.directory)
+                "build" in fe.scripts -> BipFrontendDepsService.buildNpmScriptCommandLine(
+                    feDirectory = fe.directory,
+                    scriptName = "build",
+                    project = project
+                )
+                fe.directory.resolve("build.js").isRegularFile() -> buildNodeBuildJsCommandLine(project, fe.directory)
                 else -> throw BusinessException("前端工程 ${fe.name} 未定义 npm build 脚本且不存在 build.js")
             }
             runProcessOrThrow("构建前端工程 ${fe.name}", buildCmd, indicator)
@@ -292,16 +296,15 @@ object YprArtifactCollector {
         }.getOrDefault(false)
     }
 
-    private fun buildNodeBuildJsCommandLine(feDir: Path): GeneralCommandLine {
-        val nodeExe = BipFrontendDepsService.resolveNodeExecutable()
-        val binDir = nodeExe.parent?.toAbsolutePath()?.toString().orEmpty()
-        val existingPath = System.getenv("PATH").orEmpty()
-        val mergedPath = if (binDir.isNotEmpty()) "$binDir${File.pathSeparator}$existingPath" else existingPath
-        return GeneralCommandLine(nodeExe.toAbsolutePath().toString())
-            .withWorkDirectory(feDir.toFile())
-            .withParameters("build.js")
-            .withEnvironment("PATH", mergedPath)
-            .withEnvironment("NODE_TLS_REJECT_UNAUTHORIZED", "0")
+    private fun buildNodeBuildJsCommandLine(project: Project, feDir: Path): GeneralCommandLine {
+        val configuredNodeDir = BipProjectSettings.getInstance(project).state.nodeBinDirectoryPath
+        val nodeExe = BipFrontendDepsService.resolveNodeExecutable(configuredNodeDir)
+        return BipFrontendDepsService.createIsolatedNodeCommandLine(
+            executable = nodeExe,
+            workingDir = feDir,
+            args = listOf("build.js"),
+            configuredNodeDir = configuredNodeDir
+        )
     }
 
     private fun runProcessOrThrow(

@@ -71,4 +71,28 @@ public class BipFrontendDepsServiceTest {
                 .orElseThrow();
         Assert.assertEquals(BipFrontendProjectScanner.FeFramework.TNE, tne.getFramework());
     }
+
+    @Test
+    public void discoversFnmXdgNodeInstallationsAndSortsSemverNumerically() throws Exception {
+        Path fakeHome = temp.newFolder("fake-home").toPath();
+        Path fnmV20 = Files.createDirectories(
+                fakeHome.resolve(".local/share/fnm/node-versions/v20.11.1/installation/bin"));
+        Path fnmV26 = Files.createDirectories(
+                fakeHome.resolve(".local/share/fnm/node-versions/v26.14.0/installation/bin"));
+        Path fnmV9 = Files.createDirectories(
+                fakeHome.resolve(".local/share/fnm/node-versions/v9.11.2/installation/bin"));
+
+        List<Path> candidates = BipFrontendDepsService.collectCandidateNodeBinDirs(
+                fakeHome.toString(),
+                "/usr/bin:/bin",
+                null
+        );
+
+        int idx26 = candidates.indexOf(fnmV26);
+        int idx20 = candidates.indexOf(fnmV20);
+        int idx9 = candidates.indexOf(fnmV9);
+        Assert.assertTrue("fnm XDG v26 bin dir should be discovered", idx26 >= 0);
+        Assert.assertTrue("v26.14.0 should rank ahead of v20.11.1", idx26 < idx20);
+        Assert.assertTrue("v20.11.1 should rank ahead of v9.11.2", idx20 < idx9);
+    }
 }

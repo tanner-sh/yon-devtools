@@ -28,6 +28,7 @@ class BipProjectSettings : PersistentStateComponent<BipProjectSettings.State> {
         var serverPort: Int = DEFAULT_SERVER_PORT,
         var mavenRepoDomain: String = DEFAULT_MAVEN_REPO_DOMAIN,
         var npmRegistryUrl: String = DEFAULT_NPM_REGISTRY_URL,
+        var nodeBinDirectoryPath: String = "",
         var chromeExecutablePath: String = "",
         var yprCtlVersion: String = DEFAULT_YPR_CTL_VERSION,
         var yprCtlCustomJarPath: String = "",

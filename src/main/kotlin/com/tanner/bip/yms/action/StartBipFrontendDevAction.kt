@@ -138,7 +138,11 @@ class StartBipFrontendDevAction : AnAction() {
             try {
                 val registryUrl = BipProjectSettings.getInstance(project).state.npmRegistryUrl
                 BipFrontendDepsService.upsertProjectNpmrc(feProject.directory, registryUrl)
-                val cmd = BipFrontendDepsService.buildNpmScriptCommandLine(feProject.directory, scriptName)
+                val cmd = BipFrontendDepsService.buildNpmScriptCommandLine(
+                    feDirectory = feProject.directory,
+                    scriptName = scriptName,
+                    project = project
+                )
                 BipProcessConsoleRunner.runInRunToolWindow(
                     project = project,
                     tabTitle = "YonBIP FE:${feProject.name} ($scriptName)",
