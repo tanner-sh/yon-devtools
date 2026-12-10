@@ -30,6 +30,9 @@ import org.jetbrains.annotations.Nullable;
 import javax.swing.*;
 import java.awt.*;
 import java.io.File;
+import java.nio.file.Files;
+import java.nio.file.LinkOption;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
@@ -273,21 +276,6 @@ public class PatcherDialog extends AbstractDialog {
         String patchName = patcherName.getText().trim();
         String developerName = developer.getText().trim();
         String versionText = uapVersion.getText().trim();
-        try {
-            ExportPatcherUtil.validateFileNamePart(patchName, "补丁名称");
-            ExportPatcherUtil.validateFileNamePart(developerName, "开发者");
-            ExportPatcherUtil.validateFileNamePart(versionText, "UAP 版本");
-        } catch (Exception exception) {
-            Messages.showErrorDialog(exception.getMessage(), "错误");
-            return;
-        }
-        UapProjectEnvironment environment = UapProjectEnvironment.getInstance(event.getProject());
-        if (environment != null) {
-            environment.setLastPatcherPath(exportPath);
-            environment.setDeveloper(developerName);
-            environment.setUapVersion(versionText);
-        }
-
         List<VirtualFile> currentSelection = new ArrayList<>();
         for (int i = 0; i < model.getSize(); i++) {
             VirtualFile file = model.getElementAt(i);
@@ -297,22 +285,36 @@ public class PatcherDialog extends AbstractDialog {
         }
         VirtualFile[] selectedFiles = currentSelection.toArray(new VirtualFile[0]);
         Project project = event.getProject();
-        boolean includeSource = srcFlagCheckBox.isSelected();
-        boolean cloudMode = cloudFlagCheckBox.isSelected();
-        boolean deploy = needDeploy.isSelected();
-        boolean clearSwingCache = needClearSwingCache.isSelected();
-        boolean clearBrowserCache = needClearBrowserCache.isSelected();
-        String serverNameText = serverName.getText();
-        String projectNameText = projectName.getText();
-        String functionText = functionDescription.getText();
-        String configText = configDescription.getText();
+        ExportPatcherUtil util;
+        Path output;
+        try {
+            util = new ExportPatcherUtil(project, selectedFiles, exportPath, patchName,
+                    srcFlagCheckBox.isSelected(), serverName.getText(), cloudFlagCheckBox.isSelected(),
+                    projectName.getText(), needDeploy.isSelected(), needClearSwingCache.isSelected(),
+                    needClearBrowserCache.isSelected(), functionDescription.getText(),
+                    configDescription.getText(), developerName, versionText);
+            output = util.getZipPath();
+        } catch (Exception exception) {
+            Messages.showErrorDialog(exception.getMessage(), "错误");
+            return;
+        }
+        boolean replaceExisting = Files.exists(output, LinkOption.NOFOLLOW_LINKS);
+        if (replaceExisting) {
+            if (!Files.isRegularFile(output, LinkOption.NOFOLLOW_LINKS)) {
+                Messages.showErrorDialog("补丁路径不是普通文件：\n" + output, "错误");
+                return;
+            }
+            if (Messages.showYesNoDialog(project, "是否替换已存在的补丁？\n" + output,
+                    "替换补丁", Messages.getQuestionIcon()) != Messages.YES) {
+                return;
+            }
+        }
         logPanel.setVisible(true);
         progressBar.setIndeterminate(true);
         statusLabel.setText("正在导出补丁…");
         setOKActionEnabled(false);
         Task.Backgroundable task = new Task.Backgroundable(
                 project, "正在导出 UAP 补丁…", true) {
-            private ExportPatcherUtil util;
             private Exception failure;
 
             private boolean isUnavailable() {
@@ -322,19 +324,11 @@ public class PatcherDialog extends AbstractDialog {
             @Override
             public void run(@NotNull ProgressIndicator indicator) {
                 try {
-                    util = new ExportPatcherUtil(project, selectedFiles, exportPath, patchName,
-                            includeSource, serverNameText, cloudMode, projectNameText,
-                            deploy, clearSwingCache, clearBrowserCache, functionText,
-                            configText, developerName, versionText);
-                    util.exportPatcher(indicator);
+                    util.exportPatcher(indicator, replaceExisting);
                 } catch (ProcessCanceledException exception) {
                     throw exception;
                 } catch (Exception exception) {
                     failure = exception;
-                } finally {
-                    if (util != null) {
-                        util.cleanupStaging();
-                    }
                 }
             }
 
@@ -350,13 +344,13 @@ public class PatcherDialog extends AbstractDialog {
                     Messages.showErrorDialog(failure.getMessage(), "错误");
                     return;
                 }
-                String zipName = util == null ? "" : util.getZipName();
-                if (StringUtils.isBlank(zipName)) {
-                    statusLabel.setText("没有可导出的文件");
-                    Messages.showWarningDialog(
-                            "没有导出任何文件，请先构建项目或勾选包含源文件后重试。", "提示");
-                    return;
+                UapProjectEnvironment environment = UapProjectEnvironment.getInstance(project);
+                if (environment != null) {
+                    environment.setLastPatcherPath(exportPath);
+                    environment.setDeveloper(developerName);
+                    environment.setUapVersion(versionText);
                 }
+                String zipName = util.getZipName();
                 statusLabel.setText("导出完成");
                 Messages.showInfoMessage("补丁已导出：\n" + zipName, "完成");
                 close(OK_EXIT_CODE);

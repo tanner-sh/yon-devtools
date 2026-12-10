@@ -106,6 +106,7 @@ public class ExportPatcherUtil {
     private String configDescription;
     private String zipName = "";
     private boolean stagingOwned;
+    private int exportedFiles;
 
     public ExportPatcherUtil(Project project, VirtualFile[] selectedFiles, String exportPath,
                              String patchName,
@@ -167,7 +168,25 @@ public class ExportPatcherUtil {
      * @throws IOException IOException
      */
     public void exportPatcher(ProgressIndicator progressIndicator) throws Exception {
+        exportPatcher(progressIndicator, false);
+    }
+
+    Path getZipPath() throws BusinessException {
+        return ZipUtil.getZipPath(exportPath, patchName);
+    }
+
+    void exportPatcher(ProgressIndicator progressIndicator, boolean replaceExisting) throws Exception {
+        exportedFiles = 0;
+        zipName = "";
         prepareStaging();
+        try {
+            writePatch(progressIndicator, replaceExisting);
+        } finally {
+            cleanupStaging();
+        }
+    }
+
+    private void writePatch(ProgressIndicator progressIndicator, boolean replaceExisting) throws Exception {
         //所有module
         Map<String, Module> moduleMap = new HashMap<>();
         Module[] modules = ModuleManager.getInstance(project).getModules();
@@ -221,18 +240,17 @@ public class ExportPatcherUtil {
             if (instance != null) {
                 outPath = instance.getCompilerOutputPath();
             }
-            if (outPath == null) {
-                throw new BusinessException(
-                        "please set output folder or rebuild module ! module:" + moduleName);
-            }
-            String compilerOutputUrl = outPath.getPath();
             String ncModuleName = getNCModuleName(module);
             for (String fileUrl : fileUrlSet) {
                 progressIndicator.checkCanceled();
                 File fromFile = new File(fileUrl);
                 String fileName = fromFile.getName();
                 if (fileName.endsWith(TYPE_JAVA)) {//导出java文件
-                    boolean flag = exportJava(moduleName, ncModuleName, compilerOutputUrl, fromFile);
+                    if (outPath == null) {
+                        throw new BusinessException(
+                                "please set output folder or rebuild module ! module:" + moduleName);
+                    }
+                    boolean flag = exportJava(moduleName, ncModuleName, outPath.getPath(), fromFile);
                     if (!flag) {
                         continue;
                     }
@@ -281,6 +299,10 @@ public class ExportPatcherUtil {
         count = count - 1;
         LOG.info("Finished patch export, module count: " + moduleIndex
                 + ", file count: " + count);
+        if (exportedFiles == 0) {
+            throw new BusinessException("没有可导出的补丁文件，请检查文件类型与目录");
+        }
+        progressIndicator.checkCanceled();
         //创建ncm日志文件,只有ncccloud和ncchr的代码创建
         if (webServerName.endsWith("nccloud") || webServerName.endsWith("ncchr") || webServerName.endsWith("fbip")) {
             //修改模块包含对应的web服务
@@ -290,9 +312,7 @@ public class ExportPatcherUtil {
         //导出readme
         createReadMe(moduleSet, javaVersion);
         //创建zip压缩包
-        zipName = ZipUtil.toZip(exportPath, patchName);
-        //删除导出的目录
-        cleanupStaging();
+        zipName = ZipUtil.toZip(exportPath, patchName, replaceExisting);
     }
 
     private void prepareStaging() throws Exception {
@@ -675,6 +695,7 @@ public class ExportPatcherUtil {
         }
         File to = normalizedTarget.toFile();
         FileUtil.copy(from, to);
+        exportedFiles++;
         if (from.getName().endsWith(TYPE_CLASS)) {
             // 内部类编译后会成为“类名$*.class”。
             String fileName = from.getName().substring(0,

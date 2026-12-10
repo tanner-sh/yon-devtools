@@ -10,6 +10,8 @@ import java.io.IOException;
 import java.nio.file.Path;
 import java.nio.file.Files;
 import java.nio.file.AtomicMoveNotSupportedException;
+import java.nio.file.FileAlreadyExistsException;
+import java.nio.file.LinkOption;
 import java.nio.file.StandardCopyOption;
 import java.util.zip.CRC32;
 import java.util.zip.CheckedOutputStream;
@@ -26,6 +28,10 @@ public class ZipUtil {
 
 
     public static String toZip(String exportPath, String patchName) throws BusinessException {
+        return toZip(exportPath, patchName, false);
+    }
+
+    static Path getZipPath(String exportPath, String patchName) throws BusinessException {
         Path sourcePath = Path.of(exportPath).toAbsolutePath().normalize();
         Path parent = sourcePath.getParent();
         if (parent == null) {
@@ -36,21 +42,38 @@ public class ZipUtil {
         if (!zipPath.getParent().equals(parent)) {
             throw new BusinessException("zip failed: invalid patch name");
         }
+        return zipPath;
+    }
+
+    static String toZip(String exportPath, String patchName, boolean replaceExisting)
+            throws BusinessException {
+        Path sourcePath = Path.of(exportPath).toAbsolutePath().normalize();
+        Path zipPath = getZipPath(exportPath, patchName);
         File file = sourcePath.toFile();
         Path temporary = null;
         try {
-            temporary = Files.createTempFile(parent, fileName + "_" + patchName, ".zip.tmp");
+            if (Files.exists(zipPath, LinkOption.NOFOLLOW_LINKS)
+                    && (!replaceExisting || !Files.isRegularFile(zipPath, LinkOption.NOFOLLOW_LINKS))) {
+                throw new FileAlreadyExistsException(zipPath.toString());
+            }
+            temporary = Files.createTempFile(zipPath.getParent(), zipPath.getFileName().toString(), ".tmp");
             try (FileOutputStream fileOutputStream = new FileOutputStream(temporary.toFile());
              CheckedOutputStream cos = new CheckedOutputStream(fileOutputStream, new CRC32());
              ZipOutputStream out = new ZipOutputStream(cos)) {
                 compress(file, out, sourcePath);
             }
-            try {
-                Files.move(temporary, zipPath, StandardCopyOption.ATOMIC_MOVE,
-                        StandardCopyOption.REPLACE_EXISTING);
-            } catch (AtomicMoveNotSupportedException ignored) {
-                Files.move(temporary, zipPath, StandardCopyOption.REPLACE_EXISTING);
+            if (replaceExisting) {
+                try {
+                    Files.move(temporary, zipPath, StandardCopyOption.ATOMIC_MOVE,
+                            StandardCopyOption.REPLACE_EXISTING);
+                } catch (AtomicMoveNotSupportedException ignored) {
+                    Files.move(temporary, zipPath, StandardCopyOption.REPLACE_EXISTING);
+                }
+            } else {
+                Files.move(temporary, zipPath);
             }
+        } catch (FileAlreadyExistsException e) {
+            throw new BusinessException("补丁路径已存在: " + zipPath, e);
         } catch (Exception e) {
             throw new BusinessException("zip failed : " + e.getMessage());
         } finally {
