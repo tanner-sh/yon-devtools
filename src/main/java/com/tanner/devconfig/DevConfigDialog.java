@@ -1,6 +1,6 @@
 package com.tanner.devconfig;
 
-import com.intellij.openapi.actionSystem.AnActionEvent;
+import com.intellij.openapi.project.Project;
 import com.intellij.ui.DocumentAdapter;
 import com.intellij.ui.components.JBLabel;
 import com.intellij.ui.components.JBTextField;
@@ -67,8 +67,8 @@ public class DevConfigDialog extends AbstractDataSourceDialog {
 
     private boolean libFlag;
 
-    public DevConfigDialog(AnActionEvent event) {
-        super(event.getProject());
+    public DevConfigDialog(Project project) {
+        super(project);
         dataSourcePanel = new DataSourcePanel(this, true);
         moduleListener = new ConfigTabbedChangeListener(this);
         homeReloadTimer = new Timer(400, ignored -> {

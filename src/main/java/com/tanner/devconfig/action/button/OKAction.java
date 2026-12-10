@@ -38,9 +38,9 @@ public class OKAction extends AbstractButtonAction {
                 UapProjectEnvironment.getInstance(getDialog().getProjectContext()).getUapHomePath())) {
             homeChanged = true;
         }
+        saveDataSource();
         setServiceConfig();
         setLibraries(homeChanged);
-        saveDataSource();
         saveModuleConfig();
         getDialog().close(0);
     }

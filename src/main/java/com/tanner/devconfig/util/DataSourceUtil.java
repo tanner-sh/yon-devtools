@@ -17,6 +17,8 @@ import org.apache.commons.lang3.Strings;
 
 import javax.swing.*;
 import java.io.File;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.text.MessageFormat;
 import java.util.Map;
 
@@ -32,8 +34,9 @@ public class DataSourceUtil {
             return;
         }
         try {
-            applyDataSourceSnapshot(dialog, loadDataSourceSnapshot(homePath));
-            dialog.markDataSourcesLoaded(homePath);
+            DataSourceSnapshot snapshot = loadDataSourceSnapshot(homePath);
+            applyDataSourceSnapshot(dialog, snapshot);
+            dialog.markDataSourcesLoaded(homePath, snapshot.propXml());
         } catch (Exception exception) {
             Messages.showErrorDialog("加载数据源配置失败:\n" + exception.getMessage(), "错误");
         }
@@ -52,7 +55,7 @@ public class DataSourceUtil {
             Exception failure = null;
             try {
                 snapshot = loadDataSourceSnapshot(homePath);
-                if (dialog instanceof DevConfigDialog && snapshot.sourceMetas().length == 0) {
+                if (dialog instanceof DevConfigDialog && snapshot.propXml() == null) {
                     throw new BusinessException("找不到数据源配置: " + homePath + "/ierp/bin/prop.xml");
                 }
             } catch (Exception exception) {
@@ -79,13 +82,17 @@ public class DataSourceUtil {
                                 "加载数据源配置失败:\n" + finalFailure.getMessage(), "错误");
                     } else {
                         applyDataSourceSnapshot(dialog, finalSnapshot);
-                        dialog.markDataSourcesLoaded(homePath);
+                        if (dialog.isCurrentDataSourceLoad(loadVersion)) {
+                            dialog.markDataSourcesLoaded(homePath, finalSnapshot.propXml());
+                        }
                     }
                 } catch (RuntimeException exception) {
                     Messages.showErrorDialog(dialog.getProjectContext(),
                             "更新数据源界面失败:\n" + exception.getMessage(), "错误");
                 } finally {
-                    setLoading(dialog, false);
+                    if (dialog.isCurrentDataSourceLoad(loadVersion)) {
+                        setLoading(dialog, false);
+                    }
                 }
             }, ModalityState.any());
         });
@@ -105,12 +112,13 @@ public class DataSourceUtil {
         PropXml propXml = new PropXml();
         DatabaseDriverInfo[] driverInfos = propXml.getDriverSet(homePath).getDatabase();
         DataSourceMeta[] sourceMetas = new DataSourceMeta[0];
-        String filename = homePath + "/ierp/bin/prop.xml";
-        File file = new File(filename);
-        if (file.exists()) {
-            sourceMetas = propXml.getDSMetaWithDesign(filename, homePath);
+        Path file = Path.of(homePath, "ierp", "bin", "prop.xml");
+        byte[] content = null;
+        if (Files.exists(file)) {
+            content = Files.readAllBytes(file);
+            sourceMetas = propXml.getDSMetaWithDesign(content, homePath);
         }
-        return new DataSourceSnapshot(driverInfos, sourceMetas);
+        return new DataSourceSnapshot(driverInfos, sourceMetas, content);
     }
 
     private static void applyDataSourceSnapshot(AbstractDataSourceDialog dialog,
@@ -178,7 +186,7 @@ public class DataSourceUtil {
     }
 
     record DataSourceSnapshot(DatabaseDriverInfo[] driverInfos,
-                              DataSourceMeta[] sourceMetas) {
+                              DataSourceMeta[] sourceMetas, byte[] propXml) {
     }
 
     public static void fillCombo(JComboBox<String> combo, Object[] objects,
@@ -379,7 +387,12 @@ public class DataSourceUtil {
             JComboBox<String> dbBox = dlg.databaseBox();
             DataSourceMeta[] metas = collectDataSourcesForSave(dbBox,
                     dlg.getDataSourceMetaMap());
-            new PropXml().saveMeta(filename, metas, nchome);
+            byte[] snapshot = dlg.getLoadedPropXml();
+            if (snapshot == null) {
+                throw new BusinessException("当前 NC Home 的 prop.xml 尚未成功加载");
+            }
+            byte[] updated = PropXml.saveMeta(filename, metas, nchome, snapshot);
+            dlg.markDataSourcesLoaded(nchome, updated);
         } catch (Exception e) {
             if (e instanceof BusinessException businessException) {
                 throw businessException;

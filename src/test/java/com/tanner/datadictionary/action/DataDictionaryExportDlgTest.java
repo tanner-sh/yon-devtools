@@ -12,11 +12,14 @@ import java.util.List;
 public class DataDictionaryExportDlgTest extends BasePlatformTestCase {
 
     public void testConnectionChangeInvalidatesTableListAndRejectsLateResults() throws Exception {
+        UapProjectEnvironment environment = UapProjectEnvironment.getInstance(getProject());
+        String previousHome = environment.getUapHomePath();
+        environment.setUapHomePath("");
         DataDictionaryExportDlg dialog = new DataDictionaryExportDlg(getProject());
         try {
             String home = getProject().getBasePath();
-            UapProjectEnvironment.getInstance(getProject()).setUapHomePath(home);
-            dialog.markDataSourcesLoaded(home);
+            environment.setUapHomePath(home);
+            dialog.markDataSourcesLoaded(home, null);
             DriverInfo driver = new DriverInfo();
             driver.setDriverType("MySQL");
             driver.setDriverClass("test.Driver");
@@ -40,6 +43,7 @@ public class DataDictionaryExportDlgTest extends BasePlatformTestCase {
             assertEquals(sourceB, dialog.connectionForExport());
         } finally {
             dialog.close(DialogWrapper.CANCEL_EXIT_CODE);
+            environment.setUapHomePath(previousHome);
         }
     }
 }

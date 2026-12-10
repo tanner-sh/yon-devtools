@@ -1,5 +1,6 @@
 package com.tanner;
 
+import com.tanner.base.BusinessException;
 import com.tanner.base.XmlUtil;
 import com.tanner.prop.entity.DataSourceMeta;
 import com.tanner.prop.entity.PropInfo;
@@ -15,6 +16,7 @@ import java.nio.charset.Charset;
 import java.nio.file.Files;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
@@ -24,6 +26,23 @@ public class PropXmlSafetyTest {
 
     @Rule
     public TemporaryFolder temporaryFolder = new TemporaryFolder();
+
+    @Test
+    public void staleSnapshotCannotOverwriteAConcurrentEdit() throws Exception {
+        File home = temporaryFolder.newFolder();
+        File propFile = new File(home, "prop.xml");
+        writeProp(propFile, home, datasource("design", false));
+        PropXml propXml = new PropXml();
+        byte[] snapshot = Files.readAllBytes(propFile.toPath());
+        DataSourceMeta[] loaded = propXml.getDSMetaWithDesign(snapshot, home.getPath());
+        assertArrayEquals(snapshot, PropXml.saveMeta(propFile.getPath(), loaded, home.getPath(), snapshot));
+        writeProp(propFile, home, datasource("design", false), datasource("added-elsewhere", false));
+        byte[] modified = Files.readAllBytes(propFile.toPath());
+
+        org.junit.Assert.assertThrows(BusinessException.class,
+                () -> PropXml.saveMeta(propFile.getPath(), loaded, home.getPath(), snapshot));
+        assertArrayEquals(modified, Files.readAllBytes(propFile.toPath()));
+    }
 
     @Test
     public void savingKeepsUnmodeledXmlInRootAndEditedDatasource() throws Exception {

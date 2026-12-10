@@ -1,18 +1,21 @@
 package com.tanner.prop.xml;
 
-import com.tanner.dbdriver.entity.DatabaseDriverSetInfo;
+import com.tanner.base.BusinessException;
 import com.tanner.base.XmlUtil;
+import com.tanner.dbdriver.entity.DatabaseDriverSetInfo;
 import com.tanner.prop.entity.DataSourceMeta;
 import com.tanner.prop.entity.PropInfo;
 import org.w3c.dom.Document;
 import org.w3c.dom.Element;
 import org.w3c.dom.Node;
 
+import java.io.ByteArrayInputStream;
 import java.io.File;
 import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Objects;
@@ -32,7 +35,15 @@ public class PropXml {
     }
 
     public DataSourceMeta[] getDSMetaWithDesign(String propfile, String uapHomePath) throws Exception {
-        DataSourceMeta[] metas = loadPropInfo(propfile).getDataSource(uapHomePath);
+        return withDesign(loadPropInfo(propfile).getDataSource(uapHomePath));
+    }
+
+    public DataSourceMeta[] getDSMetaWithDesign(byte[] content, String uapHomePath) throws Exception {
+        return withDesign(readPropInfo(XmlUtil.parse(new ByteArrayInputStream(content)))
+                .getDataSource(uapHomePath));
+    }
+
+    private DataSourceMeta[] withDesign(DataSourceMeta[] metas) throws Exception {
         if (metas == null || metas.length == 0) {
             return new DataSourceMeta[]{new DataSourceMeta()};
         }
@@ -56,10 +67,19 @@ public class PropXml {
     }
 
     public void saveMeta(String nchome, DataSourceMeta[] metas, String uapHomePath) throws Exception {
-        Path target = Path.of(nchome).toAbsolutePath().normalize();
-        Document document = XmlUtil.parse(target.toFile());
-        PropInfo original = (PropInfo) XMLToObject.getJavaObjectFromDocument(
-                document, PropInfo.class, true);
+        saveMeta(nchome, metas, uapHomePath, null);
+    }
+
+    public static synchronized byte[] saveMeta(String nchome, DataSourceMeta[] metas,
+                                                String uapHomePath, byte[] snapshot) throws Exception {
+        Path target = Path.of(nchome).toRealPath();
+        byte[] originalContent = Files.readAllBytes(target);
+        if (snapshot != null && !Arrays.equals(snapshot, originalContent)) {
+            throw new BusinessException("prop.xml 已被修改，请重新加载 NC Home 后再保存");
+        }
+        Document document = XmlUtil.parse(new ByteArrayInputStream(originalContent));
+        Node originalRoot = document.getDocumentElement().cloneNode(true);
+        PropInfo original = readPropInfo(document);
         Map<String, DataSourceMeta> originalMetas = new LinkedHashMap<>();
         for (DataSourceMeta meta : original.getDataSource(uapHomePath)) {
             originalMetas.put(meta.getDataSourceName(), meta);
@@ -67,6 +87,9 @@ public class PropXml {
         original.setDataSource(metas, uapHomePath);
         original.setEncode(false);
         updateDataSources(document, originalMetas, metas, original.getDataSource(uapHomePath));
+        if (originalRoot.isEqualNode(document.getDocumentElement())) {
+            return originalContent;
+        }
         Path parent = target.getParent();
         if (parent == null) {
             throw new IllegalArgumentException("Invalid prop.xml path: " + nchome);
@@ -76,18 +99,27 @@ public class PropXml {
         try {
             String encoding = Objects.requireNonNullElse(document.getXmlEncoding(), "GB2312");
             ObjectToXML.writeDocument(document, temporary, encoding);
+            byte[] updatedContent = Files.readAllBytes(temporary);
+            if (!Arrays.equals(originalContent, Files.readAllBytes(target))) {
+                throw new BusinessException("prop.xml 已被修改，请重新加载 NC Home 后再保存");
+            }
             try {
                 Files.move(temporary, target, StandardCopyOption.ATOMIC_MOVE,
                         StandardCopyOption.REPLACE_EXISTING);
             } catch (AtomicMoveNotSupportedException ignored) {
                 Files.move(temporary, target, StandardCopyOption.REPLACE_EXISTING);
             }
+            return updatedContent;
         } finally {
             Files.deleteIfExists(temporary);
         }
     }
 
-    private void updateDataSources(Document document, Map<String, DataSourceMeta> originalMetas,
+    private static PropInfo readPropInfo(Document document) throws Exception {
+        return (PropInfo) XMLToObject.getJavaObjectFromDocument(document, PropInfo.class, true);
+    }
+
+    private static void updateDataSources(Document document, Map<String, DataSourceMeta> originalMetas,
                                    DataSourceMeta[] edited, DataSourceMeta[] stored) throws Exception {
         Element root = document.getDocumentElement();
         Map<String, Element> existing = new LinkedHashMap<>();
@@ -133,7 +165,7 @@ public class PropXml {
         existing.values().forEach(root::removeChild);
     }
 
-    private Element child(Element parent, String name) {
+    private static Element child(Element parent, String name) {
         for (Node node = parent.getFirstChild(); node != null; node = node.getNextSibling()) {
             if (node instanceof Element element && name.equals(element.getTagName())) {
                 return element;

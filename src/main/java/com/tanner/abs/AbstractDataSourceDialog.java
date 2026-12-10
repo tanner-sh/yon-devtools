@@ -24,6 +24,7 @@ public abstract class AbstractDataSourceDialog extends AbstractDialog {
     private final AtomicBoolean dataSourceLoading = new AtomicBoolean();
     private final AtomicLong dataSourceLoadVersion = new AtomicLong();
     private String loadedDataSourceHome;
+    private byte[] loadedPropXml;
     //当前数据源
     private DataSourceMeta currMeta;
 
@@ -53,11 +54,17 @@ public abstract class AbstractDataSourceDialog extends AbstractDialog {
 
     public long beginDataSourceLoad() {
         loadedDataSourceHome = null;
+        loadedPropXml = null;
         return dataSourceLoadVersion.incrementAndGet();
     }
 
-    public void markDataSourcesLoaded(String homePath) {
+    public void markDataSourcesLoaded(String homePath, byte[] propXml) {
         loadedDataSourceHome = homePath;
+        loadedPropXml = propXml;
+    }
+
+    public byte[] getLoadedPropXml() {
+        return loadedPropXml;
     }
 
     public boolean isDataSourceLoadedFor(String homePath) {

@@ -11,7 +11,7 @@ public class DevConfigAction extends AbstractAnAction {
 
     @Override
     public void doAction(AnActionEvent event) {
-        DevConfigDialog dialog = new DevConfigDialog(event);
+        DevConfigDialog dialog = new DevConfigDialog(event.getProject());
         dialog.show();
     }
 }
