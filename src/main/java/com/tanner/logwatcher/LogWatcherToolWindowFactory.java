@@ -8,7 +8,6 @@ import com.intellij.openapi.actionSystem.ActionPlaces;
 import com.intellij.openapi.actionSystem.AnAction;
 import com.intellij.openapi.actionSystem.AnActionEvent;
 import com.intellij.openapi.actionSystem.DefaultActionGroup;
-import com.intellij.openapi.application.ApplicationManager;
 import com.intellij.openapi.project.DumbAware;
 import com.intellij.openapi.project.Project;
 import com.intellij.openapi.util.Disposer;
@@ -79,9 +78,9 @@ public class LogWatcherToolWindowFactory implements ToolWindowFactory, DumbAware
 
     private static void startWatcher(Project project, LogWatcherService logWatcherService,
                                      JBLabel statusLabel) {
-        logWatcherService.stopWatching();
         UapProjectEnvironment uapProjectEnvironment = UapProjectEnvironment.getInstance(project);
         if (uapProjectEnvironment == null) {
+            logWatcherService.stopWatching();
             statusLabel.setText("请先打开项目");
             statusLabel.setToolTipText(null);
             logWatcherService.appendLog("请先打开项目");
@@ -89,6 +88,7 @@ public class LogWatcherToolWindowFactory implements ToolWindowFactory, DumbAware
         }
         String uapHomePath = uapProjectEnvironment.getUapHomePath();
         if (StringUtils.isBlank(uapHomePath)) {
+            logWatcherService.stopWatching();
             statusLabel.setText("请先配置 NC Home");
             statusLabel.setToolTipText(null);
             logWatcherService.appendLog("请先配置 NC Home");
@@ -97,8 +97,7 @@ public class LogWatcherToolWindowFactory implements ToolWindowFactory, DumbAware
         Path logDirPath = Paths.get(uapHomePath, "nclogs");
         statusLabel.setText("正在启动监控…");
         statusLabel.setToolTipText(logDirPath.toString());
-        ApplicationManager.getApplication().executeOnPooledThread(
-                () -> logWatcherService.startWatching(logDirPath));
+        logWatcherService.restartWatching(logDirPath);
     }
 
 }

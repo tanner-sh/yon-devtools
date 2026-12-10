@@ -21,21 +21,50 @@ public class LogWatcherServiceTest {
         Path logDirectory = temporaryFolder.getRoot().toPath().resolve("nclogs");
         LogWatcherService watcher = new LogWatcherService();
         try {
-            watcher.startWatching(logDirectory);
+            watcher.restartWatching(logDirectory);
             Files.createDirectories(logDirectory.resolve("server"));
             Files.writeString(logDirectory.resolve("server/nc-log.log"), "启动成功\n",
                     Charset.forName("GB2312"));
 
-            long deadline = System.currentTimeMillis() + 4000;
-            while (watcher.watchedFileCount() == 0
-                    && System.currentTimeMillis() < deadline) {
-                Thread.sleep(50);
-            }
-            assertEquals(1, watcher.watchedFileCount());
+            awaitWatchCount(watcher, 1);
             assertEquals(Charset.forName("GB2312"), watcher.logCharset());
         } finally {
             watcher.dispose();
         }
+    }
+
+    @Test
+    public void refreshKeepsOnlyTheNewestDirectoryAndStopPreventsRediscovery() throws Exception {
+        Path oldRoot = temporaryFolder.newFolder("old").toPath();
+        Path newRoot = temporaryFolder.newFolder("new").toPath();
+        LogWatcherService watcher = new LogWatcherService();
+        try {
+            Files.createFile(oldRoot.resolve("nc-log.log"));
+            watcher.restartWatching(oldRoot);
+            awaitWatchCount(watcher, 1);
+
+            watcher.restartWatching(oldRoot);
+            watcher.restartWatching(newRoot);
+            awaitWatchCount(watcher, 0);
+            Files.createFile(Files.createDirectory(oldRoot.resolve("late")).resolve("nc-log.log"));
+            Files.createFile(newRoot.resolve("nc-log.log"));
+            awaitWatchCount(watcher, 1);
+            Files.createFile(Files.createDirectory(newRoot.resolve("next")).resolve("nc-log.log"));
+            awaitWatchCount(watcher, 2);
+
+            watcher.stopWatching();
+            awaitWatchCount(watcher, 0);
+        } finally {
+            watcher.dispose();
+        }
+    }
+
+    private void awaitWatchCount(LogWatcherService watcher, int count) throws InterruptedException {
+        long deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(4);
+        while (watcher.watchedFileCount() != count && System.nanoTime() < deadline) {
+            Thread.sleep(50);
+        }
+        assertEquals(count, watcher.watchedFileCount());
     }
 
     @Test

@@ -19,23 +19,21 @@ import java.util.Collection;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.Queue;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicBoolean;
 
 public class LogWatcherService implements Disposable {
 
     private final String[] logFileNames = {"nc-log.log"};
-    private final AtomicBoolean running = new AtomicBoolean();
-    private final AtomicBoolean disposed = new AtomicBoolean();
-    private ConsoleView consoleView; // 内置日志展示组件
+    private volatile boolean disposed;
+    private volatile long watchVersion;
+    private volatile ConsoleView consoleView;
     private final Charset charset = Charset.forName("GB2312");
-    private final List<Tailer> tailers = new CopyOnWriteArrayList<>();
+    private final List<Tailer> tailers = new ArrayList<>();
     private final Set<Path> watchedFiles = ConcurrentHashMap.newKeySet();
     private final ConcurrentLinkedQueue<String> pendingOutput = new ConcurrentLinkedQueue<>();
     private final ScheduledExecutorService scanner = Executors.newSingleThreadScheduledExecutor(
@@ -50,7 +48,8 @@ public class LogWatcherService implements Disposable {
                 thread.setDaemon(true);
                 return thread;
             });
-    private volatile ScheduledFuture<?> scanTask;
+    // The scanner owns the registered tailers and the scheduled scan.
+    private ScheduledFuture<?> scanTask;
     private final ScheduledFuture<?> outputTask = outputDispatcher.scheduleAtFixedRate(
             this::flushPendingOutput, 100, 100, TimeUnit.MILLISECONDS);
 
@@ -58,31 +57,34 @@ public class LogWatcherService implements Disposable {
         this.consoleView = consoleView;
     }
 
-    public void startWatching(Path rootDirectory) {
-        if (rootDirectory == null) {
-            appendLog("Log directory is not configured.");
-            return;
-        }
-        if (disposed.get()) {
-            return;
-        }
-        if (!running.compareAndSet(false, true)) {
-            appendLog("Log watcher is already running.");
+    public synchronized void restartWatching(Path rootDirectory) {
+        if (disposed) {
             return;
         }
         Path normalizedRoot = rootDirectory.toAbsolutePath().normalize();
-        scanLogFiles(normalizedRoot, true);
-        scanTask = scanner.scheduleWithFixedDelay(
-                () -> scanLogFiles(normalizedRoot, false), 1, 1, TimeUnit.SECONDS);
-        if (Files.isDirectory(normalizedRoot)) {
-            appendLog("Log watcher started for directory: " + normalizedRoot);
-        } else {
-            appendLog("Waiting for log directory: " + normalizedRoot);
-        }
+        long version = ++watchVersion;
+        scanner.execute(() -> {
+            if (!isCurrentWatch(version)) {
+                return;
+            }
+            resetWatcher();
+            scanLogFiles(normalizedRoot, true, version);
+            if (isCurrentWatch(version)) {
+                scanTask = scanner.scheduleWithFixedDelay(
+                        () -> scanLogFiles(normalizedRoot, false, version), 1, 1, TimeUnit.SECONDS);
+                String status = Files.isDirectory(normalizedRoot)
+                        ? "Log watcher started for directory: " : "Waiting for log directory: ";
+                appendLog(status + normalizedRoot);
+            }
+        });
     }
 
-    private void scanLogFiles(Path rootDirectory, boolean startAtEnd) {
-        if (!running.get() || !Files.isDirectory(rootDirectory)) {
+    private boolean isCurrentWatch(long version) {
+        return !disposed && watchVersion == version;
+    }
+
+    private void scanLogFiles(Path rootDirectory, boolean startAtEnd, long version) {
+        if (!isCurrentWatch(version) || !Files.isDirectory(rootDirectory)) {
             return;
         }
         try {
@@ -90,15 +92,17 @@ public class LogWatcherService implements Disposable {
                     new String[]{"log"}, true);
             logFiles.stream()
                     .filter(logFile -> ArrayUtils.contains(logFileNames, logFile.getName()))
-                    .forEach(file -> addLogFile(rootDirectory, file, startAtEnd));
+                    .forEach(file -> addLogFile(rootDirectory, file, startAtEnd, version));
         } catch (Exception e) {
-            appendLog("Failed to scan log directory: " + e.getMessage());
+            if (isCurrentWatch(version)) {
+                appendLog("Failed to scan log directory: " + e.getMessage());
+            }
         }
     }
 
-    private synchronized void addLogFile(Path rootDirectory, File file, boolean startAtEnd) {
+    private void addLogFile(Path rootDirectory, File file, boolean startAtEnd, long version) {
         Path filePath = file.toPath().toAbsolutePath().normalize();
-        if (!running.get() || !watchedFiles.add(filePath)) {
+        if (!isCurrentWatch(version) || !watchedFiles.add(filePath)) {
             return;
         }
         String displayName;
@@ -114,15 +118,17 @@ public class LogWatcherService implements Disposable {
                     .setFile(file)
                     .setCharset(charset)
                     .setTailerListener(new TailerListenerAdapter() {
-            @Override
-            public void handle(String line) {
-                appendLog("[" + logName + "] " + line);
-            }
+                        @Override
+                        public void handle(String line) {
+                            if (isCurrentWatch(version)) {
+                                appendLog("[" + logName + "] " + line);
+                            }
+                        }
 
-            @Override
-            public void handle(Exception exception) {
-                appendLog("[" + logName + "] " + exception.getMessage());
-            }
+                        @Override
+                        public void handle(Exception exception) {
+                            handle(exception.getMessage());
+                        }
                     })
                     .setDelayDuration(Duration.ofSeconds(1))
                     .setTailFromEnd(startAtEnd)
@@ -144,24 +150,32 @@ public class LogWatcherService implements Disposable {
     }
 
     public synchronized void stopWatching() {
-        if (!running.compareAndSet(true, false)) {
+        if (disposed) {
             return;
         }
-        ScheduledFuture<?> currentScanTask = scanTask;
-        scanTask = null;
-        if (currentScanTask != null) {
-            currentScanTask.cancel(false);
+        long version = ++watchVersion;
+        scanner.execute(() -> {
+            if (isCurrentWatch(version)) {
+                resetWatcher();
+                appendLog("Log watcher stopped.");
+            }
+        });
+    }
+
+    private void resetWatcher() {
+        if (scanTask != null) {
+            scanTask.cancel(false);
+            scanTask = null;
         }
-        for (Tailer tailer : new ArrayList<>(tailers)) {
+        for (Tailer tailer : tailers) {
             tailer.close();
         }
         tailers.clear();
         watchedFiles.clear();
-        appendLog("Log watcher stopped.");
     }
 
     public void appendLog(String message) {
-        if (message == null || disposed.get()) {
+        if (message == null || disposed) {
             return;
         }
         pendingOutput.offer(message);
@@ -169,7 +183,7 @@ public class LogWatcherService implements Disposable {
 
     private void flushPendingOutput() {
         ConsoleView currentConsole = consoleView;
-        if (currentConsole == null || disposed.get() || pendingOutput.isEmpty()) {
+        if (currentConsole == null || disposed || pendingOutput.isEmpty()) {
             return;
         }
         String text = drainMessages(pendingOutput, 500);
@@ -178,7 +192,7 @@ public class LogWatcherService implements Disposable {
         }
         ApplicationManager.getApplication().invokeLater(
                 () -> {
-                    if (!disposed.get()) {
+                    if (!disposed) {
                         currentConsole.print(text,
                                 ConsoleViewContentType.NORMAL_OUTPUT);
                     }
@@ -206,11 +220,14 @@ public class LogWatcherService implements Disposable {
     }
 
     @Override
-    public void dispose() {
-        disposed.set(true);
-        stopWatching();
+    public synchronized void dispose() {
+        if (disposed) {
+            return;
+        }
+        disposed = true;
+        scanner.execute(this::resetWatcher);
+        scanner.shutdown();
         outputTask.cancel(false);
-        scanner.shutdownNow();
         outputDispatcher.shutdownNow();
         pendingOutput.clear();
         consoleView = null;
