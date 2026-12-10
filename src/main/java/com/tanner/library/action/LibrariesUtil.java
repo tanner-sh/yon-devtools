@@ -103,7 +103,7 @@ public class LibrariesUtil {
                     } catch (BusinessException exception) {
                         failure.set(exception);
                     }
-                }, "Setting UAP libraries...", false, project);
+                }, "正在配置 UAP 类路径…", false, project);
         if (!completed) {
             throw new BusinessException("设置 UAP 类库已取消");
         }

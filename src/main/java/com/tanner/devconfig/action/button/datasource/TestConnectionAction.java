@@ -1,12 +1,10 @@
 package com.tanner.devconfig.action.button.datasource;
 
-import com.intellij.notification.Notification;
-import com.intellij.notification.NotificationType;
-import com.intellij.notification.Notifications;
 import com.intellij.openapi.progress.ProgressIndicator;
 import com.intellij.openapi.progress.ProgressManager;
 import com.intellij.openapi.progress.Task;
 import com.intellij.openapi.project.Project;
+import com.intellij.openapi.ui.MessageType;
 import com.tanner.abs.AbstractButtonAction;
 import com.tanner.abs.AbstractDataSourceDialog;
 import com.tanner.abs.AbstractDialog;
@@ -15,11 +13,14 @@ import com.tanner.base.ClassLoaderUtil;
 import com.tanner.base.DbUtil;
 import com.tanner.devconfig.util.DataSourceUtil;
 import com.tanner.devconfig.util.DataSourceUtil.ConnectionSettings;
+import com.tanner.ui.UapNotifications;
+import org.apache.commons.lang3.StringUtils;
 import org.jetbrains.annotations.NotNull;
 
+import javax.swing.JButton;
 import java.awt.event.ActionEvent;
-import java.sql.Connection;
 import java.net.URLClassLoader;
+import java.sql.Connection;
 
 /**
  * 测试数据源连接
@@ -35,35 +36,55 @@ public class TestConnectionAction extends AbstractButtonAction {
         Project project = getDialog().getProjectContext();
         AbstractDataSourceDialog dlg = (AbstractDataSourceDialog) getDialog();
         ConnectionSettings settings = DataSourceUtil.getConnectionSettings(dlg);
-        // 创建一个后台任务
+        JButton testButton = dlg.getComponent(JButton.class, "testBtn");
+        if (testButton != null) {
+            testButton.setEnabled(false);
+        }
         Task.Backgroundable task = new Task.Backgroundable(project, "正在测试数据源连接…", true) {
+            private String failureReason;
+
+            @Override
             public void run(@NotNull ProgressIndicator indicator) {
-                // 设置初始进度
-                if (testConnection(settings)) {
-                    Notification notification = new Notification(
-                            "Task Notification Group", "连接成功", "数据源连接测试通过",
-                            NotificationType.INFORMATION);
-                    Notifications.Bus.notify(notification, project);
+                indicator.setIndeterminate(true);
+                failureReason = testConnectionError(settings);
+            }
+
+            @Override
+            public void onFinished() {
+                if (!dlg.isDialogDisposed() && testButton != null) {
+                    testButton.setEnabled(true);
+                }
+            }
+
+            @Override
+            public void onSuccess() {
+                if (failureReason == null) {
+                    if (testButton != null && testButton.isShowing()) {
+                        UapNotifications.showInlineBalloon(testButton, "数据源连接测试通过", MessageType.INFO);
+                    } else {
+                        UapNotifications.info(project, "连接成功", "数据源连接测试通过");
+                    }
                 } else {
-                    Notification notification = new Notification(
-                            "Task Notification Group", "连接失败", "数据源连接测试失败",
-                            NotificationType.ERROR);
-                    Notifications.Bus.notify(notification, project);
+                    String msg = "连接失败：" + failureReason;
+                    if (testButton != null && testButton.isShowing()) {
+                        UapNotifications.showInlineBalloon(testButton, msg, MessageType.ERROR);
+                    } else {
+                        UapNotifications.error(project, "连接失败", failureReason);
+                    }
                 }
             }
         };
-        // 显示进度条并开始执行任务
         ProgressManager.getInstance().run(task);
     }
 
-    private boolean testConnection(ConnectionSettings settings) {
+    private String testConnectionError(ConnectionSettings settings) {
         try (URLClassLoader classLoader =
                      ClassLoaderUtil.getUapJdbcClassLoader(settings.homePath());
-             Connection connection = DbUtil.getConnection(classLoader, settings.driverClass(),
+             Connection ignored = DbUtil.getConnection(classLoader, settings.driverClass(),
                      settings.jdbcUrl(), settings.user(), settings.password())) {
-            return true;
+            return null;
         } catch (Exception e) {
-            return false;
+            return StringUtils.defaultIfBlank(e.getMessage(), e.getClass().getSimpleName());
         }
     }
 

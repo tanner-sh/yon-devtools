@@ -1,48 +1,37 @@
 package com.tanner.devconfig.action;
 
-import com.intellij.featureStatistics.FeatureUsageTracker;
-import com.intellij.ide.IdeEventQueue;
-import com.intellij.ide.actions.GotoActionBase;
 import com.intellij.ide.actions.searcheverywhere.SearchEverywhereManager;
-import com.intellij.ide.util.gotoByName.ChooseByNamePopup;
+import com.intellij.openapi.actionSystem.ActionUpdateThread;
+import com.intellij.openapi.actionSystem.AnAction;
 import com.intellij.openapi.actionSystem.AnActionEvent;
+import com.intellij.openapi.project.DumbAware;
 import com.intellij.openapi.project.Project;
-import com.tanner.actionsearch.MyFilteringGotoByModel;
-import com.tanner.actionsearch.NccActionItem;
+import com.tanner.actionsearch.UapActionSearchEverywhereContributor;
+import com.tanner.base.UapProjectEnvironment;
+import com.tanner.ui.UapNotifications;
+import org.apache.commons.lang3.StringUtils;
 import org.jetbrains.annotations.NotNull;
 
-import java.util.ArrayList;
-
-public class ActionSearchAction extends GotoActionBase {
+public class ActionSearchAction extends AnAction implements DumbAware {
 
     @Override
-    protected void gotoActionPerformed(@NotNull AnActionEvent e) {
-        Project project = e.getProject();
-        MyFilteringGotoByModel myFilteringGotoByModel = new MyFilteringGotoByModel(e.getProject(), new ArrayList<>());
-        showNavigationPopup(e, myFilteringGotoByModel, new MyGotoActionCallback(e));
+    public @NotNull ActionUpdateThread getActionUpdateThread() {
+        return ActionUpdateThread.BGT;
     }
 
-    static class MyGotoActionCallback extends GotoActionBase.GotoActionCallback<NccActionItem> {
-
-        private AnActionEvent anActionEvent;
-
-        public MyGotoActionCallback() {
+    @Override
+    public void actionPerformed(@NotNull AnActionEvent e) {
+        Project project = e.getProject();
+        if (project == null) {
+            return;
         }
-
-        public MyGotoActionCallback(AnActionEvent anActionEvent) {
-            this.anActionEvent = anActionEvent;
+        UapProjectEnvironment environment = UapProjectEnvironment.getInstance(project);
+        if (environment == null || StringUtils.isBlank(environment.getUapHomePath())) {
+            UapNotifications.notifyMissingNcHome(project, "请先配置 NC Home 后再检索 NCC Action");
+            return;
         }
-
-        @Override
-        public void elementChosen(ChooseByNamePopup chooseByNamePopup, Object element) {
-            if (element instanceof NccActionItem) {
-                Project project = chooseByNamePopup.getProject();
-                SearchEverywhereManager seManager = SearchEverywhereManager.getInstance(project);
-                FeatureUsageTracker.getInstance().triggerFeatureUsed("SearchEverywhere");
-                IdeEventQueue.getInstance().getPopupManager().closeAllPopups(false);
-                seManager.show("ClassSearchEverywhereContributor", ((NccActionItem) element).getClazz(), anActionEvent);
-            }
-        }
+        SearchEverywhereManager.getInstance(project)
+                .show(UapActionSearchEverywhereContributor.CONTRIBUTOR_ID, "", e);
     }
 
 }

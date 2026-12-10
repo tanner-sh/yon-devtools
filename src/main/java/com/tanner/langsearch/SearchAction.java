@@ -178,20 +178,15 @@ public class SearchAction extends AbstractButtonAction {
         ProgressManager.getInstance().run(task);
     }
 
-    private String getLanguage(String path, String text) {
-        if (path.contains("simpchn") || text.contains("simpchn")) {
-            return "简体中文";
-        } else if (path.contains("english") || text.contains("english")) {
-            return "英文";
-        }
-        return "-";
-    }
-
-    private List<LangInfo> readLangFromJar(String homePath, String searchValue,
-                                           ProgressIndicator indicator,
-                                           List<String> warnings) {
+    public static List<LangInfo> scanLanguageJars(String homePath, String searchValue,
+                                                  ProgressIndicator indicator,
+                                                  List<String> warnings) {
         String langLibPath = homePath + File.separator + "langlib";
-        Collection<File> jarFiles = FileUtils.listFiles(new File(langLibPath), new String[]{"jar"}, true);
+        File langDir = new File(langLibPath);
+        if (!langDir.isDirectory()) {
+            return List.of();
+        }
+        Collection<File> jarFiles = FileUtils.listFiles(langDir, new String[]{"jar"}, true);
         List<LangInfo> matchedLangs = new ArrayList<>();
         for (File file : jarFiles) {
             indicator.checkCanceled();
@@ -206,7 +201,7 @@ public class SearchAction extends AbstractButtonAction {
                                     IOUtils.toByteArray(is), searchValue);
                             for (LineMatch match : matches) {
                                 String path = file.getPath();
-                                String language = getLanguage(path, entry.getName());
+                                String language = detectLanguage(path, entry.getName());
                                 matchedLangs.add(new LangInfo(match.lineNumber(), path,
                                         entry.getName(), language, match.text()));
                             }
@@ -220,6 +215,23 @@ public class SearchAction extends AbstractButtonAction {
             }
         }
         return matchedLangs;
+    }
+
+    private static String detectLanguage(String path, String text) {
+        if (path.contains("simpchn") || text.contains("simpchn")) {
+            return "简体中文";
+        } else if (path.contains("tradchn") || text.contains("tradchn")) {
+            return "繁体中文";
+        } else if (path.contains("english") || text.contains("english")) {
+            return "英文";
+        }
+        return "-";
+    }
+
+    private List<LangInfo> readLangFromJar(String homePath, String searchValue,
+                                           ProgressIndicator indicator,
+                                           List<String> warnings) {
+        return scanLanguageJars(homePath, searchValue, indicator, warnings);
     }
 
     static List<LineMatch> findMatchingLines(byte[] content, String searchValue) {

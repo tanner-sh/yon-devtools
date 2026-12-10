@@ -87,6 +87,13 @@ public abstract class AbstractDataSourceDialog extends AbstractDialog {
     protected void onDataSourceLoadingChanged(boolean loading) {
     }
 
+    public void reportDataSourceLoadStatus(@Nullable String message, boolean error) {
+        onDataSourceLoadStatus(message, error);
+    }
+
+    protected void onDataSourceLoadStatus(@Nullable String message, boolean error) {
+    }
+
     @Override
     protected void dispose() {
         dataSourceLoadVersion.incrementAndGet();

@@ -1,14 +1,14 @@
 package com.tanner.devconfig.action;
 
+import com.intellij.ide.actions.RevealFileAction;
 import com.intellij.openapi.actionSystem.AnActionEvent;
-import com.intellij.openapi.ui.Messages;
+import com.intellij.openapi.project.Project;
 import com.tanner.abs.AbstractAnAction;
 import com.tanner.base.UapProjectEnvironment;
+import com.tanner.ui.UapNotifications;
 import org.apache.commons.lang3.StringUtils;
 
-import java.awt.*;
 import java.io.File;
-import java.io.IOException;
 
 /**
  * 打开uap目录
@@ -17,20 +17,18 @@ public class OpenUapHomeAction extends AbstractAnAction {
 
     @Override
     public void doAction(AnActionEvent event) {
-        String ncHomePath = UapProjectEnvironment.getInstance(event.getProject()).getUapHomePath();
+        Project project = event.getProject();
+        UapProjectEnvironment environment = UapProjectEnvironment.getInstance(project);
+        String ncHomePath = environment == null ? null : environment.getUapHomePath();
         if (StringUtils.isBlank(ncHomePath)) {
-            Messages.showErrorDialog("请先配置 NC Home", "错误");
+            UapNotifications.notifyMissingNcHome(project, "请先配置 NC Home 目录后再打开");
             return;
         }
-        boolean exists = new File(ncHomePath).exists();
-        if (!exists) {
-            Messages.showErrorDialog("NC Home 设置错误，请检查：\n" + ncHomePath, "错误");
+        File homeDir = new File(ncHomePath);
+        if (!homeDir.exists()) {
+            UapNotifications.notifyMissingNcHome(project, "当前配置的 NC Home 目录不存在：" + ncHomePath);
             return;
         }
-        try {
-            Desktop.getDesktop().open(new File(ncHomePath));
-        } catch (IOException | UnsupportedOperationException e) {
-            Messages.showErrorDialog("打开文件夹发生错误!\n" + e.getMessage(), "错误");
-        }
+        RevealFileAction.openDirectory(homeDir);
     }
 }

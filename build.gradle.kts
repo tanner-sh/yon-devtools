@@ -1,9 +1,13 @@
 import org.gradle.api.tasks.compile.JavaCompile
 import org.jetbrains.intellij.platform.gradle.IntelliJPlatformType
 import org.jetbrains.intellij.platform.gradle.TestFrameworkType
+import org.jetbrains.kotlin.gradle.dsl.JvmDefaultMode
+import org.jetbrains.kotlin.gradle.dsl.JvmTarget
+import org.jetbrains.kotlin.gradle.dsl.KotlinVersion
 
 plugins {
     id("java")
+    kotlin("jvm") version "2.3.20"
     id("org.jetbrains.intellij.platform") version "2.18.1"
 }
 
@@ -20,6 +24,16 @@ repositories {
 java {
     toolchain {
         languageVersion = JavaLanguageVersion.of(21)
+    }
+}
+
+kotlin {
+    jvmToolchain(21)
+    compilerOptions {
+        jvmTarget = JvmTarget.JVM_21
+        apiVersion = KotlinVersion.KOTLIN_1_9
+        languageVersion = KotlinVersion.KOTLIN_2_1
+        jvmDefault = JvmDefaultMode.NO_COMPATIBILITY
     }
 }
 
@@ -49,7 +63,9 @@ intellijPlatform {
             <h3>2.0.0-SNAPSHOT</h3>
             <ul>
                 <li>Java 基线升级到 21，最低支持 IntelliJ IDEA 2024.2。</li>
-                <li>升级构建体系、PDF、数据库与配置解析依赖。</li>
+                <li>基于 Kotlin UI DSL v2 全面重构插件 UI，移除旧版 Swing .form 与原生文件选择器，对齐 IDEA 原生交互规范。</li>
+                <li>集成配置接入 IDE Settings (Tools -> UAP Dev)，整合底部 UAP Dev 多标签工具窗口（日志监控 + 多语编辑器直跳检索），并将 Action 搜索接入 Search Everywhere。</li>
+                <li>升级构建体系、PDF、数据库与配置解析依赖，全面适配浅色/暗色主题图标与非阻塞气泡通知。</li>
             </ul>
         """.trimIndent()
     }

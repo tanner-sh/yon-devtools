@@ -3,14 +3,13 @@ package com.tanner.datadictionary.action;
 import com.intellij.openapi.fileChooser.FileChooser;
 import com.intellij.openapi.fileChooser.FileChooserDescriptor;
 import com.intellij.openapi.fileChooser.FileChooserDescriptorFactory;
-import com.intellij.openapi.ui.Messages;
-import com.intellij.openapi.vfs.LocalFileSystem;
-import com.intellij.openapi.vfs.VirtualFile;
+import com.intellij.openapi.progress.ProcessCanceledException;
 import com.intellij.openapi.progress.ProgressIndicator;
 import com.intellij.openapi.progress.ProgressManager;
-import com.intellij.openapi.progress.ProcessCanceledException;
 import com.intellij.openapi.progress.Task;
 import com.intellij.openapi.project.Project;
+import com.intellij.openapi.vfs.LocalFileSystem;
+import com.intellij.openapi.vfs.VirtualFile;
 import com.tanner.abs.AbstractButtonAction;
 import com.tanner.abs.AbstractDialog;
 import com.tanner.base.BusinessException;
@@ -19,6 +18,7 @@ import com.tanner.base.DbUtil;
 import com.tanner.datadictionary.entity.TableInfo;
 import com.tanner.datadictionary.tool.DataDictionaryExportTool;
 import com.tanner.devconfig.util.DataSourceUtil.ConnectionSettings;
+import com.tanner.ui.UapNotifications;
 import org.apache.commons.lang3.StringUtils;
 import org.jetbrains.annotations.NotNull;
 
@@ -51,11 +51,12 @@ public class ExportAction extends AbstractButtonAction {
             }
         }
         if (selectedTables.isEmpty()) {
-            Messages.showInfoMessage("请至少选择一张数据表", "提示");
+            UapNotifications.warn(getDialog().getProjectContext(), "未勾选数据表", "请至少勾选一张需要导出的数据表");
             return;
         }
         File desktopPath = new File(System.getProperty("user.home") + File.separator + "Desktop");
-        FileChooserDescriptor descriptor = FileChooserDescriptorFactory.createSingleFolderDescriptor();
+        FileChooserDescriptor descriptor = FileChooserDescriptorFactory.createSingleFolderDescriptor()
+                .withTitle("选择数据字典保存目录");
         VirtualFile virtualFile = FileChooser.chooseFile(descriptor,
                 getDialog().getProjectContext(),
                 LocalFileSystem.getInstance().findFileByIoFile(desktopPath));
@@ -115,13 +116,19 @@ public class ExportAction extends AbstractButtonAction {
                     if (dlg.isCurrentConnection(connectionSettings)) {
                         statusLabel.setText("导出失败");
                     }
-                    Messages.showWarningDialog("导出过程异常\n" + failure.getMessage(), "错误");
+                    UapNotifications.error(project, "导出数据字典失败",
+                            StringUtils.defaultIfBlank(failure.getMessage(), "导出过程发生异常"));
                 } else {
                     progressBar.setValue(100);
                     if (dlg.isCurrentConnection(connectionSettings)) {
-                        statusLabel.setText("导出完成");
+                        statusLabel.setText("导出完成（共 " + selectedTables.size() + " 张表）");
                     }
-                    Messages.showInfoMessage("数据字典导出完成", "完成");
+                    UapNotifications.notifyFileExported(
+                            project,
+                            "数据字典导出完成",
+                            "已导出 " + selectedTables.size() + " 张表的数据字典 (" + exportAs + ")",
+                            new File(virtualFile.getPath())
+                    );
                 }
             }
 
@@ -147,7 +154,7 @@ public class ExportAction extends AbstractButtonAction {
                 }
                 String message = StringUtils.defaultIfBlank(
                         error.getMessage(), error.getClass().getName());
-                Messages.showErrorDialog("导出数据字典失败：\n" + message, "错误");
+                UapNotifications.error(project, "导出数据字典失败", message);
             }
         };
         ProgressManager.getInstance().run(task);

@@ -1,6 +1,9 @@
 package com.tanner.module;
 
 import com.intellij.ide.util.projectWizard.ModuleBuilder;
+import com.intellij.ide.util.projectWizard.ModuleWizardStep;
+import com.intellij.ide.util.projectWizard.WizardContext;
+import com.intellij.openapi.Disposable;
 import com.intellij.openapi.module.ModifiableModuleModel;
 import com.intellij.openapi.module.Module;
 import com.intellij.openapi.module.ModuleType;
@@ -22,11 +25,17 @@ import com.intellij.openapi.vfs.LocalFileSystem;
 import com.intellij.openapi.vfs.VfsUtilCore;
 import com.intellij.openapi.vfs.VirtualFile;
 import com.tanner.base.BusinessException;
+import com.tanner.base.ConfigureFileUtil;
+import com.tanner.ui.UapIcons;
+import com.tanner.ui.UapNotifications;
+import org.apache.commons.lang3.StringUtils;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
+import javax.swing.Icon;
 import java.io.File;
 import java.io.IOException;
+import java.text.MessageFormat;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -38,6 +47,35 @@ public class UapModuleBuilder extends ModuleBuilder {
     private List<Pair<String, String>> mySourcePaths;
     private Library[] libraries;
     private String myCompilerOutputPath;
+    private boolean wizardConfigured;
+    private String wizardNcModuleCode;
+    private boolean wizardBindClasspath = true;
+
+    public void markWizardConfigured(String ncModuleCode, boolean bindClasspath) {
+        this.wizardConfigured = true;
+        this.wizardNcModuleCode = ncModuleCode;
+        this.wizardBindClasspath = bindClasspath;
+    }
+
+    @Override
+    public String getPresentableName() {
+        return "UAP 模块";
+    }
+
+    @Override
+    public String getDescription() {
+        return "创建面向 UAP、NC6x 与 NCC 开发的业务模块，自动生成 META-INF/module.xml";
+    }
+
+    @Override
+    public Icon getNodeIcon() {
+        return UapIcons.ACTION_LOGO;
+    }
+
+    @Override
+    public @Nullable ModuleWizardStep getCustomOptionsStep(WizardContext context, Disposable parentDisposable) {
+        return new UapModuleWizardStep(this);
+    }
 
     @Override
     public ModuleType<?> getModuleType() {
@@ -63,7 +101,36 @@ public class UapModuleBuilder extends ModuleBuilder {
                 }
             }
         }
-        return super.commit(project, model, modulesProvider);
+        List<Module> modules = super.commit(project, model, modulesProvider);
+        if (wizardConfigured && modules != null && !modules.isEmpty()) {
+            initializeWizardModule(project, modules.get(0));
+        }
+        return modules;
+    }
+
+    private void initializeWizardModule(Project project, Module createdModule) {
+        String contentEntryPath = getContentEntryPath();
+        if (StringUtils.isBlank(contentEntryPath)) {
+            return;
+        }
+        try {
+            String ncCode = StringUtils.defaultIfBlank(wizardNcModuleCode, createdModule.getName());
+            ConfigureFileUtil util = new ConfigureFileUtil();
+            File metaInfDir = new File(contentEntryPath, "META-INF");
+            metaInfDir.mkdirs();
+            File moduleXml = new File(metaInfDir, "module.xml");
+            if (!moduleXml.exists()) {
+                String template = util.readTemplate("module.xml");
+                util.outFile(moduleXml, MessageFormat.format(template, ncCode), "gb2312", false);
+                LocalFileSystem.getInstance().refreshAndFindFileByIoFile(metaInfDir);
+            }
+            if (wizardBindClasspath) {
+                com.tanner.base.ProjectManager.getInstance().setModuleLibrary(project, createdModule);
+            }
+        } catch (Exception e) {
+            UapNotifications.warn(project, "模块初始化提示",
+                    "模块已创建，但初始化 UAP 配置或类路径时遇到问题：" + e.getMessage());
+        }
     }
 
     @Override

@@ -2,11 +2,12 @@ package com.tanner.module.action;
 
 import com.intellij.openapi.actionSystem.AnActionEvent;
 import com.intellij.openapi.module.Module;
-import com.intellij.openapi.ui.Messages;
+import com.intellij.openapi.project.Project;
 import com.intellij.openapi.vfs.VirtualFile;
 import com.tanner.abs.AbstractAnAction;
 import com.tanner.base.BusinessException;
 import com.tanner.module.util.ModuleUtil;
+import com.tanner.ui.UapNotifications;
 import org.jetbrains.annotations.NotNull;
 
 import java.io.File;
@@ -18,23 +19,23 @@ public class ConvertToUapModuleAction extends AbstractAnAction {
 
     @Override
     public void doAction(AnActionEvent event) {
-        VirtualFile[] file = getSelectFileArr(event);
-        //暂时这么愚蠢的支持批量
+        Project project = event.getProject();
+        VirtualFile[] files = getSelectFileArr(event);
+        if (files == null || files.length == 0) {
+            return;
+        }
         ModuleUtil util = new ModuleUtil();
-        boolean flag = true;
-        for (VirtualFile f : file) {
+        int converted = 0;
+        for (VirtualFile f : files) {
             try {
-                util.coverToModule(event.getProject(), f.getPath());
+                util.coverToModule(project, f.getPath());
+                converted++;
             } catch (BusinessException businessException) {
-                Messages.showErrorDialog(businessException.getMessage(), "Wrong");
-                flag = false;
-                break;
+                UapNotifications.error(project, "转换 UAP 模块失败", businessException.getMessage());
+                return;
             }
         }
-        if (flag) {
-            Messages.showInfoMessage("Finish", "Success");
-        }
-
+        UapNotifications.info(project, "已转为 UAP 模块", "成功转换 " + converted + " 个模块并绑定 UAP 类路径");
     }
 
     @Override

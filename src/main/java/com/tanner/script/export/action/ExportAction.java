@@ -1,9 +1,8 @@
 package com.tanner.script.export.action;
 
-import com.intellij.openapi.ui.Messages;
+import com.intellij.openapi.progress.ProcessCanceledException;
 import com.intellij.openapi.progress.ProgressIndicator;
 import com.intellij.openapi.progress.ProgressManager;
-import com.intellij.openapi.progress.ProcessCanceledException;
 import com.intellij.openapi.progress.Task;
 import com.intellij.openapi.project.Project;
 import com.tanner.abs.AbstractButtonAction;
@@ -11,16 +10,16 @@ import com.tanner.abs.AbstractDialog;
 import com.tanner.base.BusinessException;
 import com.tanner.devconfig.util.DataSourceUtil;
 import com.tanner.devconfig.util.DataSourceUtil.ConnectionSettings;
-import com.tanner.script.export.util.ScriptExportTool;
 import com.tanner.script.export.dlg.ScriptExportDlg;
+import com.tanner.script.export.util.ScriptExportTool;
+import com.tanner.ui.UapNotifications;
 import org.apache.commons.lang3.StringUtils;
 import org.jetbrains.annotations.NotNull;
 
-import javax.swing.*;
 import java.awt.event.ActionEvent;
+import java.io.File;
 
 public class ExportAction extends AbstractButtonAction {
-
 
     public ExportAction(AbstractDialog dialog) {
         super(dialog);
@@ -29,22 +28,20 @@ public class ExportAction extends AbstractButtonAction {
     @Override
     public void doAction(ActionEvent event) throws BusinessException {
         ScriptExportDlg dlg = (ScriptExportDlg) getDialog();
-        String exportPath = dlg.exportPathField().getText();
+        String exportPath = dlg.exportPathField().getText().trim();
         if (StringUtils.isEmpty(exportPath)) {
-            Messages.showWarningDialog("请选择导出路径", "提示");
-            return;
+            throw new BusinessException("请选择脚本保存目录");
         }
         ConnectionSettings settings = DataSourceUtil.getConnectionSettings(dlg);
-        String heavyNodeCode = dlg.heavyNodeCodeField().getText();
-        String lightNodeCode = dlg.lightNodeCodeField().getText();
-        String mdName = dlg.metadataNameField().getText();
-        String mdModule = dlg.metadataModuleField().getText();
+        String heavyNodeCode = dlg.heavyNodeCodeField().getText().trim();
+        String lightNodeCode = dlg.lightNodeCodeField().getText().trim();
+        String mdName = dlg.metadataNameField().getText().trim();
+        String mdModule = dlg.metadataModuleField().getText().trim();
         int exportMode = dlg.exportModeBox().getSelectedIndex();
         boolean spiltGo = dlg.splitGoCheckBox().isSelected();
         Project project = getDialog().getProjectContext();
-        JButton exportButton = dlg.exportButton();
-        exportButton.setEnabled(false);
-        Task.Backgroundable task = new Task.Backgroundable(project, "Exporting SQL scripts...",
+        dlg.setExporting(true);
+        Task.Backgroundable task = new Task.Backgroundable(project, "正在导出 UAP SQL 脚本…",
                 true) {
             private Exception failure;
 
@@ -68,34 +65,40 @@ public class ExportAction extends AbstractButtonAction {
 
             @Override
             public void onSuccess() {
-                if (isUnavailable()) {
-                    return;
+                if (!isUnavailable()) {
+                    dlg.setExporting(false);
                 }
-                exportButton.setEnabled(true);
                 if (failure != null) {
-                    Messages.showWarningDialog("导出脚本异常\n" + failure.getMessage(), "错误");
+                    UapNotifications.error(project, "导出脚本失败",
+                            StringUtils.defaultIfBlank(failure.getMessage(), "未知异常"));
                 } else {
-                    Messages.showInfoMessage("导出完毕", "提示");
+                    UapNotifications.notifyFileExported(
+                            project,
+                            "SQL 脚本导出完成",
+                            "脚本已导出至 " + exportPath,
+                            new File(exportPath)
+                    );
+                    if (!isUnavailable()) {
+                        dlg.closeAfterExport();
+                    }
                 }
             }
 
             @Override
             public void onCancel() {
-                if (isUnavailable()) {
-                    return;
+                if (!isUnavailable()) {
+                    dlg.setExporting(false);
                 }
-                exportButton.setEnabled(true);
             }
 
             @Override
             public void onThrowable(@NotNull Throwable error) {
-                if (isUnavailable()) {
-                    return;
+                if (!isUnavailable()) {
+                    dlg.setExporting(false);
                 }
-                exportButton.setEnabled(true);
                 String message = StringUtils.defaultIfBlank(
                         error.getMessage(), error.getClass().getName());
-                Messages.showErrorDialog("导出脚本异常\n" + message, "错误");
+                UapNotifications.error(project, "导出脚本失败", message);
             }
         };
         ProgressManager.getInstance().run(task);

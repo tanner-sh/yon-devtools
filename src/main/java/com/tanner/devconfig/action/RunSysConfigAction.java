@@ -1,9 +1,10 @@
 package com.tanner.devconfig.action;
 
 import com.intellij.openapi.actionSystem.AnActionEvent;
-import com.intellij.openapi.ui.Messages;
+import com.intellij.openapi.project.Project;
 import com.tanner.abs.AbstractAnAction;
 import com.tanner.base.UapProjectEnvironment;
+import com.tanner.ui.UapNotifications;
 import org.apache.commons.lang3.StringUtils;
 
 import java.io.File;
@@ -15,17 +16,19 @@ public class RunSysConfigAction extends AbstractAnAction {
 
     @Override
     public void doAction(AnActionEvent event) {
-        String ncHomePath = UapProjectEnvironment.getInstance(event.getProject()).getUapHomePath();
+        Project project = event.getProject();
+        UapProjectEnvironment environment = UapProjectEnvironment.getInstance(project);
+        String ncHomePath = environment == null ? null : environment.getUapHomePath();
         if (StringUtils.isBlank(ncHomePath)) {
-            Messages.showErrorDialog("请先配置 NC Home", "错误");
+            UapNotifications.notifyMissingNcHome(project, "请先配置 NC Home 目录后再启动 sysConfig");
             return;
         }
-        boolean exists = new File(ncHomePath).exists();
-        if (!exists) {
-            Messages.showErrorDialog("NC Home 设置错误，请检查：\n" + ncHomePath, "错误");
+        File homeDir = new File(ncHomePath);
+        if (!homeDir.exists()) {
+            UapNotifications.notifyMissingNcHome(project, "当前配置的 NC Home 目录不存在：" + ncHomePath);
             return;
         }
-        String osName = System.getProperty("os.name");
+        String osName = System.getProperty("os.name", "");
         try {
             File script;
             ProcessBuilder processBuilder;
@@ -36,16 +39,18 @@ public class RunSysConfigAction extends AbstractAnAction {
                 script = new File(ncHomePath, "bin" + File.separator + "sysConfig.sh");
                 processBuilder = new ProcessBuilder("sh", script.getAbsolutePath());
             } else {
-                Messages.showInfoMessage("不支持的操作系统：" + osName, "提示");
+                UapNotifications.warn(project, "不支持的操作系统", "暂不支持在 " + osName + " 上直接运行 sysConfig");
                 return;
             }
             if (!script.isFile()) {
-                Messages.showErrorDialog("找不到 sysConfig 脚本:\n" + script, "错误");
+                UapNotifications.error(project, "未找到 sysConfig 脚本", script.getAbsolutePath());
                 return;
             }
-            processBuilder.directory(new File(ncHomePath)).start();
+            processBuilder.directory(homeDir).start();
+            UapNotifications.info(project, "已启动 sysConfig", script.getName());
         } catch (Exception e) {
-            Messages.showErrorDialog("运行异常：" + e.getMessage(), "错误");
+            UapNotifications.error(project, "启动 sysConfig 失败",
+                    StringUtils.defaultIfBlank(e.getMessage(), e.getClass().getSimpleName()));
         }
     }
 

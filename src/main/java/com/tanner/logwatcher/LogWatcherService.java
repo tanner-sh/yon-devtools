@@ -30,6 +30,7 @@ public class LogWatcherService implements Disposable {
 
     private final String[] logFileNames = {"nc-log.log"};
     private volatile boolean disposed;
+    private volatile boolean paused;
     private volatile long watchVersion;
     private volatile ConsoleView consoleView;
     private final Charset charset = Charset.forName("GB2312");
@@ -181,9 +182,17 @@ public class LogWatcherService implements Disposable {
         pendingOutput.offer(message);
     }
 
+    public void setPaused(boolean paused) {
+        this.paused = paused;
+    }
+
+    public boolean isPaused() {
+        return paused;
+    }
+
     private void flushPendingOutput() {
         ConsoleView currentConsole = consoleView;
-        if (currentConsole == null || disposed || pendingOutput.isEmpty()) {
+        if (currentConsole == null || disposed || paused || pendingOutput.isEmpty()) {
             return;
         }
         String text = drainMessages(pendingOutput, 500);

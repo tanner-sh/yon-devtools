@@ -2,7 +2,6 @@ package com.tanner.devconfig.util;
 
 import com.intellij.openapi.application.ApplicationManager;
 import com.intellij.openapi.application.ModalityState;
-import com.intellij.openapi.ui.Messages;
 import com.tanner.abs.AbstractDataSourceDialog;
 import com.tanner.base.BusinessException;
 import com.tanner.base.UapProjectEnvironment;
@@ -12,6 +11,7 @@ import com.tanner.devconfig.DevConfigDialog;
 import com.tanner.prop.entity.DataSourceMeta;
 import com.tanner.prop.entity.ToolUtils;
 import com.tanner.prop.xml.PropXml;
+import com.tanner.ui.UapNotifications;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.commons.lang3.Strings;
 
@@ -37,8 +37,9 @@ public class DataSourceUtil {
             DataSourceSnapshot snapshot = loadDataSourceSnapshot(homePath);
             applyDataSourceSnapshot(dialog, snapshot);
             dialog.markDataSourcesLoaded(homePath, snapshot.propXml());
+            dialog.reportDataSourceLoadStatus("已加载 " + snapshot.sourceMetas().length + " 个数据源", false);
         } catch (Exception exception) {
-            Messages.showErrorDialog("加载数据源配置失败:\n" + exception.getMessage(), "错误");
+            dialog.reportDataSourceLoadStatus("加载数据源配置失败：" + exception.getMessage(), true);
         }
     }
 
@@ -47,9 +48,11 @@ public class DataSourceUtil {
         String homePath = getHomePath(dialog);
         if (StringUtils.isBlank(homePath)) {
             setLoading(dialog, false);
+            dialog.reportDataSourceLoadStatus("请选择包含 ierp/bin/prop.xml 的 NC Home 目录", false);
             return;
         }
         setLoading(dialog, true);
+        dialog.reportDataSourceLoadStatus("正在读取数据源配置…", false);
         ApplicationManager.getApplication().executeOnPooledThread(() -> {
             DataSourceSnapshot snapshot = null;
             Exception failure = null;
@@ -78,17 +81,17 @@ public class DataSourceUtil {
                 }
                 try {
                     if (finalFailure != null) {
-                        Messages.showErrorDialog(dialog.getProjectContext(),
-                                "加载数据源配置失败:\n" + finalFailure.getMessage(), "错误");
+                        dialog.reportDataSourceLoadStatus(finalFailure.getMessage(), true);
                     } else {
                         applyDataSourceSnapshot(dialog, finalSnapshot);
                         if (dialog.isCurrentDataSourceLoad(loadVersion)) {
                             dialog.markDataSourcesLoaded(homePath, finalSnapshot.propXml());
+                            dialog.reportDataSourceLoadStatus(
+                                    "已加载 " + finalSnapshot.sourceMetas().length + " 个数据源", false);
                         }
                     }
                 } catch (RuntimeException exception) {
-                    Messages.showErrorDialog(dialog.getProjectContext(),
-                            "更新数据源界面失败:\n" + exception.getMessage(), "错误");
+                    dialog.reportDataSourceLoadStatus("更新数据源界面失败：" + exception.getMessage(), true);
                 } finally {
                     if (dialog.isCurrentDataSourceLoad(loadVersion)) {
                         setLoading(dialog, false);
@@ -317,9 +320,10 @@ public class DataSourceUtil {
                 dlg.databaseTypeBox().setSelectedIndex(-1);
                 fillCombo(dlg.driverBox(), null, dlg);
                 if (type != null) {
-                    Messages.showMessageDialog(
-                            MessageFormat.format("找不到指定的数据源类型：{0}", type), "提示",
-                            Messages.getInformationIcon());
+                    dlg.reportDataSourceLoadStatus(
+                            MessageFormat.format("当前 NC Home 未找到数据库类型驱动定义：{0}", type), true);
+                    UapNotifications.warn(dlg.getProjectContext(), "未找到驱动类型",
+                            MessageFormat.format("当前 NC Home 未找到数据源类型：{0}", type));
                 }
             }
             fillDBConnUrl(dlg, meta.getDatabaseUrl());

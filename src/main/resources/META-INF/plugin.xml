@@ -1,130 +1,172 @@
 <idea-plugin>
     <actions>
-        <action class="com.tanner.module.action.ConvertToUapModuleAction" description="转为uap模块"
+        <action class="com.tanner.module.action.ConvertToUapModuleAction"
+                description="将选中目录转为 UAP 模块并绑定类路径"
                 icon="AllIcons.Actions.ModuleDirectory"
-                id="dev.module.conver" text="转为uap模块">
-            <add-to-group anchor="last" group-id="ProjectViewPopupMenu"/>
-        </action>
-        <action class="com.tanner.module.action.CreateNewUapModuleAction" description="新建uap模块"
-                icon="AllIcons.Actions.ModuleDirectory"
-                id="dev.module.newmodule" text="新建uap模块">
+                id="dev.module.conver"
+                text="转为 UAP 模块"/>
+
+        <action class="com.tanner.module.action.CreateNewUapModuleAction"
+                description="创建标准 UAP 业务模块"
+                icon="/img/logo.svg"
+                id="dev.module.newmodule"
+                text="新建 UAP 模块…">
             <add-to-group anchor="before" group-id="NewGroup" relative-to-action="NewModule"/>
         </action>
-        <action class="com.tanner.module.action.CreateUapComponentAction" description="新建uap组件"
-                icon="AllIcons.Actions.ModuleDirectory"
-                id="dev.module.newcomponent" text="新建uap组件">
-            <add-to-group anchor="last" group-id="ProjectViewPopupMenu"/>
+
+        <action class="com.tanner.module.action.CreateUapComponentAction"
+                description="在当前 UAP 模块下创建标准业务组件"
+                icon="AllIcons.Nodes.Module"
+                id="dev.module.newcomponent"
+                text="新建 UAP 组件…">
             <add-to-group anchor="before" group-id="NewGroup" relative-to-action="NewModule"/>
         </action>
-        <action class="com.tanner.extend.action.CopyExtendAction" description="复制鉴权文件到nchome"
+
+        <action class="com.tanner.extend.action.CopyExtendAction"
+                description="同步前端鉴权与 Action XML 配置文件到 NC Home"
+                icon="AllIcons.Nodes.SecurityRole"
                 id="dev.extend.copy"
-                text="复制鉴权文件到nchome">
-            <add-to-group anchor="last" group-id="ProjectViewPopupMenu"/>
-        </action>
-        <action class="com.tanner.upm.action.CopyUpmAction" description="复制upm文件到nchome"
+                text="同步鉴权文件到 NC Home"/>
+
+        <action class="com.tanner.upm.action.CopyUpmAction"
+                description="同步 UPM 与 REST 接口配置文件到 NC Home"
+                icon="AllIcons.Actions.BuildLoadChanges"
                 id="copy.upm.copy"
-                text="复制upm文件到nchome">
-            <add-to-group anchor="last" group-id="ProjectViewPopupMenu"/>
-        </action>
-        <action class="com.tanner.library.action.LibrariesSetAction" description="设置uap类路径"
+                text="同步 UPM 配置到 NC Home"/>
+
+        <action class="com.tanner.library.action.LibrariesSetAction"
+                description="刷新并绑定当前模块的 UAP 类路径依赖"
+                icon="AllIcons.Nodes.PpLibFolder"
                 id="dev.set.libraries"
-                popup="true" text="设置uap类路径">
-            <add-to-group anchor="last" group-id="ProjectViewPopupMenu"/>
-        </action>
+                text="同步 UAP 类路径"/>
+
         <action class="com.tanner.patcher.action.ExportPatcherAction"
-                description="导出uap补丁"
+                description="将所选文件打包导出为标准 UAP 补丁包"
+                icon="AllIcons.Vcs.Patch"
                 id="dev.patcher.export"
-                text="导出uap补丁">
+                text="导出 UAP 补丁…">
             <add-to-group anchor="last" group-id="ChangesViewPopupMenu"/>
-            <add-to-group anchor="last" group-id="ProjectViewPopupMenu"/>
             <add-to-group anchor="last" group-id="Vcs.Log.ChangesBrowser.Popup"/>
         </action>
+
         <action class="com.tanner.devconfig.action.DevConfigAction"
-                description="集成配置"
+                description="配置当前项目的 NC Home、数据源与启动模块"
+                icon="AllIcons.General.Settings"
                 id="dev.config"
-                popup="true"
-                text="集成配置">
-        </action>
+                text="UAP 集成配置…"/>
+
         <action class="com.tanner.devconfig.action.OpenUapHomeAction"
-                description="打开uap目录"
+                description="在系统文件管理器中打开当前 NC Home 目录"
+                icon="AllIcons.Actions.MenuOpen"
                 id="dev.openuaphome"
-                popup="true"
-                text="打开UAP目录">
-        </action>
+                text="打开 NC Home 目录"/>
+
         <action class="com.tanner.devconfig.action.RunSysConfigAction"
-                description="运行sysConfig"
+                description="启动 NC Home 下的 sysConfig 配置工具"
+                icon="AllIcons.Actions.Execute"
                 id="dev.runsysconfig"
-                popup="true"
-                text="运行sysConfig">
-        </action>
+                text="启动 sysConfig"/>
+
         <action class="com.tanner.devconfig.action.ClearClientCacheAction"
-                description="清除客户端缓存"
+                description="清理本地用户目录下的 NCCACHE 客户端缓存"
+                icon="AllIcons.Actions.GC"
                 id="dev.clearclientcache"
-                popup="true"
-                text="清除客户端缓存">
-        </action>
+                text="清除客户端缓存"/>
+
         <action class="com.tanner.devconfig.action.ScriptExportAction"
-                description="导出uap相关脚本"
+                description="导出节点编码或关联元数据的预置 SQL 脚本"
+                icon="AllIcons.ToolbarDecorator.Export"
                 id="dev.script.export"
-                popup="true"
-                text="脚本导出">
-        </action>
+                text="导出预置 SQL 脚本…"/>
+
         <action class="com.tanner.devconfig.action.ActionSearchAction"
-                description="搜索Action"
+                description="在 Search Everywhere 中检索并跳转到 NCC Action 类"
+                icon="AllIcons.Actions.Find"
                 id="dev.actionsearch"
-                popup="true"
-                text="搜索Action">
-        </action>
+                text="搜索 UAP Action…"/>
+
         <action class="com.tanner.datadictionary.action.ExportDataDictionaryAction"
-                description="导出数据字典"
+                description="导出数据库表结构数据字典（支持 PDF / Markdown / HTML）"
+                icon="AllIcons.Nodes.DataTables"
                 id="dev.datadictionary.export"
-                text="导出数据字典">
-        </action>
+                text="导出数据字典…"/>
+
         <action class="com.tanner.langsearch.LangSearchAction"
-                description="多语搜索"
+                description="在底部工具窗口检索 NC Home 多语资源包并跳转到对应行"
+                icon="AllIcons.Nodes.ResourceBundle"
                 id="dev.langsearch"
-                text="多语搜索">
-        </action>
+                text="多语资源检索"/>
+
         <action class="com.tanner.debug.action.NewServerApplicationAction"
-                description="server application"
+                description="生成 UAP 服务端 (Middleware Server) 启动与调试配置"
+                icon="AllIcons.Nodes.Console"
                 id="dev.application.server.create"
-                text="server application"/>
+                text="创建服务端配置 (Server)"/>
+
         <action class="com.tanner.debug.action.NewClientApplicationAction"
-                description="client application"
+                description="生成 UAP Swing 客户端 (NCApplet) 启动与调试配置"
+                icon="AllIcons.RunConfigurations.Application"
                 id="dev.application.client.create"
-                text="client application"/>
+                text="创建客户端配置 (Client)"/>
+
         <group class="com.tanner.debug.action.AppGroupAction"
-               description="调试..."
+               description="生成 UAP 调试运行配置"
+               icon="AllIcons.Actions.StartDebugger"
                id="dev.debug"
                popup="true"
-               text="调试...">
-            <add-to-group anchor="last" group-id="ProjectViewPopupMenu"/>
-            <reference id="dev.application.client.create"/>
+               text="生成运行配置">
             <reference id="dev.application.server.create"/>
+            <reference id="dev.application.client.create"/>
         </group>
-        <group description="集成配置" icon="/img/logo.svg" id="dev.group" popup="true" text="集成配置">
+
+        <group description="UAP 开发辅助菜单"
+               icon="/img/logo.svg"
+               id="dev.project.popup"
+               popup="true"
+               text="UAP Dev">
+            <add-to-group anchor="last" group-id="ProjectViewPopupMenu"/>
+            <reference id="dev.module.newcomponent"/>
+            <reference id="dev.module.conver"/>
+            <separator/>
+            <reference id="dev.extend.copy"/>
+            <reference id="copy.upm.copy"/>
+            <reference id="dev.set.libraries"/>
+            <separator/>
+            <reference id="dev.patcher.export"/>
+            <reference id="dev.debug"/>
+        </group>
+
+        <group description="UAP 开发工具与环境配置"
+               icon="/img/logo.svg"
+               id="dev.group"
+               popup="true"
+               text="UAP Dev">
             <add-to-group anchor="first" group-id="ToolbarRunGroup"/>
             <add-to-group anchor="last" group-id="ToolsMenu"/>
-            <add-to-group anchor="last" group-id="MainMenu"/>
-            <!--添加到bar显示-->
             <reference id="dev.config"/>
             <reference id="dev.openuaphome"/>
             <reference id="dev.runsysconfig"/>
             <reference id="dev.clearclientcache"/>
+            <separator/>
             <reference id="dev.script.export"/>
-            <reference id="dev.actionsearch"/>
             <reference id="dev.datadictionary.export"/>
+            <separator/>
+            <reference id="dev.actionsearch"/>
             <reference id="dev.langsearch"/>
         </group>
     </actions>
+
     <change-notes><![CDATA[
       <h3>2.0.0-SNAPSHOT</h3>
       <ul>
           <li>Java 基线升级到 21，最低支持 IntelliJ IDEA 2024.2。</li>
-          <li>升级构建体系、PDF、数据库与配置解析依赖。</li>
+          <li>基于 Kotlin UI DSL v2 全面重构插件 UI，移除旧版 Swing .form 与原生文件选择器，对齐 IDEA 原生交互规范。</li>
+          <li>集成配置接入 IDE Settings (Tools -> UAP Dev)，整合底部 UAP Dev 多标签工具窗口（日志监控 + 多语编辑器直跳检索），并将 Action 搜索接入 Search Everywhere。</li>
+          <li>升级构建体系、PDF、数据库与配置解析依赖，全面适配浅色/暗色主题图标与非阻塞气泡通知。</li>
       </ul>
     ]]>
     </change-notes>
+
     <description><![CDATA[
       UAP-DEV is an IntelliJ IDEA plugin for UAP, NC6x, and NCC development.<br>
       一款面向 UAP、NC6x 和 NCC 开发场景的 IntelliJ IDEA 插件。<br>
@@ -134,19 +176,25 @@
         支持在项目级别保存 NC Home 与数据源设置，帮助开发者减少重复配置和手工文件操作。
       </p>
     ]]></description>
+
     <extensions defaultExtensionNs="com.intellij">
+        <projectConfigurable
+                id="com.tanner.devconfig.configurable"
+                parentId="tools"
+                displayName="UAP Dev"
+                instance="com.tanner.devconfig.UapDevConfigurable"/>
+        <searchEverywhereContributor
+                implementation="com.tanner.actionsearch.UapActionSearchEverywhereContributor$Factory"/>
         <toolWindow
-                id="LogWatcher"
+                id="UAP Dev"
                 factoryClass="com.tanner.logwatcher.LogWatcherToolWindowFactory"
                 anchor="bottom"
-                icon="/img/log.svg"
-        />
-    </extensions>
-    <extensions defaultExtensionNs="com.intellij">
+                icon="/img/log.svg"/>
         <moduleType id="NCCMODULE" implementationClass="com.tanner.module.UapModuleType"/>
         <projectService serviceImplementation="com.tanner.base.UapProjectEnvironment"/>
         <notificationGroup id="Task Notification Group" displayType="BALLOON"/>
     </extensions>
+
     <id>uap-dev-2022</id>
     <idea-version since-build="242"/>
     <depends>com.intellij.modules.platform</depends>

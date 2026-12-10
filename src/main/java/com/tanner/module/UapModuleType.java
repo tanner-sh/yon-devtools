@@ -1,7 +1,7 @@
 package com.tanner.module;
 
-import com.intellij.icons.AllIcons;
 import com.intellij.openapi.module.ModuleType;
+import com.tanner.ui.UapIcons;
 import org.jetbrains.annotations.Nls;
 import org.jetbrains.annotations.NotNull;
 
@@ -10,13 +10,12 @@ import javax.swing.*;
 public class UapModuleType extends ModuleType<UapModuleBuilder> {
 
     public UapModuleType() {
-        this("JAVA_MODULE");
+        this("NCCMODULE");
     }
 
     protected UapModuleType(String id) {
         super(id);
     }
-
 
     @Override
     public @NotNull UapModuleBuilder createModuleBuilder() {
@@ -25,16 +24,16 @@ public class UapModuleType extends ModuleType<UapModuleBuilder> {
 
     @Override
     public @NotNull @Nls(capitalization = Nls.Capitalization.Title) String getName() {
-        return "ncc-dev-module";
+        return "UAP 模块";
     }
 
     @Override
     public @NotNull @Nls(capitalization = Nls.Capitalization.Sentence) String getDescription() {
-        return "ncc-dev-module";
+        return "创建面向 UAP、NC6x 与 NCC 开发的业务模块";
     }
 
     @Override
-    public @NotNull Icon getNodeIcon(boolean b) {
-        return AllIcons.Nodes.Module;
+    public @NotNull Icon getNodeIcon(boolean isOpened) {
+        return UapIcons.ACTION_LOGO;
     }
 }

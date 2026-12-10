@@ -5,8 +5,8 @@ import com.intellij.openapi.progress.ProgressIndicator;
 import com.intellij.openapi.progress.ProgressManager;
 import com.intellij.openapi.progress.Task;
 import com.intellij.openapi.project.Project;
-import com.intellij.openapi.ui.Messages;
 import com.tanner.abs.AbstractAnAction;
+import com.tanner.ui.UapNotifications;
 import org.apache.commons.io.FileUtils;
 import org.jetbrains.annotations.NotNull;
 
@@ -42,9 +42,9 @@ public class ClearClientCacheAction extends AbstractAnAction {
             @Override
             public void onSuccess() {
                 if (failure != null) {
-                    Messages.showErrorDialog("删除文件异常：\n" + failure.getMessage(), "错误");
+                    UapNotifications.error(project, "清除客户端缓存失败", failure.getMessage());
                 } else {
-                    Messages.showInfoMessage("客户端缓存已清除", "完成");
+                    UapNotifications.info(project, "客户端缓存已清除", "已清理用户目录下的 NCCACHE 缓存");
                 }
             }
         };

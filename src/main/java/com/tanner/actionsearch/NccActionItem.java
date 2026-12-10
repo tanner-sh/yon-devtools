@@ -1,5 +1,6 @@
 package com.tanner.actionsearch;
 
+import com.intellij.icons.AllIcons;
 import com.intellij.navigation.ItemPresentation;
 import com.intellij.navigation.NavigationItem;
 import com.intellij.openapi.util.NlsSafe;
@@ -48,12 +49,17 @@ public class NccActionItem implements NavigationItem {
         return new ItemPresentation() {
             @Override
             public @NlsSafe @Nullable String getPresentableText() {
-                return getLabel() + ":" + getClazz();
+                return (label == null || label.isBlank() ? name : label) + " [" + name + "]";
+            }
+
+            @Override
+            public @NlsSafe @Nullable String getLocationString() {
+                return clazz;
             }
 
             @Override
             public @Nullable Icon getIcon(boolean unused) {
-                return null;
+                return AllIcons.Nodes.Class;
             }
         };
     }

@@ -1,9 +1,8 @@
 package com.tanner.datadictionary.action;
 
-import com.intellij.openapi.ui.Messages;
+import com.intellij.openapi.progress.ProcessCanceledException;
 import com.intellij.openapi.progress.ProgressIndicator;
 import com.intellij.openapi.progress.ProgressManager;
-import com.intellij.openapi.progress.ProcessCanceledException;
 import com.intellij.openapi.progress.Task;
 import com.intellij.openapi.project.Project;
 import com.tanner.abs.AbstractButtonAction;
@@ -15,6 +14,7 @@ import com.tanner.datadictionary.engine.IEngine;
 import com.tanner.datadictionary.entity.TableInfo;
 import com.tanner.devconfig.util.DataSourceUtil;
 import com.tanner.devconfig.util.DataSourceUtil.ConnectionSettings;
+import com.tanner.ui.UapNotifications;
 import org.apache.commons.lang3.StringUtils;
 import org.jetbrains.annotations.NotNull;
 
@@ -96,8 +96,9 @@ public class LoadAction extends AbstractButtonAction {
                 restoreUi();
                 if (failure != null) {
                     if (dlg.isCurrentConnection(connectionSettings)) {
-                        statusLabel.setText("加载失败");
-                        Messages.showErrorDialog(failure.getMessage(), "错误");
+                        statusLabel.setText("加载失败：" + StringUtils.defaultIfBlank(failure.getMessage(), "连接异常"));
+                        UapNotifications.error(project, "加载数据表失败",
+                                StringUtils.defaultIfBlank(failure.getMessage(), "未知错误"));
                     }
                     return;
                 }
@@ -132,7 +133,7 @@ public class LoadAction extends AbstractButtonAction {
                 statusLabel.setText("加载失败");
                 String message = StringUtils.defaultIfBlank(
                         error.getMessage(), error.getClass().getName());
-                Messages.showErrorDialog("加载数据表失败：\n" + message, "错误");
+                UapNotifications.error(project, "加载数据表失败", message);
             }
         };
         ProgressManager.getInstance().run(task);

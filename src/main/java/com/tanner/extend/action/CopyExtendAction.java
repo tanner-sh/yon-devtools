@@ -7,11 +7,12 @@ import com.intellij.openapi.progress.ProgressIndicator;
 import com.intellij.openapi.progress.ProgressManager;
 import com.intellij.openapi.progress.Task;
 import com.intellij.openapi.project.Project;
-import com.intellij.openapi.ui.Messages;
 import com.intellij.openapi.vfs.VirtualFile;
 import com.tanner.abs.AbstractAnAction;
 import com.tanner.base.ModuleRootUtil;
 import com.tanner.base.UapProjectEnvironment;
+import com.tanner.ui.UapNotifications;
+import org.apache.commons.lang3.StringUtils;
 import org.jetbrains.annotations.NotNull;
 
 import java.io.File;
@@ -28,9 +29,13 @@ public class CopyExtendAction extends AbstractAnAction {
             return;
         }
         String homePath = environment.getUapHomePath();
+        if (StringUtils.isBlank(homePath)) {
+            UapNotifications.notifyMissingNcHome(project, "请先配置 NC Home 后再复制鉴权文件");
+            return;
+        }
         Path source = selected == null ? null : Path.of(selected.getPath());
         Task.Backgroundable task = new Task.Backgroundable(project,
-                "Copying authorization files...", true) {
+                "正在复制鉴权文件到 NC Home…", true) {
             private int copied;
             private Exception failure;
 
@@ -48,11 +53,13 @@ public class CopyExtendAction extends AbstractAnAction {
             @Override
             public void onSuccess() {
                 if (failure != null) {
-                    Messages.showErrorDialog(failure.getMessage(), "Error");
+                    UapNotifications.error(project, "复制鉴权文件失败",
+                            StringUtils.defaultIfBlank(failure.getMessage(), "未知错误"));
                 } else if (copied == 0) {
-                    Messages.showWarningDialog("未找到可复制的鉴权 XML 文件", "Tips");
+                    UapNotifications.warn(project, "未找到鉴权文件", "当前目录下未找到可复制的鉴权 XML 文件");
                 } else {
-                    Messages.showInfoMessage("Copied " + copied + " file(s)", "Tips");
+                    UapNotifications.info(project, "鉴权文件已同步",
+                            "已成功复制 " + copied + " 个鉴权配置文件到 NC Home");
                 }
             }
         };

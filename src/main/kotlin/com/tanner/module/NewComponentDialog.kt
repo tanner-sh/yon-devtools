@@ -1,0 +1,192 @@
+package com.tanner.module
+
+import com.intellij.openapi.actionSystem.AnActionEvent
+import com.intellij.openapi.actionSystem.CommonDataKeys
+import com.intellij.openapi.application.ApplicationManager
+import com.intellij.openapi.roots.ModuleRootManager
+import com.intellij.openapi.ui.DialogPanel
+import com.intellij.openapi.ui.DialogWrapper
+import com.intellij.openapi.ui.ValidationInfo
+import com.intellij.openapi.util.io.FileUtil
+import com.intellij.openapi.vfs.LocalFileSystem
+import com.intellij.ui.DocumentAdapter
+import com.intellij.ui.components.JBTextField
+import com.intellij.ui.dsl.builder.AlignX
+import com.intellij.ui.dsl.builder.COLUMNS_LARGE
+import com.intellij.ui.dsl.builder.columns
+import com.intellij.ui.dsl.builder.panel
+import com.tanner.base.BusinessException
+import com.tanner.base.ConfigureFileUtil
+import com.tanner.base.ProjectManager
+import com.tanner.ui.UapNotifications
+import java.io.File
+import java.text.MessageFormat
+import javax.swing.Action
+import javax.swing.JComponent
+import javax.swing.event.DocumentEvent
+
+class NewComponentDialog(private val event: AnActionEvent) : DialogWrapper(event.project) {
+
+    private val letterOnlyRegex = Regex("[a-zA-Z]+")
+    private val nameField = JBTextField()
+    private val displayField = JBTextField()
+    private var displayManuallyEdited = false
+    private var syncingDisplay = false
+    private val moduleRootPath: String = event.getData(CommonDataKeys.VIRTUAL_FILE)?.path.orEmpty()
+    private val centerPanel: DialogPanel
+
+    init {
+        nameField.emptyText.text = "例如：billmanage（仅英文字母）"
+        displayField.emptyText.text = "例如：billmanage（仅英文字母）"
+
+        centerPanel = panel {
+            row("所属模块：") {
+                label(File(moduleRootPath).name.ifEmpty { "-" })
+            }
+            row("组件编码：") {
+                cell(nameField)
+                    .columns(COLUMNS_LARGE)
+                    .align(AlignX.FILL)
+                    .focused()
+                    .comment("仅限英文字母，将创建组件目录及 src/public、src/private、src/client 源码根")
+                    .validationOnInput { validateComponentField(it.text, "组件编码", checkDuplicate = true) }
+                    .validationOnApply { validateComponentField(it.text, "组件编码", checkDuplicate = true) }
+            }
+            row("显示名称：") {
+                cell(displayField)
+                    .columns(COLUMNS_LARGE)
+                    .align(AlignX.FILL)
+                    .comment("写入 component.xml 与 manifest.xml 的 displayName 属性")
+                    .validationOnInput { validateComponentField(it.text, "显示名称", checkDuplicate = false) }
+                    .validationOnApply { validateComponentField(it.text, "显示名称", checkDuplicate = false) }
+            }
+        }
+
+        nameField.document.addDocumentListener(object : DocumentAdapter() {
+            override fun textChanged(e: DocumentEvent) {
+                if (!displayManuallyEdited) {
+                    syncingDisplay = true
+                    try {
+                        displayField.text = nameField.text.trim()
+                    } finally {
+                        syncingDisplay = false
+                    }
+                }
+            }
+        })
+        displayField.document.addDocumentListener(object : DocumentAdapter() {
+            override fun textChanged(e: DocumentEvent) {
+                if (!syncingDisplay) {
+                    displayManuallyEdited = displayField.text.trim() != nameField.text.trim()
+                }
+            }
+        })
+
+        title = "新建 UAP 组件"
+        isResizable = true
+        init()
+        okAction.putValue(Action.NAME, "创建")
+        cancelAction.putValue(Action.NAME, "取消")
+    }
+
+    private fun validateComponentField(raw: String, label: String, checkDuplicate: Boolean): ValidationInfo? {
+        val value = raw.trim()
+        if (value.isEmpty()) {
+            return ValidationInfo("请输入$label")
+        }
+        if (!letterOnlyRegex.matches(value)) {
+            return ValidationInfo("${label}仅支持英文字母")
+        }
+        if (checkDuplicate && moduleRootPath.isNotEmpty() && File(moduleRootPath, value).exists()) {
+            return ValidationInfo("组件目录 \"$value\" 已存在，请更换编码")
+        }
+        return null
+    }
+
+    override fun doOKAction() {
+        if (centerPanel.validateAll().isNotEmpty()) {
+            return
+        }
+        val project = event.project ?: return
+        val name = nameField.text.trim()
+        val display = displayField.text.trim()
+        val componentDir = File(moduleRootPath, name)
+
+        val dirs = arrayOf(
+            "META-INF", "METADATA", "resources",
+            "src/public", "src/private", "src/client",
+            "script/conf", "config"
+        )
+        val util = ConfigureFileUtil()
+        val manifest = File(moduleRootPath, "manifest.xml")
+        var oldManifest: String? = null
+        try {
+            if (manifest.exists()) {
+                oldManifest = util.readTemplate(manifest)
+            }
+            val componentTemplate = util.readTemplate("component.xml")
+            val componentContent = MessageFormat.format(componentTemplate, name, display)
+            val newManifest = if (oldManifest != null) {
+                val businessTemplate = util.readTemplate("BusinessComponet.xml")
+                val appended = MessageFormat.format(businessTemplate, name, display)
+                    .replace("<Manifest>", "")
+                oldManifest.replace("</Manifest>", appended)
+            } else {
+                val manifestTemplate = util.readTemplate("manifest.xml")
+                MessageFormat.format(manifestTemplate, name, display)
+            }
+
+            for (dir in dirs) {
+                val dirFile = File(componentDir, dir)
+                if (!dirFile.mkdirs() && !dirFile.isDirectory) {
+                    throw BusinessException("无法创建组件目录: ${dirFile.path}")
+                }
+            }
+            util.outFile(File(componentDir, "component.xml"), componentContent, "utf-8", false)
+            util.outFile(manifest, newManifest, "utf-8", false)
+
+            val moduleName = componentDir.parentFile.name
+            val module = ProjectManager.getInstance().getModule(project, moduleName)
+                ?: throw BusinessException("未找到所属模块: $moduleName")
+            val modifiableModel = ModuleRootManager.getInstance(module).modifiableModel
+            val contentEntries = modifiableModel.contentEntries
+            if (contentEntries.isEmpty()) {
+                modifiableModel.dispose()
+                throw BusinessException("模块缺少内容根目录: ${module.name}")
+            }
+            val contentEntry = contentEntries[0]
+            for (dir in dirs) {
+                if (dir.contains("src")) {
+                    val path = FileUtil.toSystemIndependentName(File(componentDir, dir).path)
+                    val sourceRoot = LocalFileSystem.getInstance().refreshAndFindFileByPath(path)
+                    if (sourceRoot == null) {
+                        modifiableModel.dispose()
+                        throw BusinessException("无法刷新源码目录: $dir")
+                    }
+                    contentEntry.addSourceFolder(sourceRoot, false)
+                }
+            }
+            ApplicationManager.getApplication().runWriteAction { modifiableModel.commit() }
+            LocalFileSystem.getInstance().refreshAndFindFileByIoFile(manifest)
+            UapNotifications.info(project, "UAP 组件已创建", "已在模块 $moduleName 下创建组件 $name")
+            super.doOKAction()
+        } catch (e: Exception) {
+            FileUtil.delete(componentDir)
+            try {
+                if (oldManifest == null) {
+                    FileUtil.delete(manifest)
+                } else {
+                    util.outFile(manifest, oldManifest, "utf-8", false)
+                }
+            } catch (_: Exception) {
+            }
+            UapNotifications.error(project, "创建 UAP 组件失败", e.message ?: e.javaClass.simpleName)
+        }
+    }
+
+    override fun getPreferredFocusedComponent(): JComponent = nameField
+
+    override fun getDimensionServiceKey(): String = "uap.new.component.dialog.v3"
+
+    override fun createCenterPanel(): JComponent = centerPanel
+}

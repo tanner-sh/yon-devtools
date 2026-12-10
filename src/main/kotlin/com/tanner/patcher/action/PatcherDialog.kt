@@ -1,0 +1,414 @@
+package com.tanner.patcher.action
+
+import com.intellij.openapi.actionSystem.AnActionEvent
+import com.intellij.openapi.actionSystem.CommonDataKeys
+import com.intellij.openapi.fileChooser.FileChooser
+import com.intellij.openapi.fileChooser.FileChooserDescriptor
+import com.intellij.openapi.fileChooser.FileChooserDescriptorFactory
+import com.intellij.openapi.fileEditor.OpenFileDescriptor
+import com.intellij.openapi.progress.ProcessCanceledException
+import com.intellij.openapi.progress.ProgressIndicator
+import com.intellij.openapi.progress.ProgressManager
+import com.intellij.openapi.progress.Task
+import com.intellij.openapi.ui.DialogPanel
+import com.intellij.openapi.ui.MessageDialogBuilder
+import com.intellij.openapi.ui.TextFieldWithBrowseButton
+import com.intellij.openapi.ui.ValidationInfo
+import com.intellij.openapi.util.io.FileUtil
+import com.intellij.openapi.vfs.LocalFileSystem
+import com.intellij.openapi.vfs.VirtualFile
+import com.intellij.ui.ListSpeedSearch
+import com.intellij.ui.OnePixelSplitter
+import com.intellij.ui.ToolbarDecorator
+import com.intellij.ui.components.JBCheckBox
+import com.intellij.ui.components.JBLabel
+import com.intellij.ui.components.JBList
+import com.intellij.ui.components.JBScrollPane
+import com.intellij.ui.components.JBTextArea
+import com.intellij.ui.components.JBTextField
+import com.intellij.ui.dsl.builder.Align
+import com.intellij.ui.dsl.builder.AlignX
+import com.intellij.ui.dsl.builder.RowLayout
+import com.intellij.ui.dsl.builder.panel
+import com.intellij.util.ui.JBUI
+import com.intellij.util.ui.UIUtil
+import com.tanner.abs.AbstractDialog
+import com.tanner.base.UapProjectEnvironment
+import com.tanner.ui.UapNotifications
+import com.tanner.ui.VirtualFileListCellRenderer
+import java.awt.BorderLayout
+import java.awt.event.MouseAdapter
+import java.awt.event.MouseEvent
+import java.io.File
+import java.nio.file.Files
+import java.nio.file.LinkOption
+import java.nio.file.Path
+import javax.swing.Action
+import javax.swing.DefaultListModel
+import javax.swing.JComponent
+import javax.swing.JPanel
+import javax.swing.event.ListDataEvent
+import javax.swing.event.ListDataListener
+
+class PatcherDialog(private val event: AnActionEvent) : AbstractDialog(event.project) {
+
+    private val savePathField = TextFieldWithBrowseButton()
+    private val patcherNameField = JBTextField()
+    private val projectNameField = JBTextField()
+    private val developerField = JBTextField()
+    private val uapVersionField = JBTextField()
+    private val serverNameField = JBTextField("nccloud")
+
+    private val srcFlagCheckBox = JBCheckBox("包含 Java 源文件", true)
+    private val cloudFlagCheckBox = JBCheckBox("Cloud 前端补丁模式")
+    private val needDeployCheckBox = JBCheckBox("生成中间件部署信息")
+    private val needClearSwingCache = JBCheckBox("清理 Swing 客户端缓存")
+    private val needClearBrowserCache = JBCheckBox("清理浏览器缓存")
+
+    private val functionDescription = JBTextArea(3, 24).apply {
+        lineWrap = true
+        wrapStyleWord = true
+        emptyText.text = "简要描述本次补丁修复的问题或新增功能（选填）"
+    }
+    private val configDescription = JBTextArea(3, 24).apply {
+        lineWrap = true
+        wrapStyleWord = true
+        text = "不需要配置"
+    }
+
+    private val fileListModel = DefaultListModel<VirtualFile>()
+    private val fieldList = JBList(fileListModel)
+    private val fileCountLabel = JBLabel().apply {
+        foreground = UIUtil.getContextHelpForeground()
+        font = JBUI.Fonts.smallFont()
+    }
+    private lateinit var decoratedFilePanel: JPanel
+    private val centerPanel: DialogPanel
+
+    init {
+        val selectedFiles = event.getData(CommonDataKeys.VIRTUAL_FILE_ARRAY)
+        selectedFiles?.forEach { fileListModel.addElement(it) }
+
+        loadDefaults()
+        configureSavePathChooser()
+        configureFileList()
+
+        patcherNameField.emptyText.text = "补丁包名称（必填）"
+        projectNameField.emptyText.text = "项目或客户名称（选填）"
+        developerField.emptyText.text = "开发者姓名"
+        uapVersionField.emptyText.text = "例如 ncc2105 / nc65"
+
+        val descriptionSplitter = OnePixelSplitter(false, 0.5f).apply {
+            firstComponent = createTextAreaCard("功能说明", functionDescription)
+            secondComponent = createTextAreaCard("环境配置说明", configDescription)
+            preferredSize = JBUI.size(0, 110)
+        }
+
+        centerPanel = panel {
+            group("基本信息") {
+                row("保存目录：") {
+                    cell(savePathField)
+                        .align(AlignX.FILL)
+                        .validationOnApply {
+                            if (it.text.isBlank()) ValidationInfo("请选择补丁保存目录", it) else null
+                        }
+                }
+                row("补丁名称：") {
+                    cell(patcherNameField)
+                        .align(AlignX.FILL)
+                        .resizableColumn()
+                        .focused()
+                        .validationOnInput {
+                            if (it.text.isBlank()) ValidationInfo("请输入补丁名称", it) else null
+                        }
+                        .validationOnApply {
+                            if (it.text.isBlank()) ValidationInfo("请输入补丁名称", it) else null
+                        }
+                    label("项目名称：")
+                    cell(projectNameField).align(AlignX.FILL).resizableColumn()
+                }.layout(RowLayout.PARENT_GRID)
+                row("开发者：") {
+                    cell(developerField)
+                        .align(AlignX.FILL)
+                        .resizableColumn()
+                        .validationOnApply {
+                            if (it.text.isBlank()) ValidationInfo("请输入开发者名称", it) else null
+                        }
+                    label("UAP 版本：")
+                    cell(uapVersionField)
+                        .align(AlignX.FILL)
+                        .resizableColumn()
+                        .validationOnApply {
+                            if (it.text.isBlank()) ValidationInfo("请输入 UAP 版本", it) else null
+                        }
+                }.layout(RowLayout.PARENT_GRID)
+            }
+
+            group("导出选项") {
+                row {
+                    cell(srcFlagCheckBox)
+                    cell(needDeployCheckBox)
+                    cell(needClearSwingCache)
+                    cell(needClearBrowserCache)
+                }
+                row {
+                    cell(cloudFlagCheckBox)
+                    label("Web 服务目录名：")
+                    cell(serverNameField).align(AlignX.FILL).resizableColumn()
+                }
+            }
+
+            collapsibleGroup("补丁说明") {
+                row {
+                    cell(descriptionSplitter).align(AlignX.FILL)
+                }
+            }.apply {
+                expanded = true
+            }
+
+            group("导出文件清单") {
+                row {
+                    cell(decoratedFilePanel)
+                        .align(Align.FILL)
+                        .resizableColumn()
+                        .validationOnApply {
+                            if (fileListModel.isEmpty) ValidationInfo("请至少保留或添加一个要导出的文件", fieldList) else null
+                        }
+                }.resizableRow()
+                row {
+                    cell(fileCountLabel)
+                }
+            }
+        }.apply {
+            preferredSize = JBUI.size(880, 620)
+        }
+
+        updateFileCountLabel()
+        title = "导出 UAP 补丁"
+        isResizable = true
+        init()
+        okAction.putValue(Action.NAME, "导出补丁")
+        cancelAction.putValue(Action.NAME, "取消")
+    }
+
+    private fun configureSavePathChooser() {
+        savePathField.addActionListener {
+            val descriptor = FileChooserDescriptorFactory.createSingleFolderDescriptor()
+                .withTitle("选择补丁输出目录")
+            val initial = LocalFileSystem.getInstance().findFileByIoFile(File(savePathField.text))
+            val selected = FileChooser.chooseFile(descriptor, event.project, initial)
+            if (selected != null) {
+                savePathField.text = FileUtil.toSystemDependentName(selected.path)
+            }
+        }
+    }
+
+    private fun configureFileList() {
+        fieldList.setEmptyText("当前未选择导出文件，点击上方 + 按钮添加文件或目录")
+        fieldList.cellRenderer = VirtualFileListCellRenderer(event.project)
+        ListSpeedSearch.installOn(fieldList) { it.name }
+
+        fieldList.addMouseListener(object : MouseAdapter() {
+            override fun mouseClicked(e: MouseEvent) {
+                if (e.clickCount == 2) {
+                    val project = event.project ?: return
+                    val selected = fieldList.selectedValue ?: return
+                    if (!selected.isDirectory && selected.isValid) {
+                        OpenFileDescriptor(project, selected).navigate(true)
+                    }
+                }
+            }
+        })
+
+        fileListModel.addListDataListener(object : ListDataListener {
+            override fun intervalAdded(e: ListDataEvent) = updateFileCountLabel()
+            override fun intervalRemoved(e: ListDataEvent) = updateFileCountLabel()
+            override fun contentsChanged(e: ListDataEvent) = updateFileCountLabel()
+        })
+
+        decoratedFilePanel = ToolbarDecorator.createDecorator(fieldList)
+            .disableUpDownActions()
+            .setAddAction { addMoreFiles() }
+            .setRemoveAction { removeSelectedFiles() }
+            .createPanel()
+    }
+
+    private fun addMoreFiles() {
+        val project = event.project
+        val descriptor = FileChooserDescriptor(true, true, false, false, false, true)
+            .withTitle("添加要打入补丁的文件或目录")
+        val baseDir = project?.basePath?.let { LocalFileSystem.getInstance().findFileByIoFile(File(it)) }
+        val chosen = FileChooser.chooseFiles(descriptor, project, baseDir)
+        val existingPaths = (0 until fileListModel.size()).map { fileListModel.getElementAt(it).path }.toHashSet()
+        for (vf in chosen) {
+            if (existingPaths.add(vf.path)) {
+                fileListModel.addElement(vf)
+            }
+        }
+    }
+
+    private fun removeSelectedFiles() {
+        val selectedIndices = fieldList.selectedIndices
+        for (i in selectedIndices.indices.reversed()) {
+            fileListModel.remove(selectedIndices[i])
+        }
+    }
+
+    private fun updateFileCountLabel() {
+        val count = fileListModel.size()
+        fileCountLabel.text = if (count == 0) {
+            "尚未选择任何文件"
+        } else {
+            "共包含 $count 个文件/目录项（双击条目可在编辑器预览，输入文件名可快速定位）"
+        }
+    }
+
+    private fun createTextAreaCard(title: String, area: JBTextArea): JPanel {
+        return JPanel(BorderLayout(0, JBUI.scale(4))).apply {
+            border = JBUI.Borders.empty(0, 4)
+            add(JBLabel("$title："), BorderLayout.NORTH)
+            add(JBScrollPane(area), BorderLayout.CENTER)
+        }
+    }
+
+    private fun loadDefaults() {
+        val environment = UapProjectEnvironment.getInstance(event.project)
+        var lastPatcherPath = environment?.lastPatcherPath
+        var userName = environment?.developer
+        val version = environment?.uapVersion.orEmpty()
+        if (lastPatcherPath.isNullOrBlank() || !File(lastPatcherPath).exists()) {
+            lastPatcherPath = System.getProperty("user.home")
+        }
+        if (userName.isNullOrBlank()) {
+            userName = System.getProperty("user.name", "developer")
+        }
+        savePathField.text = FileUtil.toSystemDependentName(lastPatcherPath.orEmpty())
+        developerField.text = userName
+        uapVersionField.text = version
+        if (version == "fbip81") {
+            serverNameField.text = "fbip"
+        }
+    }
+
+    override fun doValidate(): ValidationInfo? {
+        val errors = centerPanel.validateAll()
+        return errors.firstOrNull()
+    }
+
+    override fun doOKAction() {
+        if (doValidate() != null) {
+            return
+        }
+        val project = event.project
+        val exportPath = savePathField.text.trim()
+        val patchName = patcherNameField.text.trim()
+        val developerName = developerField.text.trim()
+        val versionText = uapVersionField.text.trim()
+        val selectedFiles = (0 until fileListModel.size())
+            .mapNotNull { fileListModel.getElementAt(it)?.takeIf { vf -> vf.isValid } }
+            .toTypedArray()
+
+        if (selectedFiles.isEmpty()) {
+            UapNotifications.warn(project, "没有有效的导出文件", "所选文件已失效，请重新添加")
+            return
+        }
+
+        val util: ExportPatcherUtil
+        val output: Path
+        try {
+            util = ExportPatcherUtil(
+                project,
+                selectedFiles,
+                exportPath,
+                patchName,
+                srcFlagCheckBox.isSelected,
+                serverNameField.text.trim(),
+                cloudFlagCheckBox.isSelected,
+                projectNameField.text.trim(),
+                needDeployCheckBox.isSelected,
+                needClearSwingCache.isSelected,
+                needClearBrowserCache.isSelected,
+                functionDescription.text,
+                configDescription.text,
+                developerName,
+                versionText
+            )
+            output = util.zipPath
+        } catch (exception: Exception) {
+            UapNotifications.error(project, "补丁参数校验失败", exception.message ?: "请检查导出配置")
+            return
+        }
+
+        val replaceExisting = Files.exists(output, LinkOption.NOFOLLOW_LINKS)
+        if (replaceExisting) {
+            if (!Files.isRegularFile(output, LinkOption.NOFOLLOW_LINKS)) {
+                UapNotifications.error(project, "导出路径冲突", "目标补丁路径不是普通文件：\n$output")
+                return
+            }
+            val confirmed = MessageDialogBuilder.yesNo(
+                "替换已有补丁",
+                "目标位置已存在同名补丁包，是否覆盖？\n$output"
+            ).yesText("覆盖导出").noText("取消").asWarning().ask(centerPanel)
+            if (!confirmed) {
+                return
+            }
+        }
+
+        isOKActionEnabled = false
+        val task = object : Task.Backgroundable(project, "正在打包导出 UAP 补丁…", true) {
+            private var failure: Exception? = null
+
+            private fun isUnavailable(): Boolean =
+                isDialogDisposed || (project != null && project.isDisposed)
+
+            override fun run(indicator: ProgressIndicator) {
+                try {
+                    util.exportPatcher(indicator, replaceExisting)
+                } catch (canceled: ProcessCanceledException) {
+                    throw canceled
+                } catch (exception: Exception) {
+                    failure = exception
+                }
+            }
+
+            override fun onSuccess() {
+                if (!isUnavailable()) {
+                    isOKActionEnabled = true
+                }
+                val err = failure
+                if (err != null) {
+                    UapNotifications.error(project, "导出 UAP 补丁失败", err.message ?: err.javaClass.simpleName)
+                    return
+                }
+                val environment = UapProjectEnvironment.getInstance(project)
+                if (environment != null) {
+                    environment.lastPatcherPath = exportPath
+                    environment.developer = developerName
+                    environment.uapVersion = versionText
+                }
+                UapNotifications.notifyFileExported(
+                    project,
+                    "UAP 补丁导出成功",
+                    util.zipName,
+                    output.toFile()
+                )
+                if (!isUnavailable()) {
+                    close(OK_EXIT_CODE)
+                }
+            }
+
+            override fun onCancel() {
+                if (!isUnavailable()) {
+                    isOKActionEnabled = true
+                }
+            }
+        }
+        ProgressManager.getInstance().run(task)
+    }
+
+    override fun getDimensionServiceKey(): String = "uap.patcher.export.dialog.v3"
+
+    override fun getPreferredFocusedComponent(): JComponent = patcherNameField
+
+    override fun createCenterPanel(): JComponent = centerPanel
+}
