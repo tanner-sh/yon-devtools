@@ -2,6 +2,10 @@
     <resource-bundle>messages.YonDevToolsBundle</resource-bundle>
 
     <actions>
+        <action class="com.tanner.ui.OpenYonOverviewSettingsAction"
+                icon="/img/logo.svg"
+                id="dev.overview.settings"/>
+
         <action class="com.tanner.module.action.ConvertToUapModuleAction"
                 icon="AllIcons.Actions.ModuleDirectory"
                 id="dev.module.conver"/>
@@ -141,6 +145,27 @@
             <reference id="dev.bip.ypr.center"/>
         </group>
 
+        <group class="com.tanner.ui.BipProjectPopupActionGroup"
+               icon="/img/logo.svg"
+               id="dev.bip.project.group"
+               popup="true">
+            <reference id="dev.bip.config"/>
+            <separator/>
+            <reference id="dev.bip.deps.backend"/>
+            <reference id="dev.bip.deps.frontend"/>
+            <separator/>
+            <reference id="dev.bip.yms.launch"/>
+            <reference id="dev.bip.fe.start"/>
+            <reference id="dev.bip.yms.workbench"/>
+            <reference id="dev.bip.yms.copyrdbga"/>
+            <separator/>
+            <reference id="dev.bip.yms.syncconfig"/>
+            <reference id="dev.bip.yms.clean"/>
+            <separator/>
+            <reference id="dev.bip.script.download"/>
+            <reference id="dev.bip.ypr.center"/>
+        </group>
+
         <group class="com.tanner.debug.action.AppGroupAction"
                icon="AllIcons.Actions.StartDebugger"
                id="dev.debug"
@@ -149,7 +174,8 @@
             <reference id="dev.application.client.create"/>
         </group>
 
-        <group icon="/img/logo.svg"
+        <group class="com.tanner.ui.CompactPopupActionGroup"
+               icon="/img/logo.svg"
                id="dev.classic.project.group"
                popup="true">
             <reference id="dev.module.newcomponent"/>
@@ -178,12 +204,13 @@
             <reference id="dev.langsearch"/>
         </group>
 
-        <group icon="/img/logo.svg"
+        <group class="com.tanner.ui.CompactPopupActionGroup"
+               icon="/img/logo.svg"
                id="dev.project.popup"
                popup="true">
             <add-to-group anchor="last" group-id="ProjectViewPopupMenu"/>
             <reference id="dev.classic.project.group"/>
-            <reference id="dev.bip.group"/>
+            <reference id="dev.bip.project.group"/>
         </group>
 
         <group icon="/img/logo.svg"
@@ -193,6 +220,8 @@
             <add-to-group anchor="last" group-id="ToolsMenu"/>
             <reference id="dev.classic.group"/>
             <reference id="dev.bip.group"/>
+            <separator/>
+            <reference id="dev.overview.settings"/>
         </group>
     </actions>
 
@@ -224,13 +253,18 @@
 
     <extensions defaultExtensionNs="com.intellij">
         <projectConfigurable
-                id="com.tanner.devconfig.configurable"
+                id="com.tanner.yon.overview.configurable"
                 parentId="tools"
                 displayName="Yon DevTools"
+                instance="com.tanner.ui.YonDevToolsOverviewConfigurable"/>
+        <projectConfigurable
+                id="com.tanner.uap.configurable"
+                parentId="com.tanner.yon.overview.configurable"
+                displayName="UAP / NCC"
                 instance="com.tanner.devconfig.UapDevConfigurable"/>
         <projectConfigurable
                 id="com.tanner.bip.config.configurable"
-                parentId="com.tanner.devconfig.configurable"
+                parentId="com.tanner.yon.overview.configurable"
                 displayName="YonBIP 旗舰版"
                 instance="com.tanner.bip.config.BipDevConfigurable"/>
         <searchEverywhereContributor

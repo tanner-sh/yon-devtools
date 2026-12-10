@@ -12,6 +12,7 @@ import com.tanner.base.BusinessException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.List;
 import java.util.zip.ZipFile;
 
 public class ExportPatcherUtilTest extends HeavyPlatformTestCase {
@@ -89,6 +90,37 @@ public class ExportPatcherUtilTest extends HeavyPlatformTestCase {
         } finally {
             FileUtil.delete(realModuleDir.toFile());
             FileUtil.delete(output.toFile());
+        }
+    }
+
+    public void testCollectsJavaFilesRecursivelyFromSelectedSourceDirectories() throws Exception {
+        Path modDir = Files.createTempDirectory("yon-patch-collect-java");
+        try {
+            Path pubJava = modDir.resolve("sec/src/public/nc/vo/sec/DemoVO.java");
+            Path privJava = modDir.resolve("sec/src/private/nc/impl/sec/DemoImpl.java");
+            Path xmlOnly = modDir.resolve("sec/META-INF/sec.upm");
+            Files.createDirectories(pubJava.getParent());
+            Files.createDirectories(privJava.getParent());
+            Files.createDirectories(xmlOnly.getParent());
+            Files.writeString(pubJava, "package nc.vo.sec; public class DemoVO {}", StandardCharsets.UTF_8);
+            Files.writeString(privJava, "package nc.impl.sec; public class DemoImpl {}", StandardCharsets.UTF_8);
+            Files.writeString(xmlOnly, "<module name=\"sec\"/>", StandardCharsets.UTF_8);
+
+            VirtualFile rootVf = LocalFileSystem.getInstance().refreshAndFindFileByNioFile(modDir);
+            assertNotNull(rootVf);
+            rootVf.refresh(false, true);
+
+            VirtualFile pubDirVf = rootVf.findFileByRelativePath("sec/src/public");
+            VirtualFile privDirVf = rootVf.findFileByRelativePath("sec/src/private");
+            assertNotNull(pubDirVf);
+            assertNotNull(privDirVf);
+
+            List<VirtualFile> collected = PatcherDialog.collectJavaFilesToCompile(
+                    new VirtualFile[]{privDirVf, pubDirVf}
+            );
+            assertEquals(2, collected.size());
+        } finally {
+            FileUtil.delete(modDir.toFile());
         }
     }
 }

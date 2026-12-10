@@ -11,6 +11,8 @@ import com.intellij.ui.components.JBPasswordField;
 import com.tanner.actionsearch.MyChooseByNameItemProvider;
 import com.tanner.actionsearch.NccActionItem;
 import com.tanner.base.UapProjectEnvironment;
+import com.tanner.base.YonProjectStackDetector;
+import com.tanner.bip.config.BipProjectSettings;
 import com.tanner.dbdriver.entity.DatabaseDriverInfo;
 import com.tanner.dbdriver.entity.DriverInfo;
 import com.tanner.devconfig.DevConfigDialog;
@@ -19,8 +21,10 @@ import com.tanner.devconfig.UapDevConfigurable;
 import com.tanner.devconfig.ui.UapDataSourceComponent;
 import com.tanner.devconfig.util.DataSourceUtil;
 import com.tanner.langsearch.LangSearchPanel;
+import com.tanner.module.action.CreateNewUapModuleAction;
 import com.tanner.prop.entity.DataSourceMeta;
 import com.tanner.script.export.dlg.ScriptExportDlg;
+import com.intellij.openapi.actionSystem.ActionPlaces;
 
 import javax.swing.JComponent;
 import java.nio.charset.StandardCharsets;
@@ -81,9 +85,18 @@ public class UapNativeUiComponentsTest extends BasePlatformTestCase {
             Disposer.dispose(standalonePanel);
         }
 
+        YonDevToolsOverviewConfigurable overview = new YonDevToolsOverviewConfigurable(getProject());
+        try {
+            assertEquals("Yon DevTools", overview.getDisplayName());
+            assertNotNull(overview.createComponent());
+            assertFalse(overview.isModified());
+        } finally {
+            overview.disposeUIResources();
+        }
+
         UapDevConfigurable configurable = new UapDevConfigurable(getProject());
         try {
-            assertEquals("Yon DevTools", configurable.getDisplayName());
+            assertEquals("UAP / NCC", configurable.getDisplayName());
             JComponent component = configurable.createComponent();
             assertNotNull(component);
             assertFalse(configurable.isModified());
@@ -246,6 +259,71 @@ public class UapNativeUiComponentsTest extends BasePlatformTestCase {
             Disposer.dispose(panel);
             environment.setUapHomePath(previousHome);
             environment.setUapVersion(previousVersion);
+        }
+    }
+
+    public void testStackDetectorAndPopupVisibilityIsolatePureFlagshipVsClassicUap() {
+        UapProjectEnvironment uapEnv = UapProjectEnvironment.getInstance(getProject());
+        BipProjectSettings bipSettings = BipProjectSettings.getInstance(getProject());
+        String prevNcHome = uapEnv.getUapHomePath();
+        String prevWb = bipSettings.getState().getWorkbenchUrl();
+
+        try {
+            // 1. Pure YonBIP Flagship project: Bip popup visible, popup New UAP Module hidden
+            uapEnv.setUapHomePath("");
+            bipSettings.getState().setWorkbenchUrl("https://bip.example.com");
+            YonProjectStackDetector.invalidateCache(getProject());
+
+            assertEquals(
+                    YonProjectStackDetector.ProjectStack.YONBIP_FLAGSHIP,
+                    YonProjectStackDetector.detectStack(getProject())
+            );
+
+            BipProjectPopupActionGroup bipPopup = new BipProjectPopupActionGroup();
+            AnActionEvent popupEvent = AnActionEvent.createFromAnAction(
+                    bipPopup,
+                    null,
+                    ActionPlaces.PROJECT_VIEW_POPUP,
+                    SimpleDataContext.getProjectContext(getProject())
+            );
+            bipPopup.update(popupEvent);
+            assertTrue(popupEvent.getPresentation().isEnabledAndVisible());
+
+            CreateNewUapModuleAction newUapModuleAction = new CreateNewUapModuleAction();
+            AnActionEvent newMenuPopupEvent = AnActionEvent.createFromAnAction(
+                    newUapModuleAction,
+                    null,
+                    ActionPlaces.PROJECT_VIEW_POPUP,
+                    SimpleDataContext.getProjectContext(getProject())
+            );
+            newUapModuleAction.update(newMenuPopupEvent);
+            assertFalse(
+                    "Popup New menu must hide 'New UAP Module' inside a pure YonBIP Flagship project",
+                    newMenuPopupEvent.getPresentation().isVisible()
+            );
+
+            // 2. Classic UAP project (NC Home configured, no YonBIP workbench): Bip popup hidden, New UAP Module visible
+            uapEnv.setUapHomePath("/opt/nchome");
+            bipSettings.getState().setWorkbenchUrl("");
+            YonProjectStackDetector.invalidateCache(getProject());
+
+            assertEquals(
+                    YonProjectStackDetector.ProjectStack.UAP_CLASSIC,
+                    YonProjectStackDetector.detectStack(getProject())
+            );
+
+            bipPopup.update(popupEvent);
+            assertFalse(
+                    "Project right-click menu must hide YonBIP subgroup in a pure UAP project",
+                    popupEvent.getPresentation().isVisible()
+            );
+
+            newUapModuleAction.update(newMenuPopupEvent);
+            assertTrue(newMenuPopupEvent.getPresentation().isVisible());
+        } finally {
+            uapEnv.setUapHomePath(prevNcHome);
+            bipSettings.getState().setWorkbenchUrl(prevWb);
+            YonProjectStackDetector.invalidateCache(getProject());
         }
     }
 }

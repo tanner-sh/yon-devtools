@@ -147,19 +147,13 @@ class ScriptExportDlg(event: AnActionEvent) : DialogWrapper(event.project) {
         val exportMode = exportModeComboBox.selectedIndex
         val splitGo = splitGoCheckBox.isSelected
 
+        project?.let { UapProjectEnvironment.getInstance(it)?.lastScriptExportPath = exportPath }
+        close(OK_EXIT_CODE)
+
         UapBackgroundTasks.run(
             project = project,
             title = "正在导出 UAP SQL 脚本…",
             cancellable = true,
-            isDisposedCheck = { dataSourceComponent.isHostDisposed },
-            onUiPrepare = {
-                exporting = true
-                updateOkState()
-            },
-            onUiRestore = {
-                exporting = false
-                updateOkState()
-            },
             backgroundWork = { indicator ->
                 indicator.isIndeterminate = true
                 ScriptExportTool(
@@ -173,14 +167,12 @@ class ScriptExportDlg(event: AnActionEvent) : DialogWrapper(event.project) {
                 ).export(exportPath, heavyNodeCode, lightNodeCode, mdName, mdModule, indicator)
             },
             onSuccess = {
-                project?.let { UapProjectEnvironment.getInstance(it)?.lastScriptExportPath = exportPath }
                 UapNotifications.notifyFileExported(
                     project,
                     "SQL 脚本导出完成",
                     "脚本已导出至 $exportPath",
                     File(exportPath)
                 )
-                super.doOKAction()
             },
             errorNotificationTitle = "导出脚本失败"
         )

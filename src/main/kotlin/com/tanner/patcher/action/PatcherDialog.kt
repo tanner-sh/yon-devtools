@@ -18,7 +18,9 @@ import com.intellij.openapi.ui.ValidationInfo
 import com.intellij.openapi.util.io.FileUtil
 import com.intellij.openapi.vfs.LocalFileSystem
 import com.intellij.openapi.vfs.VfsUtil
+import com.intellij.openapi.vfs.VfsUtilCore
 import com.intellij.openapi.vfs.VirtualFile
+import com.intellij.openapi.vfs.VirtualFileVisitor
 import com.intellij.task.ProjectTaskManager
 import com.intellij.ui.ListSpeedSearch
 import com.intellij.ui.OnePixelSplitter
@@ -56,6 +58,28 @@ import javax.swing.event.ListDataEvent
 import javax.swing.event.ListDataListener
 
 class PatcherDialog(private val event: AnActionEvent) : DialogWrapper(event.project) {
+
+    companion object {
+        @JvmStatic
+        fun collectJavaFilesToCompile(selectedFiles: Array<VirtualFile>): List<VirtualFile> {
+            val result = LinkedHashSet<VirtualFile>()
+            for (root in selectedFiles) {
+                if (!root.isValid) continue
+                VfsUtilCore.visitChildrenRecursively(root, object : VirtualFileVisitor<Void>() {
+                    override fun visitFile(file: VirtualFile): Boolean {
+                        if (file.isDirectory) {
+                            return file.name !in YonDevToolsPaths.IGNORED_WORKSPACE_DIRS && file.name != "out"
+                        }
+                        if (file.name.endsWith(".java") && file.path.replace('\\', '/').contains("/src/")) {
+                            result.add(file)
+                        }
+                        return true
+                    }
+                })
+            }
+            return result.toList()
+        }
+    }
 
     @Volatile
     private var dialogDisposed = false
@@ -353,39 +377,47 @@ class PatcherDialog(private val event: AnActionEvent) : DialogWrapper(event.proj
             }
         }
 
-        if (autoCompileCheckBox.isSelected && project != null && !project.isDisposed) {
+        val environment = UapProjectEnvironment.getInstance(project)
+        if (environment != null) {
+            environment.lastPatcherPath = exportPath
+            environment.developer = developerName
+            environment.uapVersion = versionText
+        }
+
+        val shouldAutoCompile = autoCompileCheckBox.isSelected
+        val javaFilesToCompile = if (shouldAutoCompile) collectJavaFilesToCompile(selectedFiles) else emptyList()
+
+        // Must close the modal DialogWrapper BEFORE invoking ProjectTaskManager.compile or Task.Backgroundable!
+        // IntelliJ's JPS compiler and Task.Backgroundable.onSuccess schedule execution in ModalityState.NON_MODAL,
+        // which would otherwise deadlock while a modal dialog remains open on screen.
+        close(OK_EXIT_CODE)
+
+        if (shouldAutoCompile && javaFilesToCompile.isNotEmpty() && project != null && !project.isDisposed) {
             FileDocumentManager.getInstance().saveAllDocuments()
-            isOKActionEnabled = false
             ProjectTaskManager.getInstance(project)
-                .compile(*selectedFiles)
+                .compile(*javaFilesToCompile.toTypedArray())
                 .onSuccess { result ->
-                    if (dialogDisposed || project.isDisposed) {
-                        return@onSuccess
-                    }
-                    if (result.isAborted) {
-                        isOKActionEnabled = true
+                    if (project.isDisposed || result.isAborted) {
                         return@onSuccess
                     }
                     if (result.hasErrors()) {
-                        isOKActionEnabled = true
-                        UapNotifications.error(project, "增量编译未通过", "请先修复编译错误后再导出补丁")
+                        UapNotifications.error(project, "增量编译未通过，已中止导出补丁", "请先在构建窗口修复编译错误后再导出补丁")
                         return@onSuccess
                     }
                     refreshCompilerOutputs(project)
-                    runExportTask(project, util, output, replaceExisting, exportPath, developerName, versionText)
+                    runExportTask(project, util, output, replaceExisting)
                 }
                 .onError { err ->
-                    if (!dialogDisposed) {
-                        isOKActionEnabled = true
+                    if (!project.isDisposed) {
                         UapNotifications.error(
                             project,
-                            "增量编译异常",
+                            "自动增量编译异常",
                             err.message ?: "自动编译未能完成，请手动编译模块后重试"
                         )
                     }
                 }
         } else {
-            runExportTask(project, util, output, replaceExisting, exportPath, developerName, versionText)
+            runExportTask(project, util, output, replaceExisting)
         }
     }
 
@@ -402,35 +434,22 @@ class PatcherDialog(private val event: AnActionEvent) : DialogWrapper(event.proj
         project: Project?,
         util: ExportPatcherUtil,
         output: Path,
-        replaceExisting: Boolean,
-        exportPath: String,
-        developerName: String,
-        versionText: String
+        replaceExisting: Boolean
     ) {
         UapBackgroundTasks.run(
             project = project,
             title = "正在打包导出 UAP 补丁…",
             cancellable = true,
-            isDisposedCheck = { dialogDisposed },
-            onUiPrepare = { isOKActionEnabled = false },
-            onUiRestore = { isOKActionEnabled = true },
             backgroundWork = { indicator ->
                 util.exportPatcher(indicator, replaceExisting)
             },
             onSuccess = {
-                val environment = UapProjectEnvironment.getInstance(project)
-                if (environment != null) {
-                    environment.lastPatcherPath = exportPath
-                    environment.developer = developerName
-                    environment.uapVersion = versionText
-                }
                 UapNotifications.notifyFileExported(
                     project,
                     "UAP 补丁导出成功",
                     util.zipName,
                     output.toFile()
                 )
-                close(OK_EXIT_CODE)
             },
             errorNotificationTitle = "导出 UAP 补丁失败"
         )

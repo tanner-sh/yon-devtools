@@ -12,14 +12,16 @@ import com.intellij.openapi.ui.popup.Balloon
 import com.intellij.openapi.ui.popup.JBPopupFactory
 import com.intellij.openapi.util.text.StringUtil
 import com.intellij.ui.awt.RelativePoint
+import com.tanner.bip.config.BipDevConfigurable
+import com.tanner.devconfig.UapDevConfigurable
 import java.io.File
 import javax.swing.JComponent
 
 object UapNotifications {
 
     const val GROUP_ID: String = "Yon DevTools"
-    const val SETTINGS_DISPLAY_NAME: String = "Yon DevTools"
-    const val BIP_SETTINGS_DISPLAY_NAME: String = "YonBIP 旗舰版"
+    const val SETTINGS_DISPLAY_NAME: String = UapDevConfigurable.DISPLAY_NAME
+    const val BIP_SETTINGS_DISPLAY_NAME: String = BipDevConfigurable.DISPLAY_NAME
 
     @JvmStatic
     fun info(project: Project?, title: String, content: String) {
@@ -57,14 +59,17 @@ object UapNotifications {
     }
 
     @JvmStatic
-    fun notifyMissingNcHome(project: Project?, message: String = "请先在 Yon DevTools 设置中配置有效的 NC Home 目录") {
+    fun notifyMissingNcHome(
+        project: Project?,
+        message: String = "请先在「Tools -> Yon DevTools -> UAP / NCC」中配置有效的 NC Home 目录"
+    ) {
         runOnEdt {
             val group = NotificationGroupManager.getInstance().getNotificationGroup(GROUP_ID) ?: return@runOnEdt
             val notification = group.createNotification("未配置 NC Home", message, NotificationType.WARNING)
             if (project != null && !project.isDisposed) {
                 notification.addAction(
-                    NotificationAction.createSimpleExpiring("打开 UAP 配置…") {
-                        ShowSettingsUtil.getInstance().showSettingsDialog(project, SETTINGS_DISPLAY_NAME)
+                    NotificationAction.createSimpleExpiring("打开 UAP / NCC 配置…") {
+                        ShowSettingsUtil.getInstance().showSettingsDialog(project, UapDevConfigurable::class.java)
                     }
                 )
             }
@@ -83,7 +88,7 @@ object UapNotifications {
             if (project != null && !project.isDisposed) {
                 notification.addAction(
                     NotificationAction.createSimpleExpiring("打开旗舰版配置…") {
-                        ShowSettingsUtil.getInstance().showSettingsDialog(project, BIP_SETTINGS_DISPLAY_NAME)
+                        ShowSettingsUtil.getInstance().showSettingsDialog(project, BipDevConfigurable::class.java)
                     }
                 )
             }

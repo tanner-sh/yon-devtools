@@ -25,6 +25,7 @@ import com.intellij.ui.content.ContentFactory
 import com.intellij.util.ui.JBUI
 import com.intellij.util.ui.UIUtil
 import com.tanner.base.UapProjectEnvironment
+import com.tanner.base.YonProjectStackDetector
 import com.tanner.bip.config.BipDevConfigurable
 import com.tanner.bip.config.BipProjectDetector
 import com.tanner.bip.config.BipProjectSettings
@@ -68,12 +69,9 @@ object UapToolWindowContentBuilder {
         }
         val toolWindow = ToolWindowManager.getInstance(project).getToolWindow(TOOL_WINDOW_ID) ?: return
         toolWindow.activate({
-            val contentManager = toolWindow.contentManager
-            val langContent = contentManager.findContent(TAB_LANG_SEARCH)
-            if (langContent != null) {
-                contentManager.setSelectedContent(langContent, true)
-                langContent.getUserData(LANG_PANEL_KEY)?.focusSearchInput()
-            }
+            val langContent = ensureLangSearchContent(project, toolWindow)
+            toolWindow.contentManager.setSelectedContent(langContent, true)
+            langContent.getUserData(LANG_PANEL_KEY)?.focusSearchInput()
         }, true)
     }
 
@@ -216,12 +214,25 @@ object UapToolWindowContentBuilder {
         Disposer.register(logContent, Disposable { statusTimer.stop() })
         startWatcher(project, logWatcherService, statusLabel, initialTarget)
 
-        // Tab 2: Docked non-modal Language Search Panel
+        // Tab 2: Docked non-modal UAP Language Search Panel (omitted by default in pure YonBIP Flagship projects,
+        // and mounted automatically for UAP/dual-stack projects or on explicit action invocation)
+        if (YonProjectStackDetector.detectStack(project) != YonProjectStackDetector.ProjectStack.YONBIP_FLAGSHIP) {
+            ensureLangSearchContent(project, toolWindow)
+        }
+    }
+
+    private fun ensureLangSearchContent(
+        project: Project,
+        toolWindow: ToolWindow
+    ): com.intellij.ui.content.Content {
+        val contentManager = toolWindow.contentManager
+        contentManager.findContent(TAB_LANG_SEARCH)?.let { return it }
         val langSearchPanel = LangSearchPanel(project)
-        val langContent = contentFactory.createContent(langSearchPanel, TAB_LANG_SEARCH, false)
+        val langContent = ContentFactory.getInstance().createContent(langSearchPanel, TAB_LANG_SEARCH, false)
         langContent.putUserData(LANG_PANEL_KEY, langSearchPanel)
         Disposer.register(langContent, langSearchPanel)
-        toolWindow.contentManager.addContent(langContent)
+        contentManager.addContent(langContent)
+        return langContent
     }
 
     private fun detectInitialLogTarget(project: Project): LogWatchTarget {

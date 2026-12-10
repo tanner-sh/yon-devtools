@@ -359,15 +359,12 @@ class UapDataSourceComponent @JvmOverloads constructor(
             return
         }
 
-        UapBackgroundTasks.run(
+        UapBackgroundTasks.runModalSafe(
             project = projectContext,
-            title = "正在测试数据源连接…",
-            cancellable = true,
             isDisposedCheck = { isHostDisposed },
             onUiPrepare = { testBtn.isEnabled = false },
             onUiRestore = { testBtn.isEnabled = !isDataSourceLoading },
-            backgroundWork = { indicator ->
-                indicator.isIndeterminate = true
+            backgroundWork = {
                 try {
                     ClassLoaderUtil.getUapJdbcClassLoader(settings.homePath()).use { classLoader ->
                         DbUtil.getConnection(

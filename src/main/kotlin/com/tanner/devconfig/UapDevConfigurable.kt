@@ -12,8 +12,8 @@ import javax.swing.JComponent
 class UapDevConfigurable(private val project: Project) : SearchableConfigurable {
 
     companion object {
-        const val CONFIGURABLE_ID: String = "com.tanner.devconfig.configurable"
-        const val DISPLAY_NAME: String = "Yon DevTools"
+        const val CONFIGURABLE_ID: String = "com.tanner.uap.configurable"
+        const val DISPLAY_NAME: String = "UAP / NCC"
     }
 
     private var configPanel: UapDevConfigPanel? = null

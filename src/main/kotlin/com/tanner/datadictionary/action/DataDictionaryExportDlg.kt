@@ -1,6 +1,7 @@
 package com.tanner.datadictionary.action
 
 import com.intellij.icons.AllIcons
+import com.intellij.openapi.progress.EmptyProgressIndicator
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.ui.ComboBox
 import com.intellij.openapi.ui.DialogPanel
@@ -200,10 +201,8 @@ class DataDictionaryExportDlg private constructor(
         }
         clearTableList("正在加载数据表…")
 
-        UapBackgroundTasks.run(
+        UapBackgroundTasks.runModalSafe(
             project = project,
-            title = "正在加载数据表…",
-            cancellable = true,
             isDisposedCheck = { isHostDisposed },
             onUiPrepare = {
                 loadBtn.isEnabled = false
@@ -215,8 +214,8 @@ class DataDictionaryExportDlg private constructor(
                 filterField.isEnabled = true
                 checkableTable.setBusy(false)
             },
-            backgroundWork = { indicator ->
-                indicator.isIndeterminate = true
+            backgroundWork = {
+                val indicator = EmptyProgressIndicator()
                 ClassLoaderUtil.getUapJdbcClassLoader(settings.homePath()).use { classLoader ->
                     DbUtil.getConnection(
                         classLoader,
@@ -241,11 +240,6 @@ class DataDictionaryExportDlg private constructor(
                     statusLabel.foreground = JBColor.RED
                     statusLabel.text = "加载失败：${err.message ?: "连接异常"}"
                     UapNotifications.error(project, "加载数据表失败", err.message ?: err.javaClass.simpleName)
-                }
-            },
-            onCanceled = {
-                if (isCurrentConnection(settings)) {
-                    statusLabel.text = "已取消加载"
                 }
             }
         )
@@ -281,23 +275,13 @@ class DataDictionaryExportDlg private constructor(
 
         val exportFormat = (exportAsBox.selectedItem as? String) ?: "pdf"
         val filterDefFields = needFilterDefField.isSelected
+        project?.let { UapProjectEnvironment.getInstance(it)?.lastDataDictExportPath = targetDirPath }
+        close(OK_EXIT_CODE)
 
         UapBackgroundTasks.run(
             project = project,
             title = "正在导出数据字典…",
             cancellable = true,
-            isDisposedCheck = { isHostDisposed },
-            onUiPrepare = {
-                progressBar.isIndeterminate = true
-                setExporting(true)
-                if (isCurrentConnection(settings)) {
-                    statusLabel.text = "正在导出数据字典…"
-                }
-            },
-            onUiRestore = {
-                progressBar.isIndeterminate = false
-                setExporting(false)
-            },
             backgroundWork = { indicator ->
                 Files.createDirectories(Path.of(targetDirPath))
                 ClassLoaderUtil.getUapJdbcClassLoader(settings.homePath()).use { classLoader ->
@@ -314,11 +298,6 @@ class DataDictionaryExportDlg private constructor(
                 }
             },
             onSuccess = {
-                project?.let { UapProjectEnvironment.getInstance(it)?.lastDataDictExportPath = targetDirPath }
-                progressBar.value = 100
-                if (isCurrentConnection(settings)) {
-                    statusLabel.text = "导出完成（共 ${selectedTables.size} 张表）"
-                }
                 UapNotifications.notifyFileExported(
                     project,
                     "数据字典导出完成",
@@ -326,18 +305,7 @@ class DataDictionaryExportDlg private constructor(
                     File(targetDirPath)
                 )
             },
-            onFailure = { err ->
-                if (isCurrentConnection(settings)) {
-                    statusLabel.foreground = JBColor.RED
-                    statusLabel.text = "导出失败"
-                }
-                UapNotifications.error(project, "导出数据字典失败", err.message ?: err.javaClass.simpleName)
-            },
-            onCanceled = {
-                if (isCurrentConnection(settings)) {
-                    statusLabel.text = "已取消导出"
-                }
-            }
+            errorNotificationTitle = "导出数据字典失败"
         )
     }
 
