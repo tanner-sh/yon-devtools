@@ -3,6 +3,7 @@ package com.tanner.bip.deps
 import com.intellij.ide.plugins.PluginManagerCore
 import com.intellij.openapi.extensions.PluginId
 import com.intellij.openapi.project.Project
+import org.jetbrains.idea.maven.project.MavenInSpecificPath
 import org.jetbrains.idea.maven.project.MavenProjectsManager
 import org.jetbrains.idea.maven.project.StaticResolvedMavenHomeType
 import org.jetbrains.idea.maven.utils.MavenUtil
@@ -60,8 +61,10 @@ object BipIdeaMavenBridge {
             return null
         }
         return try {
-            val raw = MavenProjectsManager.getInstance(project).generalSettings.localRepository
-            raw.trim().takeIf { it.isNotEmpty() }?.let { File(it).toPath() }
+            val manager = MavenProjectsManager.getInstance(project)
+            val userSettings = manager.generalSettings.userSettingsFile
+            val mavenHome = resolveIdeaMavenHome(project)?.toString()
+            MavenUtil.resolveLocalRepository(null, mavenHome, userSettings).toPath()
         } catch (_: Throwable) {
             null
         }
@@ -74,12 +77,10 @@ object BipIdeaMavenBridge {
         }
         return try {
             val generalSettings = MavenProjectsManager.getInstance(project).generalSettings
-            val homeType = generalSettings.mavenHomeType
-            if (homeType is StaticResolvedMavenHomeType) {
-                MavenUtil.getMavenHomeFile(homeType)?.toPath()
-            } else {
-                val custom = generalSettings.customMavenHome.takeIf { it.isNotBlank() }
-                custom?.let { File(it).toPath() }
+            when (val homeType = generalSettings.mavenHomeType) {
+                is MavenInSpecificPath -> homeType.mavenHome.takeIf { it.isNotBlank() }?.let { File(it).toPath() }
+                is StaticResolvedMavenHomeType -> MavenUtil.getMavenHomeFile(homeType)?.toPath()
+                else -> null
             }
         } catch (_: Throwable) {
             null

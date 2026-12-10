@@ -58,6 +58,6 @@ object BipCredentialStore {
 
     private fun attributes(project: Project, slot: String): CredentialAttributes {
         val scopeKey = "${project.locationHash}.$slot"
-        return CredentialAttributes(generateServiceName(SUBSYSTEM, scopeKey))
+        return CredentialAttributes(generateServiceName(SUBSYSTEM, scopeKey), null)
     }
 }

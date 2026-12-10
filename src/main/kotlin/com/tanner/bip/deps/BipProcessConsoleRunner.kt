@@ -8,8 +8,8 @@ import com.intellij.execution.executors.DefaultRunExecutor
 import com.intellij.execution.filters.TextConsoleBuilderFactory
 import com.intellij.execution.process.CapturingProcessHandler
 import com.intellij.execution.process.OSProcessHandler
-import com.intellij.execution.process.ProcessAdapter
 import com.intellij.execution.process.ProcessEvent
+import com.intellij.execution.process.ProcessListener
 import com.intellij.execution.process.ProcessOutput
 import com.intellij.execution.process.ProcessTerminatedListener
 import com.intellij.execution.ui.RunContentDescriptor
@@ -49,7 +49,7 @@ object BipProcessConsoleRunner {
         ProcessTerminatedListener.attach(handler)
 
         if (onFinished != null) {
-            handler.addProcessListener(object : ProcessAdapter() {
+            handler.addProcessListener(object : ProcessListener {
                 override fun processTerminated(event: ProcessEvent) {
                     onFinished.invoke(event.exitCode)
                 }

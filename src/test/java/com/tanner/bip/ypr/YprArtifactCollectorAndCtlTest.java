@@ -1,0 +1,147 @@
+package com.tanner.bip.ypr;
+
+import org.junit.Rule;
+import org.junit.Test;
+import org.junit.rules.TemporaryFolder;
+
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.Paths;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Set;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipInputStream;
+
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertTrue;
+
+public class YprArtifactCollectorAndCtlTest {
+
+    @Rule
+    public TemporaryFolder tempFolder = new TemporaryFolder();
+
+    @Test
+    public void stagesBackendWarFrontendZipDbScriptsAndPurgesDsStore() throws Exception {
+        Path discDir = tempFolder.newFolder("disc-demo").toPath();
+
+        // 1. Stage backend *-module.war
+        Path fakeTarget = tempFolder.newFolder("be-target").toPath();
+        Path warFile = fakeTarget.resolve("yonbip-fi-demo-module.war");
+        Files.writeString(warFile, "fake-war-binary", StandardCharsets.UTF_8);
+
+        Path stagedWar = YprArtifactCollector.stageBackendWarFile(discDir, warFile);
+        assertEquals(
+                discDir.resolve("package/yonbip-fi-demo/yonbip-fi-demo-module.war"),
+                stagedWar
+        );
+        assertTrue(Files.isRegularFile(stagedWar));
+
+        // 2. Package frontend dist + package.json + synthetic module.xml while skipping .DS_Store
+        Path feDir = tempFolder.newFolder("fe-app").toPath();
+        Files.writeString(feDir.resolve("package.json"), "{\"name\":\"yonbip-fi-fe\"}", StandardCharsets.UTF_8);
+        Path distDir = Files.createDirectories(feDir.resolve("dist/assets"));
+        Files.writeString(feDir.resolve("dist/index.html"), "<html></html>", StandardCharsets.UTF_8);
+        Files.writeString(distDir.resolve("app.js"), "console.log(1);", StandardCharsets.UTF_8);
+        Files.writeString(distDir.resolve(".DS_Store"), "mac-junk", StandardCharsets.UTF_8);
+
+        Path feZip = YprArtifactCollector.packageFrontendBuildOutput(feDir, "yonbip-fi-fe", discDir);
+        assertEquals(discDir.resolve("package/yonbip-fi-fe/yonbip-fi-fe.zip"), feZip);
+
+        Set<String> zipEntries = new HashSet<>();
+        try (ZipInputStream zis = new ZipInputStream(Files.newInputStream(feZip), StandardCharsets.UTF_8)) {
+            ZipEntry entry;
+            while ((entry = zis.getNextEntry()) != null) {
+                zipEntries.add(entry.getName());
+            }
+        }
+        assertTrue(zipEntries.contains("index.html"));
+        assertTrue(zipEntries.contains("assets/app.js"));
+        assertTrue(zipEntries.contains("package.json"));
+        assertTrue(zipEntries.contains("module.xml"));
+        assertFalse(zipEntries.stream().anyMatch(name -> name.endsWith(".DS_Store")));
+
+        // 3. Sync DB scripts and purge stray .DS_Store files under package/
+        Path srcDb = Files.createDirectories(tempFolder.newFolder("src-scripts").toPath().resolve("mysql"));
+        Files.writeString(srcDb.resolve("01_ddl.sql"), "CREATE TABLE t1(id INT);", StandardCharsets.UTF_8);
+        int copiedScripts = YprArtifactCollector.syncDatabaseScripts(srcDb.getParent(), discDir.resolve("scripts"));
+        assertEquals(1, copiedScripts);
+        assertTrue(Files.isRegularFile(discDir.resolve("scripts/mysql/01_ddl.sql")));
+
+        Path strayDsStore = discDir.resolve("package/yonbip-fi-demo/.DS_Store");
+        Files.writeString(strayDsStore, "junk", StandardCharsets.UTF_8);
+        int purged = YprArtifactCollector.purgeDsStoreFiles(discDir.resolve("package"));
+        assertEquals(1, purged);
+        assertFalse(Files.exists(strayDsStore));
+    }
+
+    @Test
+    public void buildsYprCtlMavenPathAndAllThreeCliCommandModes() throws Exception {
+        Path m2 = Paths.get("/Users/demo/.m2/repository");
+        Path jarPath = YprCtlMavenResolver.computeLocalRepoJarPath(m2, "1.0.0-RELEASE");
+        assertEquals(
+                Paths.get("/Users/demo/.m2/repository/com/yonyou/iuap/iuap-ypr-ctl-v2/1.0.0-RELEASE/iuap-ypr-ctl-v2-1.0.0-RELEASE.jar"),
+                jarPath
+        );
+
+        Path discDir = Paths.get("/tmp/ws/disks/demo");
+        Path settingsXml = Paths.get("/tmp/ws/.yoncode/settings.xml");
+
+        List<String> productArgs = YprCtlMavenResolver.buildCliArguments(new YprCtlMavenResolver.YprCtlRequest(
+                YprCtlMavenResolver.YprBuildMode.PRODUCT_DISC,
+                discDir,
+                settingsXml,
+                List.of(),
+                "",
+                "",
+                null,
+                "",
+                "",
+                "EMERGENCY"
+        ));
+        assertEquals(List.of("product", "--setting-path", settingsXml.toString()), productArgs);
+
+        List<String> patchArgs = YprCtlMavenResolver.buildCliArguments(new YprCtlMavenResolver.YprCtlRequest(
+                YprCtlMavenResolver.YprBuildMode.QP_PATCH,
+                discDir,
+                settingsXml,
+                List.of("mod-be", "mod-fe"),
+                "SN-20260901",
+                "",
+                null,
+                "",
+                "",
+                "EMERGENCY"
+        ));
+        assertEquals(
+                List.of(
+                        "patch",
+                        "--modules", "mod-be,mod-fe",
+                        "--baseline-product-serialNum", "SN-20260901",
+                        "--patchUsage", "EMERGENCY",
+                        "--setting-path", settingsXml.toString()
+                ),
+                patchArgs
+        );
+
+        Path yprRepo = Paths.get("/tmp/local-ypr-repo");
+        List<String> appPatchArgs = YprCtlMavenResolver.buildCliArguments(new YprCtlMavenResolver.YprCtlRequest(
+                YprCtlMavenResolver.YprBuildMode.APP_PATCH,
+                discDir,
+                settingsXml,
+                List.of("mod-be"),
+                "SN-001",
+                "c.V3.R6",
+                yprRepo,
+                "prod-code",
+                "prod-name",
+                "EMERGENCY"
+        ));
+        assertTrue(appPatchArgs.contains("app-patch"));
+        assertTrue(appPatchArgs.contains("--ypr-path"));
+        assertTrue(appPatchArgs.contains(yprRepo.toString()));
+        assertTrue(appPatchArgs.contains("--product-code"));
+    }
+}

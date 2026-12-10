@@ -63,8 +63,8 @@ class StartBipFrontendDevAction : AnAction() {
     ) : DialogWrapper(project, true) {
 
         private val projectCombo = ComboBox(feProjects.toTypedArray()).apply {
-            renderer = com.intellij.ui.SimpleListCellRenderer.create("") { info ->
-                info?.displayLabel(workspaceRoot).orEmpty()
+            renderer = com.intellij.ui.SimpleListCellRenderer.create { label, info, _ ->
+                label.text = info?.displayLabel(workspaceRoot).orEmpty()
             }
         }
         private val scriptCombo = ComboBox<String>()

@@ -169,6 +169,12 @@
                 id="dev.bip.script.download"
                 text="下载平台脚本与元数据…"/>
 
+        <action class="com.tanner.bip.ypr.action.YprDiscCenterAction"
+                description="管理旗舰版 product.yaml、归集前后端制品并调用 iuap-ypr-ctl-v2 构建 YPR 安装盘或 QP 补丁"
+                icon="AllIcons.Nodes.Artifact"
+                id="dev.bip.ypr.center"
+                text="制作旗舰版安装盘 / QP 补丁…"/>
+
         <group description="YonBIP 旗舰版开发辅助与联调工具"
                icon="/img/logo.svg"
                id="dev.bip.group"
@@ -188,6 +194,7 @@
             <reference id="dev.bip.yms.clean"/>
             <separator/>
             <reference id="dev.bip.script.download"/>
+            <reference id="dev.bip.ypr.center"/>
         </group>
 
         <group class="com.tanner.debug.action.AppGroupAction"
@@ -248,15 +255,16 @@
           <li>基于 Kotlin UI DSL v2 全面重构插件 UI，移除旧版 Swing .form 与原生文件选择器，对齐 IDEA 原生交互规范。</li>
           <li>集成配置接入 IDE Settings (Tools -> UAP Dev)，整合底部 UAP Dev 多标签工具窗口（日志监控 + 多语编辑器直跳检索），并将 Action 搜索接入 Search Everywhere。</li>
           <li>升级构建体系、PDF、数据库与配置解析依赖，全面适配浅色/暗色主题图标与非阻塞气泡通知。</li>
+          <li>新增 YonBIP 旗舰版全流程原生支持（零全局环境污染、零外部 SDK 提取）：项目级 Maven/npm 依赖托管、本地 YMS 微服务部署与 Debug、独立 Chrome CDP 自动注入 RDBGA 联调、平台脚本下载抽取及 YPR 安装盘/QP 补丁构建中心。</li>
       </ul>
     ]]>
     </change-notes>
 
     <description><![CDATA[
-      UAP-DEV is an IntelliJ IDEA plugin for UAP, NC6x, and NCC development.<br>
-      一款面向 UAP、NC6x 和 NCC 开发场景的 IntelliJ IDEA 插件。<br>
+      UAP-DEV is an IntelliJ IDEA plugin for UAP, NC6x, NCC, and YonBIP Flagship Edition development.<br>
+      一款面向 UAP、NC6x、NCC 及 YonBIP 旗舰版开发场景的 IntelliJ IDEA 插件。<br>
       提供模块与组件创建、开发环境配置、补丁与脚本导出、数据字典生成、
-      多语检索、运行配置和日志查看等常用开发能力。<br>
+      多语检索、运行配置、日志查看，以及旗舰版前后端依赖托管、本地 YMS 微服务联调调试、平台脚本下载和 YPR 制盘/补丁构建等核心能力。<br>
       <p>
         支持在项目级别保存 NC Home 与数据源设置，帮助开发者减少重复配置和手工文件操作。
       </p>

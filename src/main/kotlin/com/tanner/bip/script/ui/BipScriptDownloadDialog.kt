@@ -185,7 +185,7 @@ class BipScriptDownloadDialog(private val project: Project) : DialogWrapper(proj
         }
     }
 
-    override fun doValidate(): ValidationInfo? {
+    public override fun doValidate(): ValidationInfo? {
         return when (tabbedPane.selectedIndex) {
             0 -> {
                 if (enginePkgCodeField.text.isNullOrBlank()) {
