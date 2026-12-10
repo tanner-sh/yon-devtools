@@ -1,33 +1,37 @@
 package com.tanner.datadictionary.action
 
 import com.intellij.icons.AllIcons
+import com.intellij.openapi.fileChooser.FileChooser
+import com.intellij.openapi.fileChooser.FileChooserDescriptorFactory
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.ui.ComboBox
 import com.intellij.openapi.ui.DialogPanel
-import com.intellij.ui.DocumentAdapter
+import com.intellij.openapi.ui.DialogWrapper
+import com.intellij.openapi.util.Disposer
+import com.intellij.openapi.vfs.LocalFileSystem
 import com.intellij.ui.JBColor
 import com.intellij.ui.SearchTextField
 import com.intellij.ui.components.JBCheckBox
 import com.intellij.ui.components.JBLabel
-import com.intellij.ui.components.JBScrollPane
 import com.intellij.ui.dsl.builder.Align
 import com.intellij.ui.dsl.builder.AlignX
 import com.intellij.ui.dsl.builder.panel
-import com.intellij.ui.table.JBTable
 import com.intellij.util.ui.JBUI
 import com.intellij.util.ui.UIUtil
-import com.tanner.abs.AbstractDataSourceDialog
 import com.tanner.base.BusinessException
-import com.tanner.devconfig.action.button.datasource.TestConnectionAction
-import com.tanner.devconfig.action.item.DBBoxListener
-import com.tanner.devconfig.action.item.DBTypeBoxListener
-import com.tanner.devconfig.action.item.DriverBoxListener
-import com.tanner.devconfig.ui.DataSourcePanel
-import com.tanner.devconfig.util.DataSourceUtil
+import com.tanner.base.ClassLoaderUtil
+import com.tanner.base.DbUtil
+import com.tanner.datadictionary.entity.TableInfo
+import com.tanner.datadictionary.tool.DataDictionaryExportTool
+import com.tanner.devconfig.ui.DataSourceViewHost
+import com.tanner.devconfig.ui.UapDataSourceComponent
 import com.tanner.devconfig.util.DataSourceUtil.ConnectionSettings
 import com.tanner.ui.BulkTableModel
-import com.tanner.ui.TableUiSupport
-import java.awt.event.ActionEvent
+import com.tanner.ui.CheckableTablePanel
+import com.tanner.ui.UapBackgroundTasks
+import com.tanner.ui.UapNotifications
+import org.apache.commons.lang3.StringUtils
+import java.io.File
 import javax.swing.Action
 import javax.swing.JButton
 import javax.swing.JCheckBox
@@ -37,23 +41,31 @@ import javax.swing.JLabel
 import javax.swing.JProgressBar
 import javax.swing.JTable
 import javax.swing.JTextField
-import javax.swing.event.DocumentEvent
 
-class DataDictionaryExportDlg(project: Project?) : AbstractDataSourceDialog(project) {
+class DataDictionaryExportDlg private constructor(
+    private val project: Project?,
+    private val dataSourceComponent: UapDataSourceComponent
+) : DialogWrapper(project), DataSourceViewHost by dataSourceComponent {
 
-    private val dataSourcePanel = DataSourcePanel(this, false)
-    private val testBtn = JButton("测试连接")
+    constructor(project: Project?) : this(
+        project,
+        UapDataSourceComponent(project, UapDataSourceComponent.Mode.SELECTOR)
+    )
+
     private val loadBtn = JButton("加载数据表", AllIcons.Actions.Refresh)
     private val filterField = SearchTextField(true)
     private val exportAsBox = ComboBox(arrayOf("pdf", "markdown", "html"))
     private val needFilterDefField = JBCheckBox("过滤自定义项字段 (def1~defN)", true)
 
-    private val dbTable = JBTable(
-        BulkTableModel(
+    private val checkableTable = CheckableTablePanel(
+        model = BulkTableModel(
             arrayOf("序号", "导出", "表名", "表备注"),
             arrayOf(Int::class.javaObjectType, Boolean::class.javaObjectType, String::class.java, String::class.java),
             setOf(1)
-        )
+        ),
+        checkColumnIndex = 1,
+        emptyText = "点击“加载数据表”检索当前库表（加载后可直接按键定位）",
+        columnWidths = intArrayOf(52, 56, 260, 340)
     )
 
     private val progressBar = JProgressBar().apply {
@@ -70,38 +82,23 @@ class DataDictionaryExportDlg(project: Project?) : AbstractDataSourceDialog(proj
     private val centerPanel: DialogPanel
 
     init {
-        dataSourcePanel.dataSourceActions.add(testBtn)
         filterField.textEditor.emptyText.text = "输入表名过滤（支持通配，多条件以分号 ; 分隔），按回车加载"
 
-        TableUiSupport.configureNativeTable(dbTable, "点击“加载数据表”检索当前库表（加载后可直接按键定位）", 52, 56, 260, 340)
-
-        val selectionToolbar = TableUiSupport.createInlineActionToolbar(
-            dbTable,
-            TableUiSupport.selectAllAction {
-                SelectAllAction(this).actionPerformed(ActionEvent(dbTable, ActionEvent.ACTION_PERFORMED, "selectAll"))
-            },
-            TableUiSupport.unselectAllAction {
-                DeSelectAllAction(this).actionPerformed(ActionEvent(dbTable, ActionEvent.ACTION_PERFORMED, "unselectAll"))
-            }
-        )
-
         centerPanel = panel {
-            collapsibleGroup("数据库连接") {
+            group("数据源选择") {
                 row {
-                    cell(dataSourcePanel.panel).align(AlignX.FILL)
+                    cell(dataSourceComponent.component).align(AlignX.FILL)
                 }
-            }.apply {
-                expanded = true
             }
 
             group("数据表选择") {
                 row {
                     cell(filterField).align(AlignX.FILL).resizableColumn()
                     cell(loadBtn)
-                    cell(selectionToolbar)
+                    cell(checkableTable.toolbarComponent)
                 }
                 row {
-                    cell(JBScrollPane(dbTable)).align(Align.FILL).resizableColumn()
+                    cell(checkableTable.scrollPane).align(Align.FILL).resizableColumn()
                 }.resizableRow()
             }
 
@@ -116,91 +113,217 @@ class DataDictionaryExportDlg(project: Project?) : AbstractDataSourceDialog(proj
                 }
             }
         }.apply {
-            preferredSize = JBUI.size(840, 620)
+            preferredSize = JBUI.size(820, 560)
         }
 
-        registerComponents()
         title = "导出数据字典"
         isResizable = true
         init()
         okAction.putValue(Action.NAME, "导出…")
         cancelAction.putValue(Action.NAME, "关闭")
-        initListeners()
+        installListeners()
         updateExportButton()
-        DataSourceUtil.initDataSourceAsync(this)
+        dataSourceComponent.reloadAsync()
     }
 
-    private fun registerComponents() {
-        addComponent("testBtn", testBtn)
-        addComponent("loadBtn", loadBtn)
-        addComponent("dbTable", dbTable)
-        addComponent("filterTextField", filterField.textEditor)
-        addComponent("exportAsBox", exportAsBox)
-        addComponent("needFilterDefField", needFilterDefField)
-        addComponent("progressBar", progressBar)
-        addComponent("statusLabel", statusLabel)
-    }
+    private fun installListeners() {
+        loadBtn.addActionListener { loadTablesAsync() }
+        filterField.textEditor.addActionListener { loadTablesAsync() }
 
-    private fun initListeners() {
-        testBtn.addActionListener(TestConnectionAction(this))
-        dataSourcePanel.dbBox.addItemListener(DBBoxListener(this))
-        dataSourcePanel.dbTypeBox.addItemListener(DBTypeBoxListener(this))
-        dataSourcePanel.driverBox.addItemListener(DriverBoxListener(this))
-        loadBtn.addActionListener(LoadAction(this))
-        filterField.textEditor.addActionListener(LoadAction(this))
-
-        listOf(databaseBox(), databaseTypeBox(), driverBox()).forEach { combo ->
-            combo.addItemListener { connectionChanged() }
-        }
-        val connectionListener = object : DocumentAdapter() {
-            override fun textChanged(event: DocumentEvent) {
-                connectionChanged()
+        dataSourceComponent.addConnectionChangeListener {
+            if (!dataSourceComponent.isDataSourceLoading) {
+                clearTableList("数据库连接已更改，请重新点击“加载数据表”")
             }
         }
-        listOf(hostField(), portField(), databaseNameField(), userField(), passwordField()).forEach { field ->
-            field.document.addDocumentListener(connectionListener)
+        dataSourceComponent.addLoadingStateListener { loading ->
+            loadBtn.isEnabled = !loading
+            updateExportButton()
+        }
+        dataSourceComponent.addLoadStatusListener { message, error ->
+            if (loadedConnection == null && !message.isNullOrBlank()) {
+                statusLabel.foreground = if (error) JBColor.RED else UIUtil.getContextHelpForeground()
+                statusLabel.text = message
+            }
         }
 
-        dbTable.model.addTableModelListener {
+        checkableTable.addCheckStateListener { checked, total ->
             if (loadedConnection != null && !exporting) {
-                refreshSelectionSummary()
+                refreshSelectionSummary(checked, total)
                 updateExportButton()
             }
         }
     }
 
-    private fun refreshSelectionSummary() {
-        val total = dbTable.model.rowCount
-        if (total == 0) {
-            statusLabel.text = "当前条件下未找到匹配的数据表"
+    private fun refreshSelectionSummary(
+        checked: Int = checkableTable.countChecked(),
+        total: Int = checkableTable.totalCount()
+    ) {
+        statusLabel.foreground = UIUtil.getContextHelpForeground()
+        statusLabel.text = if (total == 0) {
+            "当前条件下未找到匹配的数据表"
+        } else {
+            "已加载 $total 张表，当前勾选 $checked 张"
+        }
+    }
+
+    private fun loadTablesAsync() {
+        if (!loadBtn.isEnabled) return
+        val settings = try {
+            dataSourceComponent.currentConnectionSettings()
+        } catch (e: BusinessException) {
+            UapNotifications.warn(project, "无法加载数据表", e.message ?: "请检查数据源配置")
             return
         }
-        var checked = 0
-        for (i in 0 until total) {
-            if (dbTable.model.getValueAt(i, 1) == true) {
-                checked++
+
+        filterField.addCurrentTextToHistory()
+        val patterns = StringUtils.split(filterField.text.trim(), ";")
+        clearTableList("正在加载数据表…")
+
+        UapBackgroundTasks.run(
+            project = project,
+            title = "正在加载数据表…",
+            cancellable = true,
+            isDisposedCheck = { isHostDisposed },
+            onUiPrepare = {
+                loadBtn.isEnabled = false
+                filterField.isEnabled = false
+                checkableTable.setBusy(true)
+            },
+            onUiRestore = {
+                loadBtn.isEnabled = !dataSourceComponent.isDataSourceLoading
+                filterField.isEnabled = true
+                checkableTable.setBusy(false)
+            },
+            backgroundWork = { indicator ->
+                indicator.isIndeterminate = true
+                ClassLoaderUtil.getUapJdbcClassLoader(settings.homePath()).use { classLoader ->
+                    DbUtil.getConnection(
+                        classLoader,
+                        settings.driverClass(),
+                        settings.jdbcUrl(),
+                        settings.user(),
+                        settings.password()
+                    ).use { connection ->
+                        val engine = DbUtil.getEngine(connection)
+                        engine.getAllTableInfo(connection, settings.user(), patterns, indicator)
+                    }
+                }
+            },
+            onSuccess = { tables ->
+                val rows = tables.mapIndexed { idx, info ->
+                    arrayOf<Any?>(idx + 1, true, info.tableName, info.comment)
+                }
+                showLoadedTables(settings, rows)
+            },
+            onFailure = { err ->
+                if (isCurrentConnection(settings)) {
+                    statusLabel.foreground = JBColor.RED
+                    statusLabel.text = "加载失败：${err.message ?: "连接异常"}"
+                    UapNotifications.error(project, "加载数据表失败", err.message ?: err.javaClass.simpleName)
+                }
+            },
+            onCanceled = {
+                if (isCurrentConnection(settings)) {
+                    statusLabel.text = "已取消加载"
+                }
+            }
+        )
+    }
+
+    private fun exportSelectedTablesAsync() {
+        val settings = try {
+            connectionForExport()
+        } catch (e: BusinessException) {
+            UapNotifications.warn(project, "请先加载数据表", e.message ?: "请重新加载数据表")
+            return
+        }
+
+        val model = checkableTable.model
+        val selectedTables = ArrayList<TableInfo>()
+        for (row in 0 until model.rowCount) {
+            if (model.getValueAt(row, 1) == true) {
+                val name = model.getValueAt(row, 2)?.toString().orEmpty()
+                val comment = model.getValueAt(row, 3)?.toString().orEmpty()
+                selectedTables.add(TableInfo(name, comment))
             }
         }
-        statusLabel.foreground = UIUtil.getContextHelpForeground()
-        statusLabel.text = "已加载 $total 张表，当前勾选 $checked 张"
-    }
-
-    override fun onDataSourceLoadStatus(message: String?, error: Boolean) {
-        if (loadedConnection == null && !message.isNullOrBlank()) {
-            statusLabel.foreground = if (error) JBColor.RED else UIUtil.getContextHelpForeground()
-            statusLabel.text = message
+        if (selectedTables.isEmpty()) {
+            UapNotifications.warn(project, "未勾选数据表", "请至少勾选一张需要导出的数据表")
+            return
         }
-    }
 
-    private fun connectionChanged() {
-        if (!isDataSourceLoading) {
-            clearTableList("数据库连接已更改，请重新点击“加载数据表”")
-        }
+        val desktopDir = File(System.getProperty("user.home"), "Desktop")
+        val descriptor = FileChooserDescriptorFactory.createSingleFolderDescriptor()
+            .withTitle("选择数据字典保存目录")
+        val targetDirVf = FileChooser.chooseFile(
+            descriptor,
+            project,
+            LocalFileSystem.getInstance().findFileByIoFile(desktopDir)
+        ) ?: return
+
+        val exportFormat = (exportAsBox.selectedItem as? String) ?: "pdf"
+        val filterDefFields = needFilterDefField.isSelected
+
+        UapBackgroundTasks.run(
+            project = project,
+            title = "正在导出数据字典…",
+            cancellable = true,
+            isDisposedCheck = { isHostDisposed },
+            onUiPrepare = {
+                progressBar.isIndeterminate = true
+                setExporting(true)
+                if (isCurrentConnection(settings)) {
+                    statusLabel.text = "正在导出数据字典…"
+                }
+            },
+            onUiRestore = {
+                progressBar.isIndeterminate = false
+                setExporting(false)
+            },
+            backgroundWork = { indicator ->
+                ClassLoaderUtil.getUapJdbcClassLoader(settings.homePath()).use { classLoader ->
+                    DbUtil.getConnection(
+                        classLoader,
+                        settings.driverClass(),
+                        settings.jdbcUrl(),
+                        settings.user(),
+                        settings.password()
+                    ).use { connection ->
+                        DataDictionaryExportTool(connection, indicator)
+                            .export(targetDirVf.path, selectedTables, exportFormat, filterDefFields)
+                    }
+                }
+            },
+            onSuccess = {
+                progressBar.value = 100
+                if (isCurrentConnection(settings)) {
+                    statusLabel.text = "导出完成（共 ${selectedTables.size} 张表）"
+                }
+                UapNotifications.notifyFileExported(
+                    project,
+                    "数据字典导出完成",
+                    "已导出 ${selectedTables.size} 张表的数据字典 ($exportFormat)",
+                    File(targetDirVf.path)
+                )
+            },
+            onFailure = { err ->
+                if (isCurrentConnection(settings)) {
+                    statusLabel.foreground = JBColor.RED
+                    statusLabel.text = "导出失败"
+                }
+                UapNotifications.error(project, "导出数据字典失败", err.message ?: err.javaClass.simpleName)
+            },
+            onCanceled = {
+                if (isCurrentConnection(settings)) {
+                    statusLabel.text = "已取消导出"
+                }
+            }
+        )
     }
 
     fun clearTableList(status: String) {
         loadedConnection = null
-        (dbTable.model as BulkTableModel).clearRows()
+        checkableTable.clearRows()
         statusLabel.foreground = UIUtil.getContextHelpForeground()
         statusLabel.text = status
         updateExportButton()
@@ -208,7 +331,7 @@ class DataDictionaryExportDlg(project: Project?) : AbstractDataSourceDialog(proj
 
     fun isCurrentConnection(loaded: ConnectionSettings?): Boolean {
         return try {
-            loaded != null && loaded == DataSourceUtil.getConnectionSettings(this)
+            loaded != null && loaded == dataSourceComponent.currentConnectionSettings()
         } catch (_: BusinessException) {
             false
         }
@@ -219,7 +342,7 @@ class DataDictionaryExportDlg(project: Project?) : AbstractDataSourceDialog(proj
             return
         }
         loadedConnection = settings
-        (dbTable.model as BulkTableModel).replaceRows(rows)
+        checkableTable.replaceRows(rows)
         refreshSelectionSummary()
         updateExportButton()
     }
@@ -240,35 +363,32 @@ class DataDictionaryExportDlg(project: Project?) : AbstractDataSourceDialog(proj
         updateExportButton()
     }
 
-    private fun countCheckedRows(): Int {
-        var count = 0
-        val model = dbTable.model
-        for (i in 0 until model.rowCount) {
-            if (model.getValueAt(i, 1) == true) {
-                count++
-            }
-        }
-        return count
-    }
-
     private fun updateExportButton() {
-        isOKActionEnabled = !exporting && loadedConnection != null && countCheckedRows() > 0
+        isOKActionEnabled = !exporting &&
+            !dataSourceComponent.isDataSourceLoading &&
+            loadedConnection != null &&
+            checkableTable.countChecked() > 0
     }
 
     override fun doOKAction() {
-        ExportAction(this).actionPerformed(ActionEvent(this, ActionEvent.ACTION_PERFORMED, "export"))
+        exportSelectedTablesAsync()
     }
 
     override fun createActions(): Array<Action> = arrayOf(okAction, cancelAction)
 
-    override fun getDimensionServiceKey(): String = "uap.data.dictionary.dialog.v3"
+    override fun getDimensionServiceKey(): String = "uap.data.dictionary.dialog.v4"
 
     override fun getPreferredFocusedComponent(): JComponent = filterField
 
     override fun createCenterPanel(): JComponent = centerPanel
 
+    override fun dispose() {
+        Disposer.dispose(dataSourceComponent)
+        super.dispose()
+    }
+
     fun loadButton(): JButton = loadBtn
-    fun table(): JTable = dbTable
+    fun table(): JTable = checkableTable.table
     fun filterField(): JTextField = filterField.textEditor
     fun exportFormatBox(): JComboBox<String> = exportAsBox
     fun filterDefaultFieldsCheckBox(): JCheckBox = needFilterDefField

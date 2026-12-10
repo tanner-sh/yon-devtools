@@ -2,15 +2,12 @@ package com.tanner.upm.action;
 
 import com.intellij.openapi.actionSystem.AnActionEvent;
 import com.intellij.openapi.module.Module;
-import com.intellij.openapi.progress.ProcessCanceledException;
-import com.intellij.openapi.progress.ProgressIndicator;
-import com.intellij.openapi.progress.ProgressManager;
-import com.intellij.openapi.progress.Task;
 import com.intellij.openapi.project.Project;
 import com.intellij.openapi.vfs.VirtualFile;
 import com.tanner.abs.AbstractAnAction;
 import com.tanner.base.ModuleRootUtil;
 import com.tanner.base.UapProjectEnvironment;
+import com.tanner.ui.UapBackgroundTasks;
 import com.tanner.ui.UapNotifications;
 import org.apache.commons.lang3.StringUtils;
 import org.jetbrains.annotations.NotNull;
@@ -39,36 +36,35 @@ public class CopyUpmAction extends AbstractAnAction {
         }
         String ncModuleName = module == null ? null : util.getNCModuleName(module);
         String sourcePath = selected == null ? null : selected.getPath();
-        Task.Backgroundable task = new Task.Backgroundable(project,
-                "正在复制 UPM / REST 配置到 NC Home…", true) {
-            private int copied;
-            private Exception failure;
-
-            @Override
-            public void run(@NotNull ProgressIndicator indicator) {
-                try {
-                    copied = util.copy(homePath, ncModuleName, sourcePath, indicator);
-                } catch (ProcessCanceledException exception) {
-                    throw exception;
-                } catch (Exception exception) {
-                    failure = exception;
-                }
-            }
-
-            @Override
-            public void onSuccess() {
-                if (failure != null) {
-                    UapNotifications.error(project, "复制 UPM 文件失败",
-                            StringUtils.defaultIfBlank(failure.getMessage(), "未知错误"));
-                } else if (copied == 0) {
-                    UapNotifications.warn(project, "未找到配置文件", "当前目录下未找到可复制的 UPM / REST 文件");
-                } else {
-                    UapNotifications.info(project, "UPM 配置已同步",
-                            "已成功复制 " + copied + " 个 UPM / REST 文件到 NC Home");
-                }
-            }
-        };
-        ProgressManager.getInstance().run(task);
+        UapBackgroundTasks.run(
+                project,
+                "正在复制 UPM / REST 配置到 NC Home…",
+                true,
+                null,
+                null,
+                null,
+                indicator -> {
+                    try {
+                        return util.copy(homePath, ncModuleName, sourcePath, indicator);
+                    } catch (RuntimeException e) {
+                        throw e;
+                    } catch (Exception e) {
+                        throw new IllegalStateException(e.getMessage(), e);
+                    }
+                },
+                copied -> {
+                    if (copied == 0) {
+                        UapNotifications.warn(project, "未找到配置文件", "当前目录下未找到可复制的 UPM / REST 文件");
+                    } else {
+                        UapNotifications.info(project, "UPM 配置已同步",
+                                "已成功复制 " + copied + " 个 UPM / REST 文件到 NC Home");
+                    }
+                    return kotlin.Unit.INSTANCE;
+                },
+                null,
+                null,
+                "复制 UPM 文件失败"
+        );
     }
 
     @Override

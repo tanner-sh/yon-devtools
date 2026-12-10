@@ -4,31 +4,78 @@ import com.intellij.openapi.actionSystem.AnActionEvent;
 import com.intellij.openapi.actionSystem.CommonDataKeys;
 import com.intellij.openapi.actionSystem.impl.SimpleDataContext;
 import com.intellij.openapi.ui.DialogWrapper;
+import com.intellij.openapi.util.Disposer;
 import com.intellij.testFramework.TestActionEvent;
 import com.intellij.testFramework.fixtures.BasePlatformTestCase;
 import com.intellij.ui.components.JBPasswordField;
 import com.tanner.actionsearch.MyChooseByNameItemProvider;
 import com.tanner.actionsearch.NccActionItem;
+import com.tanner.dbdriver.entity.DatabaseDriverInfo;
+import com.tanner.dbdriver.entity.DriverInfo;
 import com.tanner.devconfig.DevConfigDialog;
+import com.tanner.devconfig.UapDevConfigPanel;
 import com.tanner.devconfig.UapDevConfigurable;
+import com.tanner.devconfig.ui.UapDataSourceComponent;
+import com.tanner.devconfig.util.DataSourceUtil;
 import com.tanner.langsearch.LangSearchPanel;
 import com.tanner.script.export.dlg.ScriptExportDlg;
 
 import javax.swing.JComponent;
+import java.util.List;
+import java.util.Set;
+import java.util.concurrent.atomic.AtomicInteger;
 
 public class UapNativeUiComponentsTest extends BasePlatformTestCase {
 
-    public void testDataSourcePasswordFieldUsesMaskedPasswordComponent() {
-        DevConfigDialog dialog = new DevConfigDialog(getProject());
+    public void testStandaloneDataSourceComponentWorksInManagerAndSelectorModesWithoutDialogWrapper() {
+        UapDataSourceComponent selector = new UapDataSourceComponent(
+                getProject(),
+                UapDataSourceComponent.Mode.SELECTOR,
+                () -> getProject().getBasePath()
+        );
         try {
-            assertTrue("Password field must use JBPasswordField rather than plain text",
-                    dialog.passwordField() instanceof JBPasswordField);
+            assertTrue(selector.passwordField() instanceof JBPasswordField);
+            assertFalse(selector.getRequirePropXmlFile());
+            selector.markDataSourcesLoaded(getProject().getBasePath(), null);
+
+            DriverInfo mysqlDriver = new DriverInfo();
+            mysqlDriver.setDriverType("MySQL8");
+            mysqlDriver.setDriverClass("com.mysql.cj.jdbc.Driver");
+            mysqlDriver.setDriverUrl("jdbc:mysql://localhost:3306/ncc");
+            DatabaseDriverInfo dbType = new DatabaseDriverInfo();
+            dbType.setDatabaseType("MYSQL");
+            dbType.setDatabase(new DriverInfo[]{mysqlDriver});
+
+            DataSourceUtil.fillCombo(selector.databaseTypeBox(), new DatabaseDriverInfo[]{dbType}, selector);
+            selector.databaseTypeBox().setSelectedItem("MYSQL");
+            selector.driverBox().setSelectedItem("MySQL8");
+            assertEquals("3306", selector.portField().getText());
         } finally {
-            dialog.close(DialogWrapper.CANCEL_EXIT_CODE);
+            Disposer.dispose(selector);
+        }
+
+        UapDataSourceComponent manager = new UapDataSourceComponent(
+                getProject(),
+                UapDataSourceComponent.Mode.MANAGER,
+                () -> getProject().getBasePath()
+        );
+        try {
+            assertTrue(manager.getRequirePropXmlFile());
+            assertNotNull(manager.getComponent());
+        } finally {
+            Disposer.dispose(manager);
         }
     }
 
-    public void testSettingsConfigurableLifecycleCreatesAndDisposesCleanly() {
+    public void testStandaloneUapDevConfigPanelAndSettingsConfigurableAreDecoupledFromDialog() {
+        UapDevConfigPanel standalonePanel = new UapDevConfigPanel(getProject(), true);
+        try {
+            assertNotNull(standalonePanel.getComponent());
+            assertTrue(standalonePanel.getDataSourceComponent().passwordField() instanceof JBPasswordField);
+        } finally {
+            Disposer.dispose(standalonePanel);
+        }
+
         UapDevConfigurable configurable = new UapDevConfigurable(getProject());
         try {
             assertEquals("UAP Dev", configurable.getDisplayName());
@@ -42,16 +89,55 @@ public class UapNativeUiComponentsTest extends BasePlatformTestCase {
         }
     }
 
-    public void testScriptExportDialogValidatesEmptyCriteriaWithoutFormFiles() {
+    public void testSharedCheckableTablePanelTracksBulkCheckChanges() {
+        BulkTableModel model = new BulkTableModel(
+                new String[]{"序号", "选中", "名称"},
+                new Class<?>[]{Integer.class, Boolean.class, String.class},
+                Set.of(1)
+        );
+        CheckableTablePanel tablePanel = new CheckableTablePanel(
+                model, 1, "空", new int[]{50, 50, 200}, List.of(), List.of()
+        );
+        AtomicInteger lastChecked = new AtomicInteger(-1);
+        tablePanel.addCheckStateListener((checked, total) -> {
+            lastChecked.set(checked);
+            return kotlin.Unit.INSTANCE;
+        });
+
+        tablePanel.replaceRows(List.of(
+                new Object[]{1, true, "uapbd"},
+                new Object[]{2, false, "arap"}
+        ));
+        assertEquals(2, tablePanel.totalCount());
+        assertEquals(1, tablePanel.countChecked());
+        assertEquals(1, lastChecked.get());
+
+        tablePanel.setAllChecked(true);
+        assertEquals(2, tablePanel.countChecked());
+        assertEquals(2, lastChecked.get());
+
+        tablePanel.setAllChecked(false);
+        assertEquals(0, tablePanel.countChecked());
+        assertEquals(0, lastChecked.get());
+    }
+
+    public void testThinDevConfigDialogAndScriptExportDialogPreserveBehavior() {
+        DevConfigDialog devDialog = new DevConfigDialog(getProject());
+        try {
+            assertTrue(devDialog.passwordField() instanceof JBPasswordField);
+        } finally {
+            devDialog.close(DialogWrapper.CANCEL_EXIT_CODE);
+        }
+
         AnActionEvent event = TestActionEvent.createTestEvent(
                 SimpleDataContext.getSimpleContext(CommonDataKeys.PROJECT, getProject()));
-        ScriptExportDlg dialog = new ScriptExportDlg(event);
+        ScriptExportDlg scriptDialog = new ScriptExportDlg(event);
         try {
-            assertNotNull("Empty criteria should trigger inline ValidationInfo", dialog.doValidate());
-            dialog.lightNodeCodeField().setText("200201");
-            assertNull("Filled node code should pass criteria validation", dialog.doValidate());
+            assertNotNull("Empty criteria should trigger inline ValidationInfo", scriptDialog.doValidate());
+            scriptDialog.lightNodeCodeField().setText("200201");
+            assertNull("Filled node code should pass criteria validation", scriptDialog.doValidate());
         } finally {
-            dialog.close(DialogWrapper.CANCEL_EXIT_CODE);
+            scriptDialog.close(DialogWrapper.CANCEL_EXIT_CODE);
         }
     }
 

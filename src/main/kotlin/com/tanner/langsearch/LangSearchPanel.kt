@@ -5,10 +5,6 @@ import com.intellij.ide.actions.RevealFileAction
 import com.intellij.openapi.Disposable
 import com.intellij.openapi.fileEditor.OpenFileDescriptor
 import com.intellij.openapi.ide.CopyPasteManager
-import com.intellij.openapi.progress.ProcessCanceledException
-import com.intellij.openapi.progress.ProgressIndicator
-import com.intellij.openapi.progress.ProgressManager
-import com.intellij.openapi.progress.Task
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.ui.JBPopupMenu
 import com.intellij.openapi.ui.MessageType
@@ -28,6 +24,7 @@ import com.intellij.util.ui.UIUtil
 import com.tanner.base.UapProjectEnvironment
 import com.tanner.ui.BulkTableModel
 import com.tanner.ui.TableUiSupport
+import com.tanner.ui.UapBackgroundTasks
 import com.tanner.ui.UapNotifications
 import java.awt.BorderLayout
 import java.awt.Component
@@ -210,46 +207,29 @@ class LangSearchPanel(
 
         searchField.addCurrentTextToHistory()
         (resultTable.model as BulkTableModel).clearRows()
-        searchBtn.isEnabled = false
-        searchField.isEnabled = false
         statusLabel.text = "正在扫描 $homePath/langlib 下的语言包…"
-        resultTable.setPaintBusy(true)
 
-        val task = object : Task.Backgroundable(project, "正在检索 UAP 多语资源包…", true) {
-            private var results: List<LangInfo> = emptyList()
-            private val warnings = ArrayList<String>()
-            private var failure: Exception? = null
-
-            private fun isUnavailable(): Boolean =
-                disposed || (project != null && project.isDisposed)
-
-            private fun restoreUi() {
-                if (isUnavailable()) return
+        val warnings = ArrayList<String>()
+        UapBackgroundTasks.run(
+            project = project,
+            title = "正在检索 UAP 多语资源包…",
+            cancellable = true,
+            isDisposedCheck = { disposed },
+            onUiPrepare = {
+                searchBtn.isEnabled = false
+                searchField.isEnabled = false
+                resultTable.setPaintBusy(true)
+            },
+            onUiRestore = {
                 searchBtn.isEnabled = true
                 searchField.isEnabled = true
                 resultTable.setPaintBusy(false)
-            }
-
-            override fun run(indicator: ProgressIndicator) {
-                try {
-                    indicator.isIndeterminate = true
-                    results = SearchAction.scanLanguageJars(homePath, keyword, indicator, warnings)
-                } catch (canceled: ProcessCanceledException) {
-                    throw canceled
-                } catch (e: Exception) {
-                    failure = e
-                }
-            }
-
-            override fun onSuccess() {
-                if (isUnavailable()) return
-                restoreUi()
-                val err = failure
-                if (err != null) {
-                    statusLabel.text = "检索失败"
-                    UapNotifications.error(project, "多语检索失败", err.message ?: err.javaClass.simpleName)
-                    return
-                }
+            },
+            backgroundWork = { indicator ->
+                indicator.isIndeterminate = true
+                SearchAction.scanLanguageJars(homePath, keyword, indicator, warnings)
+            },
+            onSuccess = { results ->
                 val rows = results.mapIndexed { idx, info ->
                     arrayOf<Any?>(
                         idx + 1,
@@ -269,22 +249,15 @@ class LangSearchPanel(
                         "有 ${warnings.size} 个 JAR 读取异常，详见 IDE 日志"
                     )
                 }
-            }
-
-            override fun onCancel() {
-                if (isUnavailable()) return
-                restoreUi()
+            },
+            onFailure = { err ->
+                statusLabel.text = "检索失败"
+                UapNotifications.error(project, "多语检索失败", err.message ?: err.javaClass.simpleName)
+            },
+            onCanceled = {
                 statusLabel.text = "已取消多语检索"
             }
-
-            override fun onThrowable(error: Throwable) {
-                if (isUnavailable()) return
-                restoreUi()
-                statusLabel.text = "检索失败"
-                UapNotifications.error(project, "多语检索异常", error.message ?: error.javaClass.simpleName)
-            }
-        }
-        ProgressManager.getInstance().run(task)
+        )
     }
 
     private fun selectedRowData(): SelectedLangRow? {

@@ -2,24 +2,9 @@ package com.tanner.langsearch;
 
 import com.intellij.openapi.diagnostic.Logger;
 import com.intellij.openapi.progress.ProgressIndicator;
-import com.intellij.openapi.progress.ProgressManager;
-import com.intellij.openapi.progress.ProcessCanceledException;
-import com.intellij.openapi.progress.Task;
-import com.intellij.openapi.project.Project;
-import com.intellij.openapi.ui.Messages;
-import com.tanner.abs.AbstractButtonAction;
-import com.tanner.abs.AbstractDialog;
-import com.tanner.base.BusinessException;
-import com.tanner.base.UapProjectEnvironment;
-import com.tanner.ui.BulkTableModel;
 import org.apache.commons.io.FileUtils;
 import org.apache.commons.io.IOUtils;
-import org.apache.commons.lang3.StringUtils;
-import org.jetbrains.annotations.NotNull;
 
-import javax.swing.*;
-import javax.swing.table.DefaultTableModel;
-import java.awt.event.ActionEvent;
 import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
@@ -38,144 +23,11 @@ import java.util.Set;
 import java.util.jar.JarEntry;
 import java.util.jar.JarFile;
 
-public class SearchAction extends AbstractButtonAction {
+public final class SearchAction {
 
     private static final Logger LOG = Logger.getInstance(SearchAction.class);
 
-    public SearchAction(AbstractDialog dialog) {
-        super(dialog);
-    }
-
-    @Override
-    public void doAction(ActionEvent event) throws BusinessException {
-        LangSearchDlg view = (LangSearchDlg) getDialog();
-        JTextField searchTextField = view.searchTextField();
-        String searchText = searchTextField.getText();
-        if (StringUtils.isBlank(searchText)) {
-            Messages.showInfoMessage("请输入搜索内容", "提示");
-            return;
-        }
-        JButton searchButton = view.searchButton();
-        if (!searchButton.isEnabled()) {
-            return;
-        }
-        JTable searchResultTable = view.resultTable();
-        if (searchResultTable.getModel() instanceof BulkTableModel model) {
-            model.clearRows();
-        } else {
-            ((DefaultTableModel) searchResultTable.getModel()).setRowCount(0);
-        }
-        String homePath = UapProjectEnvironment.getInstance(
-                getDialog().getProjectContext()).getUapHomePath();
-        Project project = getDialog().getProjectContext();
-        JLabel statusLabel = view.statusLabel();
-        searchButton.setEnabled(false);
-        searchTextField.setEnabled(false);
-        if (statusLabel != null) {
-            statusLabel.setText("正在扫描语言包…");
-        }
-        if (searchResultTable instanceof com.intellij.ui.table.JBTable jbTable) {
-            jbTable.setPaintBusy(true);
-        }
-        Task.Backgroundable task = new Task.Backgroundable(project, "正在搜索多语文件…",
-                true) {
-            private List<LangInfo> result = List.of();
-            private final List<String> warnings = new ArrayList<>();
-            private Exception failure;
-
-            private boolean isUnavailable() {
-                return view.isDialogDisposed() || project != null && project.isDisposed();
-            }
-
-            private void restoreUi() {
-                if (isUnavailable()) {
-                    return;
-                }
-                searchButton.setEnabled(true);
-                searchTextField.setEnabled(true);
-                if (searchResultTable instanceof com.intellij.ui.table.JBTable jbTable) {
-                    jbTable.setPaintBusy(false);
-                }
-            }
-
-            @Override
-            public void run(@NotNull ProgressIndicator indicator) {
-                try {
-                    indicator.setIndeterminate(true);
-                    result = readLangFromJar(homePath, searchText, indicator, warnings);
-                } catch (ProcessCanceledException exception) {
-                    throw exception;
-                } catch (Exception exception) {
-                    failure = exception;
-                }
-            }
-
-            @Override
-            public void onSuccess() {
-                if (isUnavailable()) {
-                    return;
-                }
-                restoreUi();
-                if (failure != null) {
-                    if (statusLabel != null) {
-                        statusLabel.setText("搜索失败");
-                    }
-                    Messages.showErrorDialog(failure.getMessage(), "错误");
-                    return;
-                }
-                List<Object[]> rows = new ArrayList<>(result.size());
-                for (int i = 0; i < result.size(); i++) {
-                    LangInfo langInfo = result.get(i);
-                    rows.add(new Object[]{i + 1, langInfo.getLineNumber(),
-                            langInfo.getLanguage(), langInfo.getText(), langInfo.getPath(),
-                            langInfo.getInternalPath()});
-                }
-                if (searchResultTable.getModel() instanceof BulkTableModel model) {
-                    model.replaceRows(rows);
-                } else {
-                    for (Object[] row : rows) {
-                        ((DefaultTableModel) searchResultTable.getModel()).addRow(row);
-                    }
-                }
-                if (statusLabel != null) {
-                    statusLabel.setText("找到 " + result.size() + " 条结果");
-                }
-                if (!warnings.isEmpty()) {
-                    String details = String.join("\n", warnings.subList(0,
-                            Math.min(warnings.size(), 5)));
-                    if (warnings.size() > 5) {
-                        details += "\n...另有 " + (warnings.size() - 5) + " 个文件";
-                    }
-                    Messages.showWarningDialog("部分语言包读取失败：\n" + details, "警告");
-                }
-            }
-
-            @Override
-            public void onCancel() {
-                if (isUnavailable()) {
-                    return;
-                }
-                restoreUi();
-                if (statusLabel != null) {
-                    statusLabel.setText("已取消搜索");
-                }
-            }
-
-            @Override
-            public void onThrowable(@NotNull Throwable error) {
-                if (isUnavailable()) {
-                    return;
-                }
-                restoreUi();
-                if (statusLabel != null) {
-                    statusLabel.setText("搜索失败");
-                }
-                String message = StringUtils.defaultIfBlank(
-                        error.getMessage(), error.getClass().getName());
-                Messages.showErrorDialog("搜索多语文件失败：\n" + message, "错误");
-            }
-        };
-        ProgressManager.getInstance().run(task);
+    private SearchAction() {
     }
 
     public static List<LangInfo> scanLanguageJars(String homePath, String searchValue,
@@ -228,12 +80,6 @@ public class SearchAction extends AbstractButtonAction {
         return "-";
     }
 
-    private List<LangInfo> readLangFromJar(String homePath, String searchValue,
-                                           ProgressIndicator indicator,
-                                           List<String> warnings) {
-        return scanLanguageJars(homePath, searchValue, indicator, warnings);
-    }
-
     static List<LineMatch> findMatchingLines(byte[] content, String searchValue) {
         for (Charset charset : candidateCharsets(content)) {
             try {
@@ -270,7 +116,6 @@ public class SearchAction extends AbstractButtonAction {
         } else if (startsWith(content, (byte) 0xEF, (byte) 0xBB, (byte) 0xBF)) {
             charsets.add(StandardCharsets.UTF_8);
         }
-        // UTF-16BE is the historical NC language-pack format.
         charsets.add(StandardCharsets.UTF_16BE);
         charsets.add(StandardCharsets.UTF_16LE);
         charsets.add(StandardCharsets.UTF_8);

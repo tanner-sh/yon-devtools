@@ -3,9 +3,12 @@ package com.tanner.devconfig
 import com.intellij.openapi.options.ConfigurationException
 import com.intellij.openapi.options.SearchableConfigurable
 import com.intellij.openapi.project.Project
-import com.intellij.openapi.ui.DialogWrapper
+import com.intellij.openapi.util.Disposer
 import javax.swing.JComponent
 
+/**
+ * Thin IDE Settings host mounting the standalone [UapDevConfigPanel] directly (zero DialogWrapper coupling).
+ */
 class UapDevConfigurable(private val project: Project) : SearchableConfigurable {
 
     companion object {
@@ -13,31 +16,31 @@ class UapDevConfigurable(private val project: Project) : SearchableConfigurable 
         const val DISPLAY_NAME: String = "UAP Dev"
     }
 
-    private var embeddedView: DevConfigDialog? = null
+    private var configPanel: UapDevConfigPanel? = null
 
     override fun getId(): String = CONFIGURABLE_ID
 
     override fun getDisplayName(): String = DISPLAY_NAME
 
     override fun createComponent(): JComponent {
-        val view = DevConfigDialog(project, embeddedInSettings = true)
-        embeddedView = view
-        return view.embeddedComponent()
+        val panel = UapDevConfigPanel(project, embeddedInSettings = true)
+        configPanel = panel
+        return panel.component
     }
 
-    override fun isModified(): Boolean = embeddedView?.isSettingsModified() == true
+    override fun isModified(): Boolean = configPanel?.isModified() == true
 
     @Throws(ConfigurationException::class)
     override fun apply() {
-        embeddedView?.applySettingsFromConfigurable()
+        configPanel?.applyFromConfigurable()
     }
 
     override fun reset() {
-        embeddedView?.resetSettingsFromConfigurable()
+        configPanel?.reset()
     }
 
     override fun disposeUIResources() {
-        embeddedView?.close(DialogWrapper.CANCEL_EXIT_CODE)
-        embeddedView = null
+        configPanel?.let { Disposer.dispose(it) }
+        configPanel = null
     }
 }

@@ -6,11 +6,8 @@ import com.intellij.openapi.fileChooser.FileChooser
 import com.intellij.openapi.fileChooser.FileChooserDescriptor
 import com.intellij.openapi.fileChooser.FileChooserDescriptorFactory
 import com.intellij.openapi.fileEditor.OpenFileDescriptor
-import com.intellij.openapi.progress.ProcessCanceledException
-import com.intellij.openapi.progress.ProgressIndicator
-import com.intellij.openapi.progress.ProgressManager
-import com.intellij.openapi.progress.Task
 import com.intellij.openapi.ui.DialogPanel
+import com.intellij.openapi.ui.DialogWrapper
 import com.intellij.openapi.ui.MessageDialogBuilder
 import com.intellij.openapi.ui.TextFieldWithBrowseButton
 import com.intellij.openapi.ui.ValidationInfo
@@ -32,9 +29,10 @@ import com.intellij.ui.dsl.builder.RowLayout
 import com.intellij.ui.dsl.builder.panel
 import com.intellij.util.ui.JBUI
 import com.intellij.util.ui.UIUtil
-import com.tanner.abs.AbstractDialog
 import com.tanner.base.UapProjectEnvironment
+import com.tanner.ui.UapBackgroundTasks
 import com.tanner.ui.UapNotifications
+import com.tanner.ui.UapUiComponents
 import com.tanner.ui.VirtualFileListCellRenderer
 import java.awt.BorderLayout
 import java.awt.event.MouseAdapter
@@ -50,9 +48,14 @@ import javax.swing.JPanel
 import javax.swing.event.ListDataEvent
 import javax.swing.event.ListDataListener
 
-class PatcherDialog(private val event: AnActionEvent) : AbstractDialog(event.project) {
+class PatcherDialog(private val event: AnActionEvent) : DialogWrapper(event.project) {
 
-    private val savePathField = TextFieldWithBrowseButton()
+    @Volatile
+    private var dialogDisposed = false
+    private val savePathField: TextFieldWithBrowseButton = UapUiComponents.createDirectoryBrowseField(
+        project = event.project,
+        chooserTitle = "选择补丁输出目录"
+    )
     private val patcherNameField = JBTextField()
     private val projectNameField = JBTextField()
     private val developerField = JBTextField()
@@ -90,7 +93,6 @@ class PatcherDialog(private val event: AnActionEvent) : AbstractDialog(event.pro
         selectedFiles?.forEach { fileListModel.addElement(it) }
 
         loadDefaults()
-        configureSavePathChooser()
         configureFileList()
 
         patcherNameField.emptyText.text = "补丁包名称（必填）"
@@ -189,18 +191,6 @@ class PatcherDialog(private val event: AnActionEvent) : AbstractDialog(event.pro
         init()
         okAction.putValue(Action.NAME, "导出补丁")
         cancelAction.putValue(Action.NAME, "取消")
-    }
-
-    private fun configureSavePathChooser() {
-        savePathField.addActionListener {
-            val descriptor = FileChooserDescriptorFactory.createSingleFolderDescriptor()
-                .withTitle("选择补丁输出目录")
-            val initial = LocalFileSystem.getInstance().findFileByIoFile(File(savePathField.text))
-            val selected = FileChooser.chooseFile(descriptor, event.project, initial)
-            if (selected != null) {
-                savePathField.text = FileUtil.toSystemDependentName(selected.path)
-            }
-        }
     }
 
     private fun configureFileList() {
@@ -354,32 +344,17 @@ class PatcherDialog(private val event: AnActionEvent) : AbstractDialog(event.pro
             }
         }
 
-        isOKActionEnabled = false
-        val task = object : Task.Backgroundable(project, "正在打包导出 UAP 补丁…", true) {
-            private var failure: Exception? = null
-
-            private fun isUnavailable(): Boolean =
-                isDialogDisposed || (project != null && project.isDisposed)
-
-            override fun run(indicator: ProgressIndicator) {
-                try {
-                    util.exportPatcher(indicator, replaceExisting)
-                } catch (canceled: ProcessCanceledException) {
-                    throw canceled
-                } catch (exception: Exception) {
-                    failure = exception
-                }
-            }
-
-            override fun onSuccess() {
-                if (!isUnavailable()) {
-                    isOKActionEnabled = true
-                }
-                val err = failure
-                if (err != null) {
-                    UapNotifications.error(project, "导出 UAP 补丁失败", err.message ?: err.javaClass.simpleName)
-                    return
-                }
+        UapBackgroundTasks.run(
+            project = project,
+            title = "正在打包导出 UAP 补丁…",
+            cancellable = true,
+            isDisposedCheck = { dialogDisposed },
+            onUiPrepare = { isOKActionEnabled = false },
+            onUiRestore = { isOKActionEnabled = true },
+            backgroundWork = { indicator ->
+                util.exportPatcher(indicator, replaceExisting)
+            },
+            onSuccess = {
                 val environment = UapProjectEnvironment.getInstance(project)
                 if (environment != null) {
                     environment.lastPatcherPath = exportPath
@@ -392,18 +367,15 @@ class PatcherDialog(private val event: AnActionEvent) : AbstractDialog(event.pro
                     util.zipName,
                     output.toFile()
                 )
-                if (!isUnavailable()) {
-                    close(OK_EXIT_CODE)
-                }
-            }
+                close(OK_EXIT_CODE)
+            },
+            errorNotificationTitle = "导出 UAP 补丁失败"
+        )
+    }
 
-            override fun onCancel() {
-                if (!isUnavailable()) {
-                    isOKActionEnabled = true
-                }
-            }
-        }
-        ProgressManager.getInstance().run(task)
+    override fun dispose() {
+        dialogDisposed = true
+        super.dispose()
     }
 
     override fun getDimensionServiceKey(): String = "uap.patcher.export.dialog.v3"

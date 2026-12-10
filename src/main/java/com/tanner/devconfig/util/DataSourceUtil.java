@@ -2,12 +2,10 @@ package com.tanner.devconfig.util;
 
 import com.intellij.openapi.application.ApplicationManager;
 import com.intellij.openapi.application.ModalityState;
-import com.tanner.abs.AbstractDataSourceDialog;
 import com.tanner.base.BusinessException;
-import com.tanner.base.UapProjectEnvironment;
 import com.tanner.dbdriver.entity.DatabaseDriverInfo;
 import com.tanner.dbdriver.entity.DriverInfo;
-import com.tanner.devconfig.DevConfigDialog;
+import com.tanner.devconfig.ui.DataSourceViewHost;
 import com.tanner.prop.entity.DataSourceMeta;
 import com.tanner.prop.entity.ToolUtils;
 import com.tanner.prop.xml.PropXml;
@@ -27,38 +25,38 @@ import java.util.Map;
  */
 public class DataSourceUtil {
 
-    public static void initDataSource(AbstractDataSourceDialog dialog) {
-        dialog.beginDataSourceLoad();
-        String homePath = getHomePath(dialog);
+    public static void initDataSource(DataSourceViewHost host) {
+        host.beginDataSourceLoad();
+        String homePath = host.resolveHomePath();
         if (StringUtils.isBlank(homePath)) {
             return;
         }
         try {
             DataSourceSnapshot snapshot = loadDataSourceSnapshot(homePath);
-            applyDataSourceSnapshot(dialog, snapshot);
-            dialog.markDataSourcesLoaded(homePath, snapshot.propXml());
-            dialog.reportDataSourceLoadStatus("已加载 " + snapshot.sourceMetas().length + " 个数据源", false);
+            applyDataSourceSnapshot(host, snapshot);
+            host.markDataSourcesLoaded(homePath, snapshot.propXml());
+            host.reportDataSourceLoadStatus("已加载 " + snapshot.sourceMetas().length + " 个数据源", false);
         } catch (Exception exception) {
-            dialog.reportDataSourceLoadStatus("加载数据源配置失败：" + exception.getMessage(), true);
+            host.reportDataSourceLoadStatus("加载数据源配置失败：" + exception.getMessage(), true);
         }
     }
 
-    public static void initDataSourceAsync(AbstractDataSourceDialog dialog) {
-        long loadVersion = dialog.beginDataSourceLoad();
-        String homePath = getHomePath(dialog);
+    public static void initDataSourceAsync(DataSourceViewHost host) {
+        long loadVersion = host.beginDataSourceLoad();
+        String homePath = host.resolveHomePath();
         if (StringUtils.isBlank(homePath)) {
-            setLoading(dialog, false);
-            dialog.reportDataSourceLoadStatus("请选择包含 ierp/bin/prop.xml 的 NC Home 目录", false);
+            setLoading(host, false);
+            host.reportDataSourceLoadStatus("请选择包含 ierp/bin/prop.xml 的 NC Home 目录", false);
             return;
         }
-        setLoading(dialog, true);
-        dialog.reportDataSourceLoadStatus("正在读取数据源配置…", false);
+        setLoading(host, true);
+        host.reportDataSourceLoadStatus("正在读取数据源配置…", false);
         ApplicationManager.getApplication().executeOnPooledThread(() -> {
             DataSourceSnapshot snapshot = null;
             Exception failure = null;
             try {
                 snapshot = loadDataSourceSnapshot(homePath);
-                if (dialog instanceof DevConfigDialog && snapshot.propXml() == null) {
+                if (host.getRequirePropXmlFile() && snapshot.propXml() == null) {
                     throw new BusinessException("找不到数据源配置: " + homePath + "/ierp/bin/prop.xml");
                 }
             } catch (Exception exception) {
@@ -67,48 +65,38 @@ public class DataSourceUtil {
             DataSourceSnapshot finalSnapshot = snapshot;
             Exception finalFailure = failure;
             ApplicationManager.getApplication().invokeLater(() -> {
-                if (dialog.isDialogDisposed()
-                        || (dialog.getProjectContext() != null
-                        && dialog.getProjectContext().isDisposed())) {
+                if (host.isHostDisposed()
+                        || (host.getProjectContext() != null
+                        && host.getProjectContext().isDisposed())) {
                     return;
                 }
-                if (!dialog.isCurrentDataSourceLoad(loadVersion)) {
+                if (!host.isCurrentDataSourceLoad(loadVersion)) {
                     return;
                 }
-                if (!Strings.CS.equals(homePath, getHomePath(dialog))) {
-                    setLoading(dialog, false);
+                if (!Strings.CS.equals(homePath, host.resolveHomePath())) {
+                    setLoading(host, false);
                     return;
                 }
                 try {
                     if (finalFailure != null) {
-                        dialog.reportDataSourceLoadStatus(finalFailure.getMessage(), true);
+                        host.reportDataSourceLoadStatus(finalFailure.getMessage(), true);
                     } else {
-                        applyDataSourceSnapshot(dialog, finalSnapshot);
-                        if (dialog.isCurrentDataSourceLoad(loadVersion)) {
-                            dialog.markDataSourcesLoaded(homePath, finalSnapshot.propXml());
-                            dialog.reportDataSourceLoadStatus(
+                        applyDataSourceSnapshot(host, finalSnapshot);
+                        if (host.isCurrentDataSourceLoad(loadVersion)) {
+                            host.markDataSourcesLoaded(homePath, finalSnapshot.propXml());
+                            host.reportDataSourceLoadStatus(
                                     "已加载 " + finalSnapshot.sourceMetas().length + " 个数据源", false);
                         }
                     }
                 } catch (RuntimeException exception) {
-                    dialog.reportDataSourceLoadStatus("更新数据源界面失败：" + exception.getMessage(), true);
+                    host.reportDataSourceLoadStatus("更新数据源界面失败：" + exception.getMessage(), true);
                 } finally {
-                    if (dialog.isCurrentDataSourceLoad(loadVersion)) {
-                        setLoading(dialog, false);
+                    if (host.isCurrentDataSourceLoad(loadVersion)) {
+                        setLoading(host, false);
                     }
                 }
             }, ModalityState.any());
         });
-    }
-
-    private static String getHomePath(AbstractDataSourceDialog dialog) {
-        String homePath;
-        if (dialog instanceof DevConfigDialog devConfigDialog) {
-            homePath = devConfigDialog.homeField().getText();
-        } else {
-            homePath = UapProjectEnvironment.getInstance(dialog.getProjectContext()).getUapHomePath();
-        }
-        return homePath;
     }
 
     static DataSourceSnapshot loadDataSourceSnapshot(String homePath) throws Exception {
@@ -124,58 +112,48 @@ public class DataSourceUtil {
         return new DataSourceSnapshot(driverInfos, sourceMetas, content);
     }
 
-    private static void applyDataSourceSnapshot(AbstractDataSourceDialog dialog,
+    private static void applyDataSourceSnapshot(DataSourceViewHost host,
                                                 DataSourceSnapshot snapshot) {
-        dialog.getDatabaseDriverInfoMap().clear();
-        dialog.getDriverInfoMap().clear();
-        dialog.getDataSourceMetaMap().clear();
-        dialog.setCurrMeta(null);
-        dialog.databaseTypeBox().setModel(new DefaultComboBoxModel<>());
-        dialog.driverBox().setModel(new DefaultComboBoxModel<>());
-        dialog.databaseBox().setModel(new DefaultComboBoxModel<>());
-        fillCombo(dialog.databaseTypeBox(),
-                snapshot.driverInfos(), dialog);
-        fillCombo(dialog.databaseBox(),
-                snapshot.sourceMetas(), dialog);
-        JComboBox<String> dbBox = dialog.databaseBox();
+        host.getDatabaseDriverInfoMap().clear();
+        host.getDriverInfoMap().clear();
+        host.getDataSourceMetaMap().clear();
+        host.setCurrMeta(null);
+        host.databaseTypeBox().setModel(new DefaultComboBoxModel<>());
+        host.driverBox().setModel(new DefaultComboBoxModel<>());
+        host.databaseBox().setModel(new DefaultComboBoxModel<>());
+        fillCombo(host.databaseTypeBox(),
+                snapshot.driverInfos(), host);
+        fillCombo(host.databaseBox(),
+                snapshot.sourceMetas(), host);
+        JComboBox<String> dbBox = host.databaseBox();
         dbBox.setSelectedIndex(-1);
         if (dbBox.getItemCount() > 0) {
             dbBox.setSelectedIndex(0);
         }
     }
 
-    private static void setLoading(AbstractDataSourceDialog dialog, boolean loading) {
-        dialog.setDataSourceLoading(loading);
-        for (String key : new String[]{
-                "dbBox", "dbTypeBox", "driverBox",
-                "hostText", "portText", "dbNameText", "oidText", "userText", "pwdText",
-                "testBtn", "copyBtn", "delBtn", "setDevBtn", "setBaseBtn",
-                "loadBtn"
-        }) {
-            JComponent component = dialog.getComponent(JComponent.class, key);
-            if (component != null) {
-                component.setEnabled(!loading);
-            }
-        }
-        JComboBox<String> dbBox = dialog.databaseBox();
+    private static void setLoading(DataSourceViewHost host, boolean loading) {
+        host.setDataSourceLoading(loading);
+        host.setControlsEnabled(!loading);
+        JComboBox<String> dbBox = host.databaseBox();
         if (loading && dbBox != null) {
-            dialog.setCurrMeta(null);
-            dialog.getDatabaseDriverInfoMap().clear();
-            dialog.getDriverInfoMap().clear();
-            dialog.getDataSourceMetaMap().clear();
-            dialog.databaseTypeBox().setModel(new DefaultComboBoxModel<>());
-            dialog.driverBox().setModel(new DefaultComboBoxModel<>());
+            host.setCurrMeta(null);
+            host.getDatabaseDriverInfoMap().clear();
+            host.getDriverInfoMap().clear();
+            host.getDataSourceMetaMap().clear();
+            host.databaseTypeBox().setModel(new DefaultComboBoxModel<>());
+            host.driverBox().setModel(new DefaultComboBoxModel<>());
             dbBox.setModel(new DefaultComboBoxModel<>(new String[]{"正在加载…"}));
             for (JTextField field : new JTextField[]{
-                    dialog.hostField(), dialog.portField(), dialog.databaseNameField(),
-                    dialog.oidField(), dialog.userField(), dialog.passwordField()
+                    host.hostField(), host.portField(), host.databaseNameField(),
+                    host.oidField(), host.userField(), host.passwordField()
             }) {
                 if (field != null) {
                     field.setText("");
                 }
             }
-            JCheckBox baseCheckBox = dialog.baseDataSourceCheckBox();
-            JCheckBox devCheckBox = dialog.developmentDataSourceCheckBox();
+            JCheckBox baseCheckBox = host.baseDataSourceCheckBox();
+            JCheckBox devCheckBox = host.developmentDataSourceCheckBox();
             if (baseCheckBox != null) {
                 baseCheckBox.setSelected(false);
             }
@@ -193,13 +171,13 @@ public class DataSourceUtil {
     }
 
     public static void fillCombo(JComboBox<String> combo, Object[] objects,
-                                 AbstractDataSourceDialog dlg) {
-        if (combo == dlg.databaseBox()) {
-            dlg.getDataSourceMetaMap().clear();
-        } else if (combo == dlg.databaseTypeBox()) {
-            dlg.getDatabaseDriverInfoMap().clear();
-        } else if (combo == dlg.driverBox()) {
-            dlg.getDriverInfoMap().clear();
+                                 DataSourceViewHost host) {
+        if (combo == host.databaseBox()) {
+            host.getDataSourceMetaMap().clear();
+        } else if (combo == host.databaseTypeBox()) {
+            host.getDatabaseDriverInfoMap().clear();
+        } else if (combo == host.driverBox()) {
+            host.getDriverInfoMap().clear();
         }
         if (objects == null) {
             combo.setModel(new DefaultComboBoxModel<>());
@@ -209,51 +187,46 @@ public class DataSourceUtil {
         for (int i = 0; i < objects.length; i++) {
             Object obj = objects[i];
             items[i] = obj.toString();
-            if (combo == dlg.databaseBox()) {
-                dlg.getDataSourceMetaMap().put(items[i], (DataSourceMeta) obj);
-            } else if (combo == dlg.databaseTypeBox()) {
-                dlg.getDatabaseDriverInfoMap().put(items[i], (DatabaseDriverInfo) obj);
-            } else if (combo == dlg.driverBox()) {
-                dlg.getDriverInfoMap().put(items[i], (DriverInfo) obj);
+            if (combo == host.databaseBox()) {
+                host.getDataSourceMetaMap().put(items[i], (DataSourceMeta) obj);
+            } else if (combo == host.databaseTypeBox()) {
+                host.getDatabaseDriverInfoMap().put(items[i], (DatabaseDriverInfo) obj);
+            } else if (combo == host.driverBox()) {
+                host.getDriverInfoMap().put(items[i], (DriverInfo) obj);
             }
         }
         combo.setModel(new DefaultComboBoxModel<>(items));
     }
 
-    /**
-     * 更新当前选中数据源
-     *
-     * @param dlg
-     */
-    public static void syncCurrDataSourceValue(DevConfigDialog dlg) throws BusinessException {
-        DataSourceMeta meta = dlg.getCurrMeta();
+    public static void syncCurrDataSourceValue(DataSourceViewHost host) throws BusinessException {
+        DataSourceMeta meta = host.getCurrMeta();
         if (meta == null) {
             throw new BusinessException("请选择数据源");
         }
-        ConnectionSettings connection = getConnectionSettings(dlg);
+        ConnectionSettings connection = getConnectionSettings(host);
         meta.setDatabaseUrl(connection.jdbcUrl());
         meta.setUser(connection.user());
         meta.setPassword(connection.password());
         meta.setDriverClassName(connection.driverClass());
-        String databaseType = (String) dlg.databaseTypeBox().getSelectedItem();
+        String databaseType = (String) host.databaseTypeBox().getSelectedItem();
         if (!Strings.CS.equals(databaseType, StringUtils.substringBefore(meta.getDatabaseType(), "-"))) {
             meta.setDatabaseType(databaseType);
         }
-        meta.setOidMark(dlg.oidField().getText());
-        dlg.getDataSourceMetaMap().put(meta.getDataSourceName(), meta);
+        meta.setOidMark(host.oidField().getText());
+        host.getDataSourceMetaMap().put(meta.getDataSourceName(), meta);
     }
 
-    public static ConnectionSettings getConnectionSettings(AbstractDataSourceDialog dialog)
+    public static ConnectionSettings getConnectionSettings(DataSourceViewHost host)
             throws BusinessException {
-        ensureDataSourceLoaded(dialog);
-        DriverInfo driver = dialog.getDriverInfoMap().get(dialog.driverBox().getSelectedItem());
+        ensureDataSourceLoaded(host);
+        DriverInfo driver = host.getDriverInfoMap().get(host.driverBox().getSelectedItem());
         if (driver == null || StringUtils.isBlank(driver.getDriverClass())) {
             throw new BusinessException("请选择数据库驱动");
         }
-        String url = resolveConnectionUrl(dialog.getCurrMeta(), driver, dialog.hostField().getText(),
-                dialog.portField().getText(), dialog.databaseNameField().getText());
-        return new ConnectionSettings(getHomePath(dialog), driver.getDriverClass(), url,
-                dialog.userField().getText(), dialog.passwordField().getText());
+        String url = resolveConnectionUrl(host.getCurrMeta(), driver, host.hostField().getText(),
+                host.portField().getText(), host.databaseNameField().getText());
+        return new ConnectionSettings(host.resolveHomePath(), driver.getDriverClass(), url,
+                host.userField().getText(), host.passwordField().getText());
     }
 
     static String resolveConnectionUrl(DataSourceMeta meta, DriverInfo driver, String host,
@@ -301,38 +274,33 @@ public class DataSourceUtil {
         return null;
     }
 
-    /**
-     * 填充数据源信息到界面
-     *
-     * @param dlg dlg
-     */
-    public static void fillDataSourceMeta(AbstractDataSourceDialog dlg) {
-        DataSourceMeta meta = dlg.getCurrMeta();
+    public static void fillDataSourceMeta(DataSourceViewHost host) {
+        DataSourceMeta meta = host.getCurrMeta();
         if (meta != null) {
             String type = StringUtils.substringBefore(meta.getDatabaseType(), "-");
-            DatabaseDriverInfo data = dlg.getDatabaseDriverInfoMap().get(type);
+            DatabaseDriverInfo data = host.getDatabaseDriverInfoMap().get(type);
             if (data != null) {
-                dlg.databaseTypeBox().setSelectedItem(type);
+                host.databaseTypeBox().setSelectedItem(type);
                 DriverInfo[] infos = data.getDatabase();
-                fillCombo(dlg.driverBox(), infos, dlg);
-                dlg.driverBox().setSelectedItem(findDriverType(meta.getDriverClassName(), infos));
+                fillCombo(host.driverBox(), infos, host);
+                host.driverBox().setSelectedItem(findDriverType(meta.getDriverClassName(), infos));
             } else {
-                dlg.databaseTypeBox().setSelectedIndex(-1);
-                fillCombo(dlg.driverBox(), null, dlg);
+                host.databaseTypeBox().setSelectedIndex(-1);
+                fillCombo(host.driverBox(), null, host);
                 if (type != null) {
-                    dlg.reportDataSourceLoadStatus(
+                    host.reportDataSourceLoadStatus(
                             MessageFormat.format("当前 NC Home 未找到数据库类型驱动定义：{0}", type), true);
-                    UapNotifications.warn(dlg.getProjectContext(), "未找到驱动类型",
+                    UapNotifications.warn(host.getProjectContext(), "未找到驱动类型",
                             MessageFormat.format("当前 NC Home 未找到数据源类型：{0}", type));
                 }
             }
-            fillDBConnUrl(dlg, meta.getDatabaseUrl());
-            dlg.oidField().setText((meta.getOidMark() != null) ? meta.getOidMark() : "XX");
-            dlg.userField().setText((meta.getUser() != null) ? meta.getUser() : "sa");
-            dlg.passwordField().setText(
+            fillDBConnUrl(host, meta.getDatabaseUrl());
+            host.oidField().setText((meta.getOidMark() != null) ? meta.getOidMark() : "XX");
+            host.userField().setText((meta.getUser() != null) ? meta.getUser() : "sa");
+            host.passwordField().setText(
                     (meta.getPassword() != null) ? meta.getPassword() : "sa");
-            JCheckBox baseCheckBox = dlg.baseDataSourceCheckBox();
-            JCheckBox devCheckBox = dlg.developmentDataSourceCheckBox();
+            JCheckBox baseCheckBox = host.baseDataSourceCheckBox();
+            JCheckBox devCheckBox = host.developmentDataSourceCheckBox();
             if (baseCheckBox != null) {
                 baseCheckBox.setSelected(meta.isBase());
             }
@@ -340,65 +308,51 @@ public class DataSourceUtil {
                 devCheckBox.setSelected(meta.isDesign());
             }
         }
-
     }
 
-    /**
-     * 填充数据库地址信息
-     *
-     * @param dlg dlg
-     * @param url url
-     */
-    private static void fillDBConnUrl(AbstractDataSourceDialog dlg, String url) {
+    private static void fillDBConnUrl(DataSourceViewHost host, String url) {
         if (ToolUtils.isJDBCUrl(url)) {
             String[] jdbc = ToolUtils.getJDBCInfo(url);
-            dlg.hostField().setText(jdbc[0]);
-            dlg.portField().setText(jdbc[1]);
-            dlg.databaseNameField().setText(jdbc[2]);
+            host.hostField().setText(jdbc[0]);
+            host.portField().setText(jdbc[1]);
+            host.databaseNameField().setText(jdbc[2]);
         } else {
-            dlg.hostField().setText("");
-            dlg.portField().setText("");
-            dlg.databaseNameField().setText(url == null ? "" : ToolUtils.getODBCDBName(url));
+            host.hostField().setText("");
+            host.portField().setText("");
+            host.databaseNameField().setText(url == null ? "" : ToolUtils.getODBCDBName(url));
         }
-
     }
 
-    public static void fillDBConnByInfo(AbstractDataSourceDialog dialog, String driverUrl) {
+    public static void fillDBConnByInfo(DataSourceViewHost host, String driverUrl) {
         if (ToolUtils.isJDBCUrl(driverUrl)) {
             String[] jdbc = ToolUtils.getJDBCInfo(driverUrl);
-            dialog.portField().setText(jdbc[1]);
+            host.portField().setText(jdbc[1]);
         } else {
-            dialog.portField().setText("");
+            host.portField().setText("");
         }
     }
 
-
-    /**
-     * 数据源保存
-     *
-     * @param dlg dlg
-     */
-    public static void saveDesignDataSourceMeta(DevConfigDialog dlg) throws BusinessException {
-        ensureDataSourceLoaded(dlg);
+    public static void saveDesignDataSourceMeta(DataSourceViewHost host) throws BusinessException {
+        ensureDataSourceLoaded(host);
         try {
-            if (dlg.getCurrMeta() != null) {
-                syncCurrDataSourceValue(dlg);
+            if (host.getCurrMeta() != null) {
+                syncCurrDataSourceValue(host);
             }
-            String nchome = getHomePath(dlg);
+            String nchome = host.resolveHomePath();
             String filename = nchome + "/ierp/bin/prop.xml";
             File file = new File(filename);
             if (!file.exists()) {
                 throw new BusinessException("找不到数据源配置: " + filename);
             }
-            JComboBox<String> dbBox = dlg.databaseBox();
+            JComboBox<String> dbBox = host.databaseBox();
             DataSourceMeta[] metas = collectDataSourcesForSave(dbBox,
-                    dlg.getDataSourceMetaMap());
-            byte[] snapshot = dlg.getLoadedPropXml();
+                    host.getDataSourceMetaMap());
+            byte[] snapshot = host.getLoadedPropXml();
             if (snapshot == null) {
                 throw new BusinessException("当前 NC Home 的 prop.xml 尚未成功加载");
             }
             byte[] updated = PropXml.saveMeta(filename, metas, nchome, snapshot);
-            dlg.markDataSourcesLoaded(nchome, updated);
+            host.markDataSourcesLoaded(nchome, updated);
         } catch (Exception e) {
             if (e instanceof BusinessException businessException) {
                 throw businessException;
@@ -407,16 +361,16 @@ public class DataSourceUtil {
         }
     }
 
-    public static void ensureDataSourceLoaded(AbstractDataSourceDialog dialog)
+    public static void ensureDataSourceLoaded(DataSourceViewHost host)
             throws BusinessException {
-        if (dialog.isDataSourceLoading()) {
+        if (host.isDataSourceLoading()) {
             throw new BusinessException("数据源配置正在加载，请稍候");
         }
-        String homePath = getHomePath(dialog);
+        String homePath = host.resolveHomePath();
         if (StringUtils.isBlank(homePath)) {
             throw new BusinessException("请先设置 NC Home");
         }
-        if (!dialog.isDataSourceLoadedFor(homePath)) {
+        if (!host.isDataSourceLoadedFor(homePath)) {
             throw new BusinessException("当前 NC Home 的数据源配置尚未成功加载");
         }
     }

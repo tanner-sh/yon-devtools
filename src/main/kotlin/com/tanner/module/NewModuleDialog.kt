@@ -3,8 +3,6 @@ package com.tanner.module
 import com.intellij.openapi.actionSystem.AnActionEvent
 import com.intellij.openapi.actionSystem.CommonDataKeys
 import com.intellij.openapi.application.ApplicationManager
-import com.intellij.openapi.fileChooser.FileChooser
-import com.intellij.openapi.fileChooser.FileChooserDescriptorFactory
 import com.intellij.openapi.module.Module
 import com.intellij.openapi.module.ModuleManager
 import com.intellij.openapi.ui.DialogPanel
@@ -22,6 +20,7 @@ import com.intellij.ui.dsl.builder.panel
 import com.tanner.base.ConfigureFileUtil
 import com.tanner.base.ProjectManager
 import com.tanner.ui.UapNotifications
+import com.tanner.ui.UapUiComponents
 import java.io.File
 import java.text.MessageFormat
 import javax.swing.Action
@@ -34,7 +33,10 @@ class NewModuleDialog(private val event: AnActionEvent) : DialogWrapper(event.pr
     private val namePattern = Regex("[\\p{L}\\p{N}._-]+")
     private val moduleNameField = JBTextField()
     private val ncModuleNameField = JBTextField()
-    private val locationField = TextFieldWithBrowseButton()
+    private val locationField: TextFieldWithBrowseButton = UapUiComponents.createDirectoryBrowseField(
+        project = event.project,
+        chooserTitle = "选择模块存放目录"
+    )
     private var ncNameManuallyEdited = false
     private var syncingNcName = false
     private var pathPreviewComment: JEditorPane? = null
@@ -49,15 +51,6 @@ class NewModuleDialog(private val event: AnActionEvent) : DialogWrapper(event.pr
             else -> selectedFile.parent?.path ?: project?.basePath.orEmpty()
         }
         locationField.text = FileUtil.toSystemDependentName(initialLocation)
-        locationField.addActionListener {
-            val descriptor = FileChooserDescriptorFactory.createSingleFolderDescriptor()
-                .withTitle("选择模块存放目录")
-            val initialVf = LocalFileSystem.getInstance().findFileByIoFile(File(locationField.text))
-            val chosen = FileChooser.chooseFile(descriptor, project, initialVf)
-            if (chosen != null) {
-                locationField.text = FileUtil.toSystemDependentName(chosen.path)
-            }
-        }
 
         moduleNameField.emptyText.text = "例如：uapbd_ext"
         ncModuleNameField.emptyText.text = "写入 META-INF/module.xml 的 name 属性"

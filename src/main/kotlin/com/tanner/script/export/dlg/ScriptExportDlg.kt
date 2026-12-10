@@ -1,43 +1,42 @@
 package com.tanner.script.export.dlg
 
 import com.intellij.openapi.actionSystem.AnActionEvent
-import com.intellij.openapi.fileChooser.FileChooser
-import com.intellij.openapi.fileChooser.FileChooserDescriptorFactory
 import com.intellij.openapi.ui.ComboBox
 import com.intellij.openapi.ui.DialogPanel
+import com.intellij.openapi.ui.DialogWrapper
 import com.intellij.openapi.ui.TextFieldWithBrowseButton
 import com.intellij.openapi.ui.ValidationInfo
+import com.intellij.openapi.util.Disposer
 import com.intellij.openapi.util.io.FileUtil
-import com.intellij.openapi.vfs.LocalFileSystem
 import com.intellij.ui.components.JBCheckBox
 import com.intellij.ui.components.JBTextField
 import com.intellij.ui.dsl.builder.AlignX
 import com.intellij.ui.dsl.builder.RowLayout
 import com.intellij.ui.dsl.builder.panel
 import com.intellij.util.ui.JBUI
-import com.tanner.abs.AbstractDataSourceDialog
-import com.tanner.devconfig.action.button.datasource.TestConnectionAction
-import com.tanner.devconfig.action.item.DBBoxListener
-import com.tanner.devconfig.action.item.DBTypeBoxListener
-import com.tanner.devconfig.action.item.DriverBoxListener
-import com.tanner.devconfig.ui.DataSourcePanel
-import com.tanner.devconfig.util.DataSourceUtil
-import com.tanner.script.export.action.ExportAction
-import java.awt.event.ActionEvent
+import com.tanner.base.BusinessException
+import com.tanner.devconfig.ui.UapDataSourceComponent
+import com.tanner.script.export.util.ScriptExportTool
+import com.tanner.ui.UapBackgroundTasks
+import com.tanner.ui.UapNotifications
+import com.tanner.ui.UapUiComponents
 import java.io.File
 import javax.swing.Action
 import javax.swing.DefaultComboBoxModel
-import javax.swing.JButton
 import javax.swing.JCheckBox
 import javax.swing.JComboBox
 import javax.swing.JComponent
 import javax.swing.JTextField
 
-class ScriptExportDlg(event: AnActionEvent) : AbstractDataSourceDialog(event.project) {
+class ScriptExportDlg(event: AnActionEvent) : DialogWrapper(event.project) {
 
-    private val dataSourcePanel = DataSourcePanel(this, false)
-    private val testBtn = JButton("测试连接")
-    private val exportPathField = TextFieldWithBrowseButton()
+    private val project = event.project
+    private val dataSourceComponent = UapDataSourceComponent(project, UapDataSourceComponent.Mode.SELECTOR)
+
+    private val exportPathField: TextFieldWithBrowseButton = UapUiComponents.createDirectoryBrowseField(
+        project = project,
+        chooserTitle = "选择脚本导出目录"
+    )
     private val heavyNodeCodeText = JBTextField()
     private val lightNodeCodeText = JBTextField()
     private val mdNameText = JBTextField()
@@ -48,20 +47,9 @@ class ScriptExportDlg(event: AnActionEvent) : AbstractDataSourceDialog(event.pro
     private var exporting = false
 
     init {
-        dataSourcePanel.dataSourceActions.add(testBtn)
-
         val desktopDir = File(System.getProperty("user.home"), "Desktop")
         val defaultDir = if (desktopDir.exists()) desktopDir else File(System.getProperty("user.home"))
         exportPathField.text = FileUtil.toSystemDependentName(defaultDir.absolutePath)
-        exportPathField.addActionListener {
-            val descriptor = FileChooserDescriptorFactory.createSingleFolderDescriptor()
-                .withTitle("选择脚本导出目录")
-            val initialVf = LocalFileSystem.getInstance().findFileByIoFile(File(exportPathField.text))
-            val chosen = FileChooser.chooseFile(descriptor, projectContext, initialVf)
-            if (chosen != null) {
-                exportPathField.text = FileUtil.toSystemDependentName(chosen.path)
-            }
-        }
 
         heavyNodeCodeText.emptyText.text = "多个编码以逗号分隔"
         lightNodeCodeText.emptyText.text = "多个编码以逗号分隔"
@@ -69,9 +57,9 @@ class ScriptExportDlg(event: AnActionEvent) : AbstractDataSourceDialog(event.pro
         mdModuleText.emptyText.text = "所属模块名，逗号分隔"
 
         centerPanel = panel {
-            group("数据库连接") {
+            group("数据源选择") {
                 row {
-                    cell(dataSourcePanel.panel).align(AlignX.FILL)
+                    cell(dataSourceComponent.component).align(AlignX.FILL)
                 }
             }
             group("导出范围") {
@@ -103,48 +91,21 @@ class ScriptExportDlg(event: AnActionEvent) : AbstractDataSourceDialog(event.pro
                 }
             }
         }.apply {
-            preferredSize = JBUI.size(720, 520)
+            preferredSize = JBUI.size(700, 390)
         }
 
-        registerComponents()
+        dataSourceComponent.addLoadingStateListener { updateOkState() }
+
         title = "导出 UAP 预置脚本"
         isResizable = true
         init()
         okAction.putValue(Action.NAME, "导出")
         cancelAction.putValue(Action.NAME, "取消")
-        initListeners()
-        DataSourceUtil.initDataSourceAsync(this)
-    }
-
-    private fun registerComponents() {
-        addComponent("testBtn", testBtn)
-        addComponent("exportPathText", exportPathField.textField)
-        addComponent("heavyNodeCodeText", heavyNodeCodeText)
-        addComponent("lightNodeCodeText", lightNodeCodeText)
-        addComponent("mdNameText", mdNameText)
-        addComponent("mdModuleText", mdModuleText)
-        addComponent("exportModeComboBox", exportModeComboBox)
-        addComponent("spiltGoCheckBox", splitGoCheckBox)
-    }
-
-    private fun initListeners() {
-        testBtn.addActionListener(TestConnectionAction(this))
-        dataSourcePanel.dbBox.addItemListener(DBBoxListener(this))
-        dataSourcePanel.dbTypeBox.addItemListener(DBTypeBoxListener(this))
-        dataSourcePanel.driverBox.addItemListener(DriverBoxListener(this))
-    }
-
-    override fun onDataSourceLoadingChanged(loading: Boolean) {
-        updateOkState()
-    }
-
-    fun setExporting(exporting: Boolean) {
-        this.exporting = exporting
-        updateOkState()
+        dataSourceComponent.reloadAsync()
     }
 
     private fun updateOkState() {
-        isOKActionEnabled = !isDataSourceLoading && !exporting
+        isOKActionEnabled = !dataSourceComponent.isDataSourceLoading && !exporting
     }
 
     public override fun doValidate(): ValidationInfo? {
@@ -163,22 +124,72 @@ class ScriptExportDlg(event: AnActionEvent) : AbstractDataSourceDialog(event.pro
     }
 
     override fun doOKAction() {
-        val validation = doValidate()
-        if (validation != null) {
+        if (doValidate() != null) {
             return
         }
-        ExportAction(this).actionPerformed(ActionEvent(this, ActionEvent.ACTION_PERFORMED, "export"))
-    }
+        val exportPath = exportPathField.text.trim()
+        val settings = try {
+            dataSourceComponent.currentConnectionSettings()
+        } catch (e: BusinessException) {
+            UapNotifications.warn(project, "数据源参数无效", e.message ?: "请检查数据源配置")
+            return
+        }
 
-    fun closeAfterExport() {
-        super.doOKAction()
+        val heavyNodeCode = heavyNodeCodeText.text.trim()
+        val lightNodeCode = lightNodeCodeText.text.trim()
+        val mdName = mdNameText.text.trim()
+        val mdModule = mdModuleText.text.trim()
+        val exportMode = exportModeComboBox.selectedIndex
+        val splitGo = splitGoCheckBox.isSelected
+
+        UapBackgroundTasks.run(
+            project = project,
+            title = "正在导出 UAP SQL 脚本…",
+            cancellable = true,
+            isDisposedCheck = { dataSourceComponent.isHostDisposed },
+            onUiPrepare = {
+                exporting = true
+                updateOkState()
+            },
+            onUiRestore = {
+                exporting = false
+                updateOkState()
+            },
+            backgroundWork = { indicator ->
+                indicator.isIndeterminate = true
+                ScriptExportTool(
+                    settings.homePath(),
+                    settings.driverClass(),
+                    settings.jdbcUrl(),
+                    settings.user(),
+                    settings.password(),
+                    exportMode,
+                    splitGo
+                ).export(exportPath, heavyNodeCode, lightNodeCode, mdName, mdModule, indicator)
+            },
+            onSuccess = {
+                UapNotifications.notifyFileExported(
+                    project,
+                    "SQL 脚本导出完成",
+                    "脚本已导出至 $exportPath",
+                    File(exportPath)
+                )
+                super.doOKAction()
+            },
+            errorNotificationTitle = "导出脚本失败"
+        )
     }
 
     override fun getPreferredFocusedComponent(): JComponent = lightNodeCodeText
 
-    override fun getDimensionServiceKey(): String = "uap.script.export.dialog.v3"
+    override fun getDimensionServiceKey(): String = "uap.script.export.dialog.v4"
 
     override fun createCenterPanel(): JComponent = centerPanel
+
+    override fun dispose() {
+        Disposer.dispose(dataSourceComponent)
+        super.dispose()
+    }
 
     fun exportPathField(): JTextField = exportPathField.textField
     fun heavyNodeCodeField(): JTextField = heavyNodeCodeText

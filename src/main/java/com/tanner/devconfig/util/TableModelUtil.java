@@ -1,12 +1,11 @@
 package com.tanner.devconfig.util;
 
-import com.tanner.abs.AbstractDialog;
+import com.intellij.openapi.project.Project;
 import com.tanner.base.BusinessException;
 import com.tanner.base.ModuleFileUtil;
 import com.tanner.base.UapProjectEnvironment;
 import com.tanner.base.XmlUtil;
 import com.tanner.debug.util.CreatApplicationConfigurationUtil;
-import com.tanner.devconfig.DevConfigDialog;
 import com.tanner.ui.BulkTableModel;
 import org.apache.commons.lang3.StringUtils;
 import org.w3c.dom.Document;
@@ -37,7 +36,7 @@ public class TableModelUtil {
      **/
     public final static int MODULE_TYPE_SEL = 1;
 
-    public static BulkTableModel getMustModel(AbstractDialog dialog) {
+    public static BulkTableModel createMustModel() {
         return new BulkTableModel(
                 new String[]{"序号", "选中", "模块名称"},
                 new Class<?>[]{Integer.class, Boolean.class, String.class},
@@ -50,28 +49,11 @@ public class TableModelUtil {
         };
     }
 
-    public static BulkTableModel getSelModel(AbstractDialog dialog) {
+    public static BulkTableModel createSelModel() {
         return new BulkTableModel(
                 new String[]{"序号", "启动", "模块名称"},
                 new Class<?>[]{Integer.class, Boolean.class, String.class},
                 Set.of(1));
-    }
-
-    public static void modelHandle(AbstractDialog dialog, BulkTableModel mustModel,
-                                   BulkTableModel selModel) {
-        UapProjectEnvironment environment = UapProjectEnvironment.getInstance(
-                dialog.getProjectContext());
-        String homePath = environment.getUapHomePath();
-        if (StringUtils.isBlank(homePath) && dialog instanceof DevConfigDialog view) {
-            homePath = view.homeField().getText();
-        }
-        if (StringUtils.isBlank(homePath)) {
-            return;
-        }
-        ModuleTableData data = loadModuleData(homePath, environment.getMust_modules(),
-                environment.getEx_modules());
-        mustModel.replaceRows(data.mustRows());
-        selModel.replaceRows(data.selectedRows());
     }
 
     public static ModuleTableData loadModuleData(String homePath, String mustModuleStr,
@@ -157,28 +139,21 @@ public class TableModelUtil {
         }
     }
 
-    /**
-     * 更新模块选择内容
-     *
-     * @param dialog dialog
-     * @throws BusinessException BusinessException
-     */
-    public static void saveModuleConfig(AbstractDialog dialog) throws BusinessException {
-        UapProjectEnvironment environment = UapProjectEnvironment.getInstance(
-                dialog.getProjectContext());
+    public static void saveModuleConfig(Project project, TableModel mustModel, TableModel selModel)
+            throws BusinessException {
+        UapProjectEnvironment environment = UapProjectEnvironment.getInstance(project);
+        if (environment == null) {
+            return;
+        }
         String oldMust = environment.getMust_modules();
         String oldEx = environment.getEx_modules();
-        DevConfigDialog view = (DevConfigDialog) dialog;
-        JTable selTable = view.selectedModulesTable();
-        JTable mustTable = view.requiredModulesTable();
-        ModuleSelection selection = collectModuleSelection(
-                mustTable.getModel(), selTable.getModel());
+        ModuleSelection selection = collectModuleSelection(mustModel, selModel);
         if (!Objects.equals(Objects.toString(oldMust, ""), selection.mustModules())) {
             environment.setMust_modules(selection.mustModules());
         }
         if (!Objects.equals(Objects.toString(oldEx, ""), selection.excludedModules())) {
             environment.setEx_modules(selection.excludedModules());
-            CreatApplicationConfigurationUtil.update(dialog.getProjectContext());
+            CreatApplicationConfigurationUtil.update(project);
         }
     }
 
