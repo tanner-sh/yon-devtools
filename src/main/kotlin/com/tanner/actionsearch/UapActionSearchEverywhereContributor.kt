@@ -123,7 +123,7 @@ class UapActionSearchEverywhereContributor(
         }
     }
 
-    // Required abstract member in IntelliJ 2024.2 (became default & deprecated in 2025.1+)
+    // Required abstract member in IntelliJ 2024.3 (became default & deprecated in 2025.1+)
     override fun getDataForItem(element: NccActionItem, dataId: String): Any? = null
 
     class Factory : SearchEverywhereContributorFactory<NccActionItem> {

@@ -31,7 +31,8 @@ kotlin {
     jvmToolchain(21)
     compilerOptions {
         jvmTarget = JvmTarget.JVM_21
-        apiVersion = KotlinVersion.KOTLIN_2_1
+        // IntelliJ 2024.3 (sinceBuild 243) bundles Kotlin stdlib 2.0.21; never call stdlib APIs newer than 2.0.
+        apiVersion = KotlinVersion.KOTLIN_2_0
         languageVersion = KotlinVersion.KOTLIN_2_1
         jvmDefault = JvmDefaultMode.NO_COMPATIBILITY
     }
@@ -39,7 +40,7 @@ kotlin {
 
 dependencies {
     intellijPlatform {
-        intellijIdeaCommunity("2024.2.4")
+        intellijIdeaCommunity("2024.3.6")
         bundledPlugin("com.intellij.java")
         bundledPlugin("org.jetbrains.idea.maven")
         testFramework(TestFrameworkType.Platform)
@@ -52,14 +53,14 @@ intellijPlatform {
     pluginConfiguration {
         version = project.version.toString()
         ideaVersion {
-            sinceBuild = "242"
+            sinceBuild = "243"
             untilBuild = provider { null }
         }
         changeNotes = """
             <h3>2.0.0-SNAPSHOT</h3>
             <ul>
                 <li>产品正式升级更名为 <b>Yon DevTools</b>，统一覆盖传统 UAP / NC6x / NCC 与 YonBIP 旗舰版双栈研发场景。</li>
-                <li>Java 基线升级到 21，最低支持 IntelliJ IDEA 2024.2。</li>
+                <li>Java 基线升级到 21，最低支持 IntelliJ IDEA 2024.3。</li>
                 <li>基于 Kotlin UI DSL v2 全面重构插件 UI，移除旧版 Swing .form 与原生文件选择器，对齐 IDEA 原生交互规范。</li>
                 <li>集成配置接入 IDE Settings (Tools -> Yon DevTools)，整合底部 Yon DevTools 多标签工具窗口（日志监控 + 多语编辑器直跳检索），并将 Action 搜索接入 Search Everywhere。</li>
                 <li>移除全部外部运行时第三方 JAR 与内置字体包，基于 IDEA 内置 JCEF 渲染导出数据字典 PDF，安装包体积缩减至 ~1 MB。</li>
@@ -70,7 +71,7 @@ intellijPlatform {
 
     pluginVerification {
         ides {
-            create(IntelliJPlatformType.IntellijIdeaCommunity, "2024.2.4")
+            create(IntelliJPlatformType.IntellijIdeaCommunity, "2024.3.6")
             create(IntelliJPlatformType.IntellijIdeaCommunity, "2025.1.7")
             create(IntelliJPlatformType.IntellijIdea, "2026.2.0.1")
         }

@@ -34,7 +34,7 @@
 ## 兼容性与构建环境
 
 - **插件 ID**：`com.tanner.yon-devtools`
-- **IDE 版本要求**：2.0 起最低支持 IntelliJ IDEA `2024.2`，不设置兼容上限；CI 自动验证覆盖至 `2026.2`
+- **IDE 版本要求**：2.0 起最低支持 IntelliJ IDEA `2024.3`，不设置兼容上限；CI 自动验证覆盖至 `2026.2`
 - **构建环境**：JDK 21 + 仓库内置 Gradle Wrapper（`9.6.1`）
 - **本地构建与验证**：`./gradlew clean build verifyPlugin`
 
