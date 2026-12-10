@@ -213,6 +213,9 @@ object YmsRunConfigGenerator {
             runManager.addConfiguration(runnerSettings)
         }
         runManager.selectedConfiguration = runnerSettings
+        ApplicationManager.getApplication().executeOnPooledThread {
+            ChromeCdpLauncher.syncIfAliveAndEnsureWatchdog(project)
+        }
         return runnerSettings
     }
 

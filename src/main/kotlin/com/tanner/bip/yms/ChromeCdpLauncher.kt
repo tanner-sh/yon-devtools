@@ -46,6 +46,7 @@ object ChromeCdpLauncher {
     private val IPV4_LITERAL_REGEX = Regex("^\\d{1,3}(\\.\\d{1,3}){3}$")
     private val gson = Gson()
     private val activePortsByProfile = ConcurrentHashMap<String, Int>()
+    private val activeWatchdogsByProfile = ConcurrentHashMap.newKeySet<String>()
 
     private val localHttpClient: HttpClient by lazy {
         HttpClient.newBuilder()
@@ -113,6 +114,8 @@ object ChromeCdpLauncher {
             navigateUrl = targetUrl,
             base64Rdbga = resolvedRdbga.base64
         )
+        runCatching { syncCookiesOnce(project, port) }
+        ensureCookieSyncWatchdog(project)
 
         return LaunchOutcome(
             debugPort = port,
@@ -165,6 +168,240 @@ object ChromeCdpLauncher {
         }
     }
 
+    /**
+     * If the project's isolated debug Chrome is alive, immediately mirrors workbench session cookies
+     * (`yht_access_token`, `tenantid`, `XSRF-TOKEN`, `rdbga`, etc.) to local frontend origins
+     * (`127.0.0.1`, `localhost`, and the configured local bind IP) and keeps a lightweight background
+     * CDP watchdog running while Chrome stays open (handling delayed login, tenant switch, or cache clear).
+     */
+    @JvmStatic
+    fun syncIfAliveAndEnsureWatchdog(project: Project) {
+        if (project.isDisposed) return
+        val profileDir = runCatching { resolveProfileDirectory(project) }.getOrNull() ?: return
+        val alivePort = findAliveDebugPort(profileDir) ?: return
+        runCatching { syncCookiesOnce(project, alivePort) }
+        ensureCookieSyncWatchdog(project)
+    }
+
+    private fun ensureCookieSyncWatchdog(project: Project) {
+        if (project.isDisposed) return
+        val profileDir = runCatching { resolveProfileDirectory(project) }.getOrNull() ?: return
+        val key = profileDir.toAbsolutePath().normalize().toString()
+        if (!activeWatchdogsByProfile.add(key)) {
+            return
+        }
+        val thread = Thread({
+            try {
+                while (!project.isDisposed) {
+                    try {
+                        Thread.sleep(2000L)
+                    } catch (_: InterruptedException) {
+                        break
+                    }
+                    if (project.isDisposed) break
+                    val port = findAliveDebugPort(profileDir) ?: break
+                    runCatching { syncCookiesOnce(project, port) }
+                }
+            } finally {
+                activeWatchdogsByProfile.remove(key)
+            }
+        }, "YonBIP-CDP-CookieSync-${project.name}")
+        thread.isDaemon = true
+        thread.start()
+    }
+
+    private fun syncCookiesOnce(project: Project, port: Int) {
+        val bipSettings = BipProjectSettings.getInstance(project)
+        val workbenchOrigin = bipSettings.effectiveWorkbenchOrigin(project)
+        if (workbenchOrigin.isBlank()) return
+        val resolvedRdbga = RdbgaCodec.resolveForProject(project)
+        val bindIp = runCatching {
+            BipNetworkUtil.resolveLocalBindIpv4(
+                bipSettings.state.serverBindAddress,
+                bipSettings.state.serverBindAddressPattern
+            )
+        }.getOrNull()
+        val localOrigins = buildLocalMirrorOrigins(bindIp)
+
+        val verResp = httpGetLocal("http://127.0.0.1:$port/json/version", timeoutMs = 1200) ?: return
+        val browserWs = runCatching {
+            JsonParser.parseString(verResp).asJsonObject.get("webSocketDebuggerUrl")?.asString
+        }.getOrNull()?.takeIf { it.isNotBlank() } ?: return
+
+        CdpWebSocketSession.connect(browserWs).use { session ->
+            val getResp = session.send("Storage.getCookies", JsonObject())
+            val allCookies = getResp.getAsJsonObject("result")?.getAsJsonArray("cookies") ?: return
+            val toSet = buildMirroredCookiesPayload(
+                allCookies = allCookies,
+                workbenchOrigin = workbenchOrigin,
+                base64Rdbga = resolvedRdbga.base64,
+                localOrigins = localOrigins
+            )
+            if (toSet != null && toSet.size() > 0) {
+                val setParams = JsonObject().apply { add("cookies", toSet) }
+                session.send("Storage.setCookies", setParams)
+            }
+        }
+    }
+
+    @JvmStatic
+    fun buildLocalMirrorOrigins(bindIpv4: String?): List<String> {
+        val origins = linkedSetOf(
+            "http://127.0.0.1/",
+            "http://localhost/",
+            "https://127.0.0.1/",
+            "https://localhost/"
+        )
+        val ip = bindIpv4?.trim().orEmpty()
+        if (ip.isNotEmpty() && ip != "127.0.0.1" && !ip.equals("localhost", ignoreCase = true)) {
+            origins.add("http://$ip/")
+            origins.add("https://$ip/")
+        }
+        return origins.toList()
+    }
+
+    private data class ParsedBrowserCookie(
+        val name: String,
+        val value: String,
+        val cleanDomain: String,
+        val path: String,
+        val httpOnly: Boolean,
+        val expires: Double?
+    )
+
+    /**
+     * Computes the `Storage.setCookies` array needed to keep `rdbga` on [workbenchOrigin] alive and
+     * mirror all authenticated session cookies from [workbenchOrigin] onto [localOrigins].
+     * Returns `null` when all target origins already hold identical cookie values.
+     */
+    @JvmStatic
+    fun buildMirroredCookiesPayload(
+        allCookies: JsonArray,
+        workbenchOrigin: String,
+        base64Rdbga: String,
+        localOrigins: List<String>
+    ): JsonArray? {
+        val normalizedOrigin = BipEndpointResolver.normalizeOrigin(workbenchOrigin)
+        val targetHost = runCatching { URI.create(normalizedOrigin).host?.lowercase() }.getOrNull()
+            ?.takeIf { it.isNotBlank() } ?: return null
+
+        val sourceByKey = LinkedHashMap<Pair<String, String>, ParsedBrowserCookie>()
+        val existingByHostAndKey = HashMap<Triple<String, String, String>, String>()
+
+        for (el in allCookies) {
+            if (!el.isJsonObject) continue
+            val obj = el.asJsonObject
+            val name = obj.get("name")?.asString?.trim().orEmpty()
+            if (name.isEmpty()) continue
+            val value = obj.get("value")?.asString.orEmpty()
+            val rawDomain = obj.get("domain")?.asString?.trim()?.lowercase().orEmpty()
+            val cleanDomain = rawDomain.trimStart('.')
+            val path = obj.get("path")?.asString?.takeIf { it.startsWith("/") } ?: "/"
+            val httpOnly = obj.get("httpOnly")?.takeIf { it.isJsonPrimitive }?.asBoolean ?: false
+            val expires = obj.get("expires")?.takeIf { it.isJsonPrimitive }?.asDouble
+
+            if (cleanDomain.isNotEmpty()) {
+                existingByHostAndKey[Triple(cleanDomain, name, path)] = value
+            }
+
+            val domainMatches = cleanDomain.isNotEmpty() &&
+                (targetHost == cleanDomain || targetHost.endsWith(".$cleanDomain"))
+            if (domainMatches) {
+                val key = name to path
+                val prev = sourceByKey[key]
+                if (prev == null || cleanDomain.length >= prev.cleanDomain.length) {
+                    sourceByKey[key] = ParsedBrowserCookie(
+                        name = name,
+                        value = value,
+                        cleanDomain = cleanDomain,
+                        path = path,
+                        httpOnly = httpOnly,
+                        expires = expires
+                    )
+                }
+            }
+        }
+
+        var workbenchNeedsRdbga = false
+        if (base64Rdbga.isNotBlank()) {
+            val rdbgaKey = RdbgaCodec.COOKIE_NAME to "/"
+            val currentWbRdbga = sourceByKey[rdbgaKey]?.value
+            if (currentWbRdbga != base64Rdbga) {
+                workbenchNeedsRdbga = true
+            }
+            sourceByKey[rdbgaKey] = ParsedBrowserCookie(
+                name = RdbgaCodec.COOKIE_NAME,
+                value = base64Rdbga,
+                cleanDomain = targetHost,
+                path = "/",
+                httpOnly = false,
+                expires = null
+            )
+        }
+
+        if (sourceByKey.isEmpty() && !workbenchNeedsRdbga) {
+            return null
+        }
+
+        val localHostsToCheck = localOrigins.mapNotNull { url ->
+            runCatching { URI.create(url).host?.lowercase() }.getOrNull()?.takeIf { it.isNotBlank() }
+        }.distinct()
+
+        var localNeedsSync = false
+        for (host in localHostsToCheck) {
+            for (cookie in sourceByKey.values) {
+                if (cookie.name.startsWith("__Host-") || cookie.name.startsWith("__Secure-")) continue
+                val existingVal = existingByHostAndKey[Triple(host, cookie.name, cookie.path)]
+                if (existingVal != cookie.value) {
+                    localNeedsSync = true
+                    break
+                }
+            }
+            if (localNeedsSync) break
+        }
+
+        if (!workbenchNeedsRdbga && !localNeedsSync) {
+            return null
+        }
+
+        val out = JsonArray()
+        if (workbenchNeedsRdbga && base64Rdbga.isNotBlank()) {
+            out.add(JsonObject().apply {
+                addProperty("name", RdbgaCodec.COOKIE_NAME)
+                addProperty("value", base64Rdbga)
+                addProperty("url", normalizedOrigin)
+                if (!isIpLiteralOrLocalhost(targetHost)) {
+                    addProperty("domain", targetHost)
+                }
+                addProperty("path", "/")
+            })
+        }
+
+        if (localNeedsSync) {
+            for (localUrl in localOrigins) {
+                val isHttps = localUrl.startsWith("https://", ignoreCase = true)
+                for (cookie in sourceByKey.values) {
+                    if (!isHttps && (cookie.name.startsWith("__Host-") || cookie.name.startsWith("__Secure-"))) {
+                        continue
+                    }
+                    out.add(JsonObject().apply {
+                        addProperty("name", cookie.name)
+                        addProperty("value", cookie.value)
+                        addProperty("url", localUrl)
+                        addProperty("path", cookie.path)
+                        addProperty("httpOnly", cookie.httpOnly)
+                        addProperty("secure", isHttps)
+                        val exp = cookie.expires
+                        if (exp != null && exp > 0.0) {
+                            addProperty("expires", exp)
+                        }
+                    })
+                }
+            }
+        }
+        return if (out.size() > 0) out else null
+    }
+
     @JvmStatic
     fun buildChromeArguments(
         port: Int,
@@ -180,6 +417,7 @@ object ChromeCdpLauncher {
         "--ignore-certificate-errors",
         "--disable-web-security",
         "--allow-running-insecure-content",
+        "--disable-features=SameSiteByDefaultCookies,CookiesWithoutSameSiteMustBeSecure,BlockInsecurePrivateNetworkRequests,PrivateNetworkAccessRespectPreflightResults",
         initialUrl
     )
 

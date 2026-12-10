@@ -116,4 +116,84 @@ public class ChromeCdpProtocolTest {
         assertTrue(formatted.contains("rdbga=ZGVtbw=="));
         assertFalse(formatted.contains("foreign_cookie"));
     }
+
+    @Test
+    public void mirrorsWorkbenchSessionCookiesAndRdbgaToLocalDevOrigins() {
+        List<String> localOrigins = ChromeCdpLauncher.buildLocalMirrorOrigins("192.0.2.25");
+        assertTrue(localOrigins.contains("http://127.0.0.1/"));
+        assertTrue(localOrigins.contains("http://localhost/"));
+        assertTrue(localOrigins.contains("http://192.0.2.25/"));
+
+        JsonArray browserCookies = JsonParser.parseString("""
+                [
+                  {"name": "yht_access_token", "value": "tok_abc", "domain": "192.0.2.10", "path": "/", "httpOnly": true},
+                  {"name": "tenantid", "value": "t_001", "domain": "192.0.2.10", "path": "/", "httpOnly": false},
+                  {"name": "__Host-strict", "value": "sec", "domain": "192.0.2.10", "path": "/", "httpOnly": true},
+                  {"name": "unrelated", "value": "skip", "domain": ".example.org", "path": "/", "httpOnly": false}
+                ]
+                """).getAsJsonArray();
+
+        JsonArray mirrored = ChromeCdpLauncher.buildMirroredCookiesPayload(
+                browserCookies,
+                "http://192.0.2.10",
+                "ZGVtbz0x",
+                List.of("http://127.0.0.1/", "http://localhost/", "https://127.0.0.1/")
+        );
+        assertNotNull(mirrored);
+
+        boolean restoredWorkbenchRdbga = false;
+        boolean mirroredTokenTo127 = false;
+        boolean mirroredTokenToLocalhost = false;
+        boolean leakedHostCookieToHttp = false;
+        boolean leakedForeignCookie = false;
+
+        for (int i = 0; i < mirrored.size(); i++) {
+            JsonObject c = mirrored.get(i).getAsJsonObject();
+            String name = c.get("name").getAsString();
+            String url = c.get("url").getAsString();
+            if ("rdbga".equals(name) && "http://192.0.2.10".equals(url)) {
+                restoredWorkbenchRdbga = true;
+                assertFalse("IPv4 literal workbench cookie must omit domain", c.has("domain"));
+            }
+            if ("yht_access_token".equals(name) && "http://127.0.0.1/".equals(url)) {
+                mirroredTokenTo127 = true;
+                assertEquals("tok_abc", c.get("value").getAsString());
+                assertTrue(c.get("httpOnly").getAsBoolean());
+                assertFalse(c.get("secure").getAsBoolean());
+            }
+            if ("yht_access_token".equals(name) && "http://localhost/".equals(url)) {
+                mirroredTokenToLocalhost = true;
+            }
+            if ("__Host-strict".equals(name) && url.startsWith("http://")) {
+                leakedHostCookieToHttp = true;
+            }
+            if ("unrelated".equals(name)) {
+                leakedForeignCookie = true;
+            }
+        }
+
+        assertTrue("Missing rdbga on workbench (e.g. after browser cache clear) must be restored", restoredWorkbenchRdbga);
+        assertTrue(mirroredTokenTo127);
+        assertTrue(mirroredTokenToLocalhost);
+        assertFalse(leakedHostCookieToHttp);
+        assertFalse(leakedForeignCookie);
+
+        // Once all local targets and workbench hold identical cookies, subsequent polls must return null (no-op)
+        JsonArray alreadySynced = JsonParser.parseString("""
+                [
+                  {"name": "yht_access_token", "value": "tok_abc", "domain": "192.0.2.10", "path": "/", "httpOnly": true},
+                  {"name": "rdbga", "value": "ZGVtbz0x", "domain": "192.0.2.10", "path": "/", "httpOnly": false},
+                  {"name": "yht_access_token", "value": "tok_abc", "domain": "127.0.0.1", "path": "/", "httpOnly": true},
+                  {"name": "rdbga", "value": "ZGVtbz0x", "domain": "127.0.0.1", "path": "/", "httpOnly": false},
+                  {"name": "yht_access_token", "value": "tok_abc", "domain": "localhost", "path": "/", "httpOnly": true},
+                  {"name": "rdbga", "value": "ZGVtbz0x", "domain": "localhost", "path": "/", "httpOnly": false}
+                ]
+                """).getAsJsonArray();
+        assertNull(ChromeCdpLauncher.buildMirroredCookiesPayload(
+                alreadySynced,
+                "http://192.0.2.10",
+                "ZGVtbz0x",
+                List.of("http://127.0.0.1/", "http://localhost/")
+        ));
+    }
 }

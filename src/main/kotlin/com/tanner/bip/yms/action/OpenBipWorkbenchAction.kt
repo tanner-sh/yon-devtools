@@ -19,7 +19,7 @@ class OpenBipWorkbenchAction : AnAction() {
     override fun actionPerformed(e: AnActionEvent) {
         val project = e.project ?: return
         val settings = BipProjectSettings.getInstance(project)
-        if (settings.effectiveWorkbenchOrigin().isBlank()) {
+        if (settings.effectiveWorkbenchOrigin(project).isBlank()) {
             UapNotifications.notifyMissingBipConfig(project)
             return
         }
@@ -33,9 +33,9 @@ class OpenBipWorkbenchAction : AnAction() {
             onSuccess = { outcome ->
                 val modeDesc = if (outcome.reusedExistingChrome) "已复用独立联调实例" else "已拉起独立联调实例"
                 val routeDesc = if (outcome.plainRdbga.isNotBlank()) {
-                    "已写入 rdbga: ${outcome.plainRdbga}"
+                    "已写入 rdbga: ${outcome.plainRdbga}（工作台登录态 Cookie 将自动实时同步至 127.0.0.1 / localhost）"
                 } else {
-                    "当前未检测到启用微服务，已清空 rdbga Cookie"
+                    "当前未检测到启用微服务，已清空 rdbga Cookie（工作台登录态 Cookie 将自动实时同步至 127.0.0.1 / localhost）"
                 }
                 UapNotifications.info(
                     project,

@@ -3,6 +3,7 @@ package com.tanner.bip.yms.action
 import com.intellij.openapi.actionSystem.ActionUpdateThread
 import com.intellij.openapi.actionSystem.AnAction
 import com.intellij.openapi.actionSystem.AnActionEvent
+import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.ui.ComboBox
 import com.intellij.openapi.ui.DialogWrapper
@@ -12,6 +13,7 @@ import com.tanner.bip.config.BipProjectSettings
 import com.tanner.bip.deps.BipFrontendDepsService
 import com.tanner.bip.deps.BipFrontendProjectScanner
 import com.tanner.bip.deps.BipProcessConsoleRunner
+import com.tanner.bip.yms.ChromeCdpLauncher
 import com.tanner.ui.UapBackgroundTasks
 import com.tanner.ui.UapNotifications
 import java.nio.file.Path
@@ -168,6 +170,9 @@ class StartBipFrontendDevAction : AnAction() {
                     tabTitle = "YonBIP FE:${feProject.name} ($scriptName)",
                     commandLine = cmd
                 )
+                ApplicationManager.getApplication().executeOnPooledThread {
+                    ChromeCdpLauncher.syncIfAliveAndEnsureWatchdog(project)
+                }
             } catch (e: Exception) {
                 UapNotifications.error(project, "启动前端开发服务失败", e.message ?: e.javaClass.simpleName)
             }
