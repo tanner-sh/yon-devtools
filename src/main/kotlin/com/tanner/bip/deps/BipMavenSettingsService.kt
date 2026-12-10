@@ -25,6 +25,10 @@ object BipMavenSettingsService {
     private val REPO_URL_TAG_REGEX = Regex("<url>\\s*(https?://[^<]+?)\\s*</url>", RegexOption.IGNORE_CASE)
     private val HTTP_REPO_URL_TAG_REGEX = Regex("<url>\\s*http://(?!0\\.0\\.0\\.0)[^<]+?\\s*</url>", RegexOption.IGNORE_CASE)
     private const val HTTP_BLOCKER_MIRROR_ID: String = "maven-default-http-blocker"
+    private const val YONYOU_PUBLIC_REPO_ID: String = "yonyou-public"
+    private const val YONYOU_PUBLIC_REPO_URL: String = "https://repo.yyrd.com/artifactory/yonyou-public/"
+    private const val YONYOU_REMOTE_CACHE_ID: String = "maven-yonyou-remote-cache"
+    private const val YONYOU_REMOTE_CACHE_URL: String = "https://repo.yyrd.com/artifactory/maven-yonyou-remote-cache/"
 
     private val IGNORED_POM_SCAN_DIRS = setOf(
         ".git",
@@ -119,7 +123,7 @@ object BipMavenSettingsService {
                     if (currentlyBound == rootSettings) {
                         prepareUsableRootSettingsXml(rootSettings, yoncodeSettings).effectiveSettingsPath
                     } else {
-                        upgradeHttpBlockerMirrorInPlace(currentlyBound)
+                        upgradeExistingSettingsInPlace(currentlyBound)
                         currentlyBound
                     }
                 }
@@ -184,18 +188,85 @@ object BipMavenSettingsService {
         val declaredRepo = localRepoMatch?.groupValues?.get(1)?.trim()
         val invalidLocalRepo = declaredRepo != null && !isLocalRepositoryPathUsable(declaredRepo)
         val needsHttpUnblock = requiresHttpBlockerOverride(rawXml)
+        val needsYonyouPublicFallback = requiresYonyouPublicFallback(rawXml)
 
-        if (!invalidLocalRepo && !needsHttpUnblock) {
+        if (!invalidLocalRepo && !needsHttpUnblock && !needsYonyouPublicFallback) {
             return SanitizedRootSettings(rootSettings, null)
         }
 
         var sanitizedXml = if (invalidLocalRepo) rawXml.replace(LOCAL_REPO_TAG_REGEX, "") else rawXml
+        if (needsYonyouPublicFallback) {
+            sanitizedXml = injectYonyouPublicFallbackRepos(sanitizedXml)
+        }
         if (needsHttpUnblock) {
             sanitizedXml = injectHttpBlockerMirrorOverride(sanitizedXml)
         }
         Files.createDirectories(yoncodeFallbackTarget.parent)
         Files.writeString(yoncodeFallbackTarget, sanitizedXml, StandardCharsets.UTF_8)
         return SanitizedRootSettings(yoncodeFallbackTarget, if (invalidLocalRepo) declaredRepo else null)
+    }
+
+    internal fun requiresYonyouPublicFallback(xmlContent: String): Boolean {
+        return !xmlContent.contains(YONYOU_PUBLIC_REPO_URL)
+    }
+
+    internal fun injectYonyouPublicFallbackRepos(xmlContent: String): String {
+        if (!requiresYonyouPublicFallback(xmlContent)) {
+            return xmlContent
+        }
+        val extraRepos = """
+                <repository>
+                    <id>$YONYOU_PUBLIC_REPO_ID</id>
+                    <name>$YONYOU_PUBLIC_REPO_ID</name>
+                    <url>$YONYOU_PUBLIC_REPO_URL</url>
+                    <releases>
+                        <enabled>true</enabled>
+                        <checksumPolicy>ignore</checksumPolicy>
+                    </releases>
+                    <snapshots>
+                        <enabled>true</enabled>
+                        <checksumPolicy>ignore</checksumPolicy>
+                    </snapshots>
+                </repository>
+                <repository>
+                    <id>$YONYOU_REMOTE_CACHE_ID</id>
+                    <name>$YONYOU_REMOTE_CACHE_ID</name>
+                    <url>$YONYOU_REMOTE_CACHE_URL</url>
+                    <releases>
+                        <enabled>true</enabled>
+                        <checksumPolicy>ignore</checksumPolicy>
+                    </releases>
+                    <snapshots>
+                        <enabled>true</enabled>
+                        <checksumPolicy>ignore</checksumPolicy>
+                    </snapshots>
+                </repository>
+        """.trimIndent().prependIndent("                ")
+
+        val extraPluginRepo = """
+                <pluginRepository>
+                    <id>$YONYOU_PUBLIC_REPO_ID</id>
+                    <name>$YONYOU_PUBLIC_REPO_ID</name>
+                    <url>$YONYOU_PUBLIC_REPO_URL</url>
+                    <releases>
+                        <enabled>true</enabled>
+                        <checksumPolicy>ignore</checksumPolicy>
+                    </releases>
+                    <snapshots>
+                        <enabled>true</enabled>
+                        <checksumPolicy>ignore</checksumPolicy>
+                    </snapshots>
+                </pluginRepository>
+        """.trimIndent().prependIndent("                ")
+
+        var updated = xmlContent
+        if (updated.contains("</repositories>")) {
+            updated = updated.replaceFirst("</repositories>", "$extraRepos\n            </repositories>")
+        }
+        if (updated.contains("</pluginRepositories>")) {
+            updated = updated.replaceFirst("</pluginRepositories>", "$extraPluginRepo\n            </pluginRepositories>")
+        }
+        return updated
     }
 
     internal fun requiresHttpBlockerOverride(xmlContent: String): Boolean {
@@ -227,11 +298,18 @@ object BipMavenSettingsService {
         }
     }
 
-    private fun upgradeHttpBlockerMirrorInPlace(settingsFile: Path) {
+    private fun upgradeExistingSettingsInPlace(settingsFile: Path) {
         if (!settingsFile.isRegularFile()) return
         val raw = runCatching { Files.readString(settingsFile, StandardCharsets.UTF_8) }.getOrNull() ?: return
-        if (requiresHttpBlockerOverride(raw)) {
-            Files.writeString(settingsFile, injectHttpBlockerMirrorOverride(raw), StandardCharsets.UTF_8)
+        var updated = raw
+        if (requiresYonyouPublicFallback(updated)) {
+            updated = injectYonyouPublicFallbackRepos(updated)
+        }
+        if (requiresHttpBlockerOverride(updated)) {
+            updated = injectHttpBlockerMirrorOverride(updated)
+        }
+        if (updated != raw) {
+            Files.writeString(settingsFile, updated, StandardCharsets.UTF_8)
         }
     }
 
@@ -278,7 +356,10 @@ object BipMavenSettingsService {
                 Files.walkFileTree(root, object : SimpleFileVisitor<Path>() {
                     override fun visitFile(file: Path, attrs: BasicFileAttributes): FileVisitResult {
                         val name = file.fileName?.toString().orEmpty()
-                        if (name.endsWith(".lastUpdated") || name == "resolver-status.properties") {
+                        if (name.endsWith(".lastUpdated") ||
+                            name == "resolver-status.properties" ||
+                            name == "_remote.repositories"
+                        ) {
                             if (Files.deleteIfExists(file)) {
                                 deleted++
                             }
@@ -306,7 +387,7 @@ object BipMavenSettingsService {
             Files.createDirectories(targetPath.parent)
             Files.writeString(targetPath, xml, StandardCharsets.UTF_8)
         } else {
-            upgradeHttpBlockerMirrorInPlace(targetPath)
+            upgradeExistingSettingsInPlace(targetPath)
         }
         return targetPath
     }
@@ -354,6 +435,32 @@ object BipMavenSettingsService {
             appendLine("                        <checksumPolicy>ignore</checksumPolicy>")
             appendLine("                    </snapshots>")
             appendLine("                </repository>")
+            appendLine("                <repository>")
+            appendLine("                    <id>$YONYOU_PUBLIC_REPO_ID</id>")
+            appendLine("                    <name>$YONYOU_PUBLIC_REPO_ID</name>")
+            appendLine("                    <url>$YONYOU_PUBLIC_REPO_URL</url>")
+            appendLine("                    <releases>")
+            appendLine("                        <enabled>true</enabled>")
+            appendLine("                        <checksumPolicy>ignore</checksumPolicy>")
+            appendLine("                    </releases>")
+            appendLine("                    <snapshots>")
+            appendLine("                        <enabled>true</enabled>")
+            appendLine("                        <checksumPolicy>ignore</checksumPolicy>")
+            appendLine("                    </snapshots>")
+            appendLine("                </repository>")
+            appendLine("                <repository>")
+            appendLine("                    <id>$YONYOU_REMOTE_CACHE_ID</id>")
+            appendLine("                    <name>$YONYOU_REMOTE_CACHE_ID</name>")
+            appendLine("                    <url>$YONYOU_REMOTE_CACHE_URL</url>")
+            appendLine("                    <releases>")
+            appendLine("                        <enabled>true</enabled>")
+            appendLine("                        <checksumPolicy>ignore</checksumPolicy>")
+            appendLine("                    </releases>")
+            appendLine("                    <snapshots>")
+            appendLine("                        <enabled>true</enabled>")
+            appendLine("                        <checksumPolicy>ignore</checksumPolicy>")
+            appendLine("                    </snapshots>")
+            appendLine("                </repository>")
             appendLine("            </repositories>")
             appendLine("            <pluginRepositories>")
             appendLine("                <pluginRepository>")
@@ -368,6 +475,19 @@ object BipMavenSettingsService {
             appendLine("                    <snapshots>")
             appendLine("                        <enabled>true</enabled>")
             appendLine("                        <updatePolicy>always</updatePolicy>")
+            appendLine("                        <checksumPolicy>ignore</checksumPolicy>")
+            appendLine("                    </snapshots>")
+            appendLine("                </pluginRepository>")
+            appendLine("                <pluginRepository>")
+            appendLine("                    <id>$YONYOU_PUBLIC_REPO_ID</id>")
+            appendLine("                    <name>$YONYOU_PUBLIC_REPO_ID</name>")
+            appendLine("                    <url>$YONYOU_PUBLIC_REPO_URL</url>")
+            appendLine("                    <releases>")
+            appendLine("                        <enabled>true</enabled>")
+            appendLine("                        <checksumPolicy>ignore</checksumPolicy>")
+            appendLine("                    </releases>")
+            appendLine("                    <snapshots>")
+            appendLine("                        <enabled>true</enabled>")
             appendLine("                        <checksumPolicy>ignore</checksumPolicy>")
             appendLine("                    </snapshots>")
             appendLine("                </pluginRepository>")

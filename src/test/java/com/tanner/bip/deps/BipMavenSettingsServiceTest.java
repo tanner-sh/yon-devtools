@@ -24,6 +24,7 @@ public class BipMavenSettingsServiceTest {
                 null
         );
         Assert.assertTrue(xml.contains("<url>http://192.0.2.10/artifactory/repository/</url>"));
+        Assert.assertTrue(xml.contains("<url>https://repo.yyrd.com/artifactory/yonyou-public/</url>"));
         Assert.assertTrue(xml.contains("<url>http://192.0.2.10/artifactory/repository</url>"));
         Assert.assertTrue(xml.contains("<updatePolicy>always</updatePolicy>"));
         Assert.assertTrue(xml.contains("<activeProfile>jfrog</activeProfile>"));
@@ -98,24 +99,28 @@ public class BipMavenSettingsServiceTest {
         String clonedContent = Files.readString(yoncodeTarget, StandardCharsets.UTF_8);
         Assert.assertFalse(clonedContent.contains("<localRepository>"));
         Assert.assertTrue(clonedContent.contains("http://192.0.2.10/artifactory/repository/"));
+        Assert.assertTrue(clonedContent.contains("https://repo.yyrd.com/artifactory/yonyou-public/"));
         Assert.assertTrue(clonedContent.contains("<id>maven-default-http-blocker</id>"));
         // Original git-tracked settings.xml must remain untouched
         Assert.assertEquals(foreignXml, Files.readString(rootSettings, StandardCharsets.UTF_8));
 
-        // Verify *.lastUpdated cache cleanup under com/yonyou
+        // Verify *.lastUpdated and _remote.repositories cache cleanup under com/yonyou
         Path fakeM2 = tempFolder.newFolder("fake-m2").toPath();
         Path parentDir = Files.createDirectories(fakeM2.resolve("com/yonyou/iuap/yonbip-eco-parent/5.0.0.0-RELEASE"));
         Path lastUpdated = parentDir.resolve("yonbip-eco-parent-5.0.0.0-RELEASE.pom.lastUpdated");
         Path resolverStatus = parentDir.resolve("resolver-status.properties");
+        Path remoteRepos = parentDir.resolve("_remote.repositories");
         Path validPom = parentDir.resolve("yonbip-eco-parent-5.0.0.0-RELEASE.pom");
         Files.writeString(lastUpdated, "cached-404", StandardCharsets.UTF_8);
         Files.writeString(resolverStatus, "status", StandardCharsets.UTF_8);
+        Files.writeString(remoteRepos, "pom>yonyou-public=", StandardCharsets.UTF_8);
         Files.writeString(validPom, "<project/>", StandardCharsets.UTF_8);
 
         int purged = BipMavenSettingsService.purgeYonyouLastUpdatedCache(fakeM2);
-        Assert.assertEquals(2, purged);
+        Assert.assertEquals(3, purged);
         Assert.assertFalse(Files.exists(lastUpdated));
         Assert.assertFalse(Files.exists(resolverStatus));
+        Assert.assertFalse(Files.exists(remoteRepos));
         Assert.assertTrue(Files.exists(validPom));
     }
 
