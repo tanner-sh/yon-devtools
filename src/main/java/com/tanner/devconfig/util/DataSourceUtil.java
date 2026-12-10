@@ -288,12 +288,14 @@ public class DataSourceUtil {
     }
 
     private static String findDriverType(String driverClass, DriverInfo[] infos) {
-        for (DriverInfo info : infos) {
-            if (info.getDriverClass().equals(driverClass)) {
-                return info.getDriverType();
+        if (driverClass != null && infos != null) {
+            for (DriverInfo info : infos) {
+                if (driverClass.equals(info.getDriverClass())) {
+                    return info.getDriverType();
+                }
             }
         }
-        return "";
+        return null;
     }
 
     /**
@@ -304,20 +306,20 @@ public class DataSourceUtil {
     public static void fillDataSourceMeta(AbstractDataSourceDialog dlg) {
         DataSourceMeta meta = dlg.getCurrMeta();
         if (meta != null) {
-            String dbtye = meta.getDatabaseType();
-            if (dbtye != null) {
-                String dt = dbtye.split("-")[0];
-                dlg.databaseTypeBox().setSelectedItem(dt);
-                DatabaseDriverInfo data = dlg.getDatabaseDriverInfoMap().get(dt);
-                if (data == null) {
+            String type = StringUtils.substringBefore(meta.getDatabaseType(), "-");
+            DatabaseDriverInfo data = dlg.getDatabaseDriverInfoMap().get(type);
+            if (data != null) {
+                dlg.databaseTypeBox().setSelectedItem(type);
+                DriverInfo[] infos = data.getDatabase();
+                fillCombo(dlg.driverBox(), infos, dlg);
+                dlg.driverBox().setSelectedItem(findDriverType(meta.getDriverClassName(), infos));
+            } else {
+                dlg.databaseTypeBox().setSelectedIndex(-1);
+                fillCombo(dlg.driverBox(), null, dlg);
+                if (type != null) {
                     Messages.showMessageDialog(
-                            MessageFormat.format("找不到指定的数据源类型：{0}", dt), "提示",
+                            MessageFormat.format("找不到指定的数据源类型：{0}", type), "提示",
                             Messages.getInformationIcon());
-                } else {
-                    DriverInfo[] infos = data.getDatabase();
-                    fillCombo(dlg.driverBox(), infos, dlg);
-                    dlg.driverBox().setSelectedItem(
-                            findDriverType(meta.getDriverClassName(), infos));
                 }
             }
             fillDBConnUrl(dlg, meta.getDatabaseUrl());
