@@ -10,18 +10,13 @@ import com.intellij.openapi.project.Project;
 import com.tanner.abs.AbstractButtonAction;
 import com.tanner.abs.AbstractDataSourceDialog;
 import com.tanner.abs.AbstractDialog;
+import com.tanner.base.BusinessException;
 import com.tanner.base.ClassLoaderUtil;
 import com.tanner.base.DbUtil;
-import com.tanner.base.UapProjectEnvironment;
-import com.tanner.dbdriver.entity.DriverInfo;
-import com.tanner.devconfig.DevConfigDialog;
-import com.tanner.prop.entity.DataSourceMeta;
-import com.tanner.prop.entity.ToolUtils;
-import org.apache.commons.lang3.StringUtils;
-import org.apache.commons.lang3.Strings;
+import com.tanner.devconfig.util.DataSourceUtil;
+import com.tanner.devconfig.util.DataSourceUtil.ConnectionSettings;
 import org.jetbrains.annotations.NotNull;
 
-import javax.swing.*;
 import java.awt.event.ActionEvent;
 import java.sql.Connection;
 import java.net.URLClassLoader;
@@ -36,47 +31,15 @@ public class TestConnectionAction extends AbstractButtonAction {
     }
 
     @Override
-    public void doAction(ActionEvent event) {
+    public void doAction(ActionEvent event) throws BusinessException {
         Project project = getDialog().getProjectContext();
         AbstractDataSourceDialog dlg = (AbstractDataSourceDialog) getDialog();
-        if (dlg.isDataSourceLoading()) {
-            Notifications.Bus.notify(new Notification("Task Notification Group", "提示",
-                    "数据源配置正在加载，请稍候", NotificationType.WARNING), project);
-            return;
-        }
-        String homePath;
-        if (dlg instanceof DevConfigDialog devConfigDialog) {
-            homePath = devConfigDialog.homeField().getText();
-        } else {
-            homePath = UapProjectEnvironment.getInstance(project).getUapHomePath();
-        }
-        String dsname = (String) dlg.databaseBox().getSelectedItem();
-        DataSourceMeta dataSourceMeta = StringUtils.isBlank(dsname) ? null
-                : dlg.getDataSourceMetaMap().get(dsname);
-        String driverName = (String) dlg.driverBox().getSelectedItem();
-        DriverInfo info = dlg.getDriverInfoMap().get(driverName);
-        if (info == null) {
-            Notifications.Bus.notify(new Notification("Task Notification Group", "错误",
-                    "请选择数据库驱动", NotificationType.ERROR), project);
-            return;
-        }
-        String exampleUrl = info.getDriverUrl();
-        String host = dlg.hostField().getText();
-        String port = dlg.portField().getText();
-        String userName = dlg.userField().getText();
-        String pwd = dlg.passwordField().getText();
-        String dbName = dlg.databaseNameField().getText();
-        String jdbcUrl = ToolUtils.getJDBCUrl(exampleUrl, dbName, host, port);
-        if (Strings.CI.contains(exampleUrl, "oceanbase")
-                && dataSourceMeta != null) {
-            jdbcUrl = dataSourceMeta.getDatabaseUrl();
-        }
-        String finalJdbcUrl = jdbcUrl;
+        ConnectionSettings settings = DataSourceUtil.getConnectionSettings(dlg);
         // 创建一个后台任务
         Task.Backgroundable task = new Task.Backgroundable(project, "正在测试数据源连接…", true) {
             public void run(@NotNull ProgressIndicator indicator) {
                 // 设置初始进度
-                if (testConnection(homePath, info, finalJdbcUrl, userName, pwd)) {
+                if (testConnection(settings)) {
                     Notification notification = new Notification(
                             "Task Notification Group", "连接成功", "数据源连接测试通过",
                             NotificationType.INFORMATION);
@@ -93,11 +56,11 @@ public class TestConnectionAction extends AbstractButtonAction {
         ProgressManager.getInstance().run(task);
     }
 
-    private boolean testConnection(String homePath, DriverInfo info, String jdbcUrl,
-                                   String userName, String pwd) {
-        try (URLClassLoader classLoader = ClassLoaderUtil.getUapJdbcClassLoader(homePath);
-             Connection connection = DbUtil.getConnection(classLoader, info.getDriverClass(),
-                     jdbcUrl, userName, pwd)) {
+    private boolean testConnection(ConnectionSettings settings) {
+        try (URLClassLoader classLoader =
+                     ClassLoaderUtil.getUapJdbcClassLoader(settings.homePath());
+             Connection connection = DbUtil.getConnection(classLoader, settings.driverClass(),
+                     settings.jdbcUrl(), settings.user(), settings.password())) {
             return true;
         } catch (Exception e) {
             return false;

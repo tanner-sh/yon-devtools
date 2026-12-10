@@ -7,17 +7,13 @@ import com.intellij.openapi.progress.ProcessCanceledException;
 import com.intellij.openapi.progress.Task;
 import com.intellij.openapi.project.Project;
 import com.tanner.abs.AbstractButtonAction;
-import com.tanner.abs.AbstractDataSourceDialog;
 import com.tanner.abs.AbstractDialog;
-import com.tanner.dbdriver.entity.DriverInfo;
-import com.tanner.base.UapProjectEnvironment;
 import com.tanner.base.BusinessException;
-import com.tanner.prop.entity.DataSourceMeta;
-import com.tanner.prop.entity.ToolUtils;
+import com.tanner.devconfig.util.DataSourceUtil;
+import com.tanner.devconfig.util.DataSourceUtil.ConnectionSettings;
 import com.tanner.script.export.util.ScriptExportTool;
 import com.tanner.script.export.dlg.ScriptExportDlg;
 import org.apache.commons.lang3.StringUtils;
-import org.apache.commons.lang3.Strings;
 import org.jetbrains.annotations.NotNull;
 
 import javax.swing.*;
@@ -38,35 +34,13 @@ public class ExportAction extends AbstractButtonAction {
             Messages.showWarningDialog("请选择导出路径", "提示");
             return;
         }
-        String driverName = (String) dlg.driverBox().getSelectedItem();
-        DriverInfo info = dlg.getDriverInfoMap().get(driverName);
-        if (info == null) {
-            throw new BusinessException("请选择数据库驱动");
-        }
-        String exampleUrl = info.getDriverUrl();
-        String host = dlg.hostField().getText();
-        String port = dlg.portField().getText();
-        String userName = dlg.userField().getText();
-        String pwd = dlg.passwordField().getText();
-        String dbName = dlg.databaseNameField().getText();
-        String jdbcUrl = ToolUtils.getJDBCUrl(exampleUrl, dbName, host, port);
+        ConnectionSettings settings = DataSourceUtil.getConnectionSettings(dlg);
         String heavyNodeCode = dlg.heavyNodeCodeField().getText();
         String lightNodeCode = dlg.lightNodeCodeField().getText();
         String mdName = dlg.metadataNameField().getText();
         String mdModule = dlg.metadataModuleField().getText();
         int exportMode = dlg.exportModeBox().getSelectedIndex();
         boolean spiltGo = dlg.splitGoCheckBox().isSelected();
-        String dsname = (String) dlg.databaseBox().getSelectedItem();
-        DataSourceMeta dataSourceMeta = null;
-        if (StringUtils.isNotBlank(dsname)) {
-            dataSourceMeta = ((AbstractDataSourceDialog) getDialog()).getDataSourceMetaMap().get(dsname);
-        }
-        if (Strings.CI.contains(exampleUrl, "oceanbase") && dataSourceMeta != null) {
-            jdbcUrl = dataSourceMeta.getDatabaseUrl();
-        }
-        String homePath = UapProjectEnvironment.getInstance(
-                getDialog().getProjectContext()).getUapHomePath();
-        String finalJdbcUrl = jdbcUrl;
         Project project = getDialog().getProjectContext();
         JButton exportButton = dlg.exportButton();
         exportButton.setEnabled(false);
@@ -82,8 +56,8 @@ public class ExportAction extends AbstractButtonAction {
             public void run(@NotNull ProgressIndicator indicator) {
                 try {
                     indicator.setIndeterminate(true);
-                    new ScriptExportTool(homePath, info.getDriverClass(), finalJdbcUrl,
-                            userName, pwd, exportMode, spiltGo).export(exportPath,
+                    new ScriptExportTool(settings.homePath(), settings.driverClass(), settings.jdbcUrl(),
+                            settings.user(), settings.password(), exportMode, spiltGo).export(exportPath,
                             heavyNodeCode, lightNodeCode, mdName, mdModule, indicator);
                 } catch (ProcessCanceledException exception) {
                     throw exception;

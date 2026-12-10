@@ -215,33 +215,68 @@ public class DataSourceUtil {
      * @param dlg
      */
     public static void syncCurrDataSourceValue(DevConfigDialog dlg) throws BusinessException {
-        if (dlg.getCurrMeta() == null) {
+        DataSourceMeta meta = dlg.getCurrMeta();
+        if (meta == null) {
             throw new BusinessException("请选择数据源");
         }
-        String driverName = (String) dlg.driverBox().getSelectedItem();
-        DriverInfo info = dlg.getDriverInfoMap().get(driverName);
-        if (info == null) {
+        ConnectionSettings connection = getConnectionSettings(dlg);
+        meta.setDatabaseUrl(connection.jdbcUrl());
+        meta.setUser(connection.user());
+        meta.setPassword(connection.password());
+        meta.setDriverClassName(connection.driverClass());
+        String databaseType = (String) dlg.databaseTypeBox().getSelectedItem();
+        if (!Strings.CS.equals(databaseType, StringUtils.substringBefore(meta.getDatabaseType(), "-"))) {
+            meta.setDatabaseType(databaseType);
+        }
+        meta.setOidMark(dlg.oidField().getText());
+        dlg.getDataSourceMetaMap().put(meta.getDataSourceName(), meta);
+    }
+
+    public static ConnectionSettings getConnectionSettings(AbstractDataSourceDialog dialog)
+            throws BusinessException {
+        ensureDataSourceLoaded(dialog);
+        DriverInfo driver = dialog.getDriverInfoMap().get(dialog.driverBox().getSelectedItem());
+        if (driver == null || StringUtils.isBlank(driver.getDriverClass())) {
             throw new BusinessException("请选择数据库驱动");
         }
-        String exampleUrl = info.getDriverUrl();
-        String host = dlg.hostField().getText();
-        String port = dlg.portField().getText();
-        String oid = dlg.oidField().getText();
-        String userName = dlg.userField().getText();
-        String pwd = dlg.passwordField().getText();
-        String dbName = dlg.databaseNameField().getText();
-        if (ToolUtils.isJDBCUrl(exampleUrl)) {
-            dlg.getCurrMeta().setDatabaseUrl(ToolUtils.getJDBCUrl(exampleUrl, dbName, host, port));
-        } else {
-            dlg.getCurrMeta().setDatabaseUrl(ToolUtils.getODBCUrl(exampleUrl, dbName));
+        String url = resolveConnectionUrl(dialog.getCurrMeta(), driver, dialog.hostField().getText(),
+                dialog.portField().getText(), dialog.databaseNameField().getText());
+        return new ConnectionSettings(getHomePath(dialog), driver.getDriverClass(), url,
+                dialog.userField().getText(), dialog.passwordField().getText());
+    }
+
+    static String resolveConnectionUrl(DataSourceMeta meta, DriverInfo driver, String host,
+                                       String port, String database) throws BusinessException {
+        String original = meta != null && Strings.CS.equals(meta.getDriverClassName(), driver.getDriverClass())
+                ? StringUtils.defaultIfBlank(meta.getDatabaseUrl(), null) : null;
+        String template = StringUtils.defaultIfBlank(original, driver.getDriverUrl());
+        if (StringUtils.isBlank(template)) {
+            throw new BusinessException("数据库驱动缺少连接地址模板");
         }
-        dlg.getCurrMeta().setUser(userName);
-        dlg.getCurrMeta().setPassword(pwd);
-        dlg.getCurrMeta().setDriverClassName(info.getDriverClass());
-        dlg.getCurrMeta()
-                .setDatabaseType((String) dlg.databaseTypeBox().getSelectedItem());
-        dlg.getCurrMeta().setOidMark(oid);
-        dlg.getDataSourceMetaMap().put(dlg.getCurrMeta().getDataSourceName(), dlg.getCurrMeta());
+        if (!ToolUtils.isJDBCUrl(template)) {
+            if (original != null && Strings.CS.equals(ToolUtils.getODBCDBName(original), database)) {
+                return original;
+            }
+            return ToolUtils.getODBCUrl(template, database);
+        }
+        String[] originalParts = ToolUtils.getJDBCInfo(template);
+        if (original != null && host.equals(StringUtils.defaultString(originalParts[0]))
+                && port.equals(StringUtils.defaultString(originalParts[1]))
+                && database.equals(StringUtils.defaultString(originalParts[2]))) {
+            return original;
+        }
+        if (originalParts[0] == null) {
+            throw new BusinessException("无法使用主机、端口和库名编辑当前 JDBC 地址");
+        }
+        return ToolUtils.getJDBCUrl(template, database, host, port);
+    }
+
+    public record ConnectionSettings(String homePath, String driverClass, String jdbcUrl,
+                                     String user, String password) {
+        @Override
+        public String toString() {
+            return "ConnectionSettings[driverClass=" + driverClass + "]";
+        }
     }
 
     private static String findDriverType(String driverClass, DriverInfo[] infos) {
@@ -272,6 +307,7 @@ public class DataSourceUtil {
                             Messages.getInformationIcon());
                 } else {
                     DriverInfo[] infos = data.getDatabase();
+                    fillCombo(dlg.driverBox(), infos, dlg);
                     dlg.driverBox().setSelectedItem(
                             findDriverType(meta.getDriverClassName(), infos));
                 }
@@ -308,7 +344,7 @@ public class DataSourceUtil {
         } else {
             dlg.hostField().setText("");
             dlg.portField().setText("");
-            dlg.databaseNameField().setText("");
+            dlg.databaseNameField().setText(url == null ? "" : ToolUtils.getODBCDBName(url));
         }
 
     }
