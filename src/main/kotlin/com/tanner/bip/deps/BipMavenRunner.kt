@@ -3,6 +3,8 @@ package com.tanner.bip.deps
 import com.intellij.execution.configurations.GeneralCommandLine
 import com.intellij.openapi.application.PathManager
 import com.intellij.openapi.project.Project
+import com.intellij.openapi.projectRoots.JavaSdk
+import com.intellij.openapi.projectRoots.ProjectJdkTable
 import com.intellij.openapi.roots.ProjectRootManager
 import com.intellij.openapi.util.SystemInfo
 import com.intellij.util.EnvironmentUtil
@@ -11,7 +13,9 @@ import java.io.File
 import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.Paths
+import java.util.Properties
 import kotlin.io.path.exists
+import kotlin.io.path.isDirectory
 import kotlin.io.path.isRegularFile
 
 object BipMavenRunner {
@@ -50,15 +54,160 @@ object BipMavenRunner {
         return cmd
     }
 
+    data class ResolvedJdk(
+        val homePath: Path,
+        val featureVersion: Int,
+        val differsFromProjectSdk: Boolean
+    )
+
     @JvmStatic
     fun resolveProjectJavaHome(project: Project): Path? {
-        val sdkHome = ProjectRootManager.getInstance(project).projectSdk?.homePath
-        if (!sdkHome.isNullOrBlank()) {
-            val p = Paths.get(sdkHome)
-            if (p.exists()) return p
+        return resolveFlagshipJdk(project)?.homePath
+    }
+
+    /**
+     * YonBIP Flagship V5/V6 (YMS 25.x / Open Liberty / Nashorn 15.x) requires JDK 17+ (recommended JDK 21).
+     * Many UAP/NC developers keep JDK 8 as their default IDEA Project SDK, so if the current Project SDK is
+     * missing or older than Java 17, we automatically locate an installed JDK 21 (or JDK 17+) from IDEA's
+     * `ProjectJdkTable`, OS JVM directories, or IDEA's bundled runtime.
+     */
+    @JvmStatic
+    fun resolveFlagshipJdk(project: Project): ResolvedJdk? {
+        val javaSdkType = runCatching { JavaSdk.getInstance() }.getOrNull()
+        val projectSdk = runCatching { ProjectRootManager.getInstance(project).projectSdk }.getOrNull()
+        val projectSdkHome = projectSdk?.homePath?.takeIf { it.isNotBlank() }?.let { Paths.get(it) }?.takeIf { it.exists() }
+        val projectSdkFeature = if (projectSdk != null && javaSdkType != null) {
+            javaSdkType.getVersion(projectSdk)?.maxLanguageLevel?.toJavaVersion()?.feature
+                ?: projectSdkHome?.let(::readJdkFeatureFromReleaseFile)
+        } else {
+            projectSdkHome?.let(::readJdkFeatureFromReleaseFile)
         }
-        val currentJvm = System.getProperty("java.home")
-        return currentJvm?.takeIf { it.isNotBlank() }?.let { Paths.get(it) }
+
+        if (projectSdkHome != null && (projectSdkFeature ?: 0) >= 17) {
+            return ResolvedJdk(projectSdkHome, projectSdkFeature ?: 21, differsFromProjectSdk = false)
+        }
+
+        // 1. Search all JDKs registered in IDEA's ProjectJdkTable (prefer JDK 21 LTS, then other >= 17)
+        if (javaSdkType != null) {
+            val registered = runCatching {
+                ProjectJdkTable.getInstance().getSdksOfType(javaSdkType)
+            }.getOrDefault(emptyList())
+
+            val candidates = registered.mapNotNull { sdk ->
+                val home = sdk.homePath?.takeIf { it.isNotBlank() }?.let { Paths.get(it) }?.takeIf { it.exists() }
+                    ?: return@mapNotNull null
+                val feature = javaSdkType.getVersion(sdk)?.maxLanguageLevel?.toJavaVersion()?.feature
+                    ?: readJdkFeatureFromReleaseFile(home)
+                    ?: return@mapNotNull null
+                if (feature >= 17) home to feature else null
+            }
+            val bestRegistered = pickPreferredJdk17Plus(candidates)
+            if (bestRegistered != null) {
+                return ResolvedJdk(bestRegistered.first, bestRegistered.second, differsFromProjectSdk = true)
+            }
+        }
+
+        // 2. Scan standard OS JVM installation locations (e.g. ~/Library/Java/JavaVirtualMachines/zulu-21.jdk)
+        val diskCandidates = discoverSystemJdk17PlusHomes()
+        val bestDisk = pickPreferredJdk17Plus(diskCandidates)
+        if (bestDisk != null) {
+            return ResolvedJdk(bestDisk.first, bestDisk.second, differsFromProjectSdk = true)
+        }
+
+        // 3. Fallback to IDEA's own runtime JVM (JBR 21 on IDEA 2024.2+) or projectSdkHome
+        val currentJvm = System.getProperty("java.home")?.takeIf { it.isNotBlank() }?.let { Paths.get(it) }
+        if (currentJvm != null && currentJvm.exists()) {
+            val feature = readJdkFeatureFromReleaseFile(currentJvm) ?: Runtime.version().feature()
+            return ResolvedJdk(currentJvm, feature, differsFromProjectSdk = currentJvm != projectSdkHome)
+        }
+        return projectSdkHome?.let { ResolvedJdk(it, projectSdkFeature ?: 8, differsFromProjectSdk = false) }
+    }
+
+    internal fun pickPreferredJdk17Plus(candidates: List<Pair<Path, Int>>): Pair<Path, Int>? {
+        if (candidates.isEmpty()) return null
+        // Prefer Java 21 LTS first, then 17 LTS, then highest >= 17
+        return candidates.sortedWith(
+            compareByDescending<Pair<Path, Int>> { it.second == 21 }
+                .thenByDescending { it.second == 17 }
+                .thenByDescending { it.second }
+        ).first()
+    }
+
+    internal fun readJdkFeatureFromReleaseFile(jdkHome: Path): Int? {
+        val releaseFile = jdkHome.resolve("release")
+        if (!releaseFile.isRegularFile()) return null
+        return try {
+            val props = Properties()
+            Files.newBufferedReader(releaseFile).use { props.load(it) }
+            val rawVer = props.getProperty("JAVA_VERSION")?.trim()?.trim('"').orEmpty()
+            parseJavaFeatureVersion(rawVer)
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    internal fun parseJavaFeatureVersion(rawVersion: String): Int? {
+        if (rawVersion.isBlank()) return null
+        val parts = rawVersion.split('.', '_', '-', '+').filter { it.isNotBlank() }
+        if (parts.isEmpty()) return null
+        val first = parts[0].toIntOrNull() ?: return null
+        return if (first == 1 && parts.size > 1) parts[1].toIntOrNull() else first
+    }
+
+    internal fun discoverSystemJdk17PlusHomes(): List<Pair<Path, Int>> {
+        val roots = mutableListOf<Path>()
+        val userHome = System.getProperty("user.home").orEmpty()
+        when {
+            SystemInfo.isMac -> {
+                if (userHome.isNotEmpty()) {
+                    roots.add(Paths.get(userHome, "Library/Java/JavaVirtualMachines"))
+                    roots.add(Paths.get(userHome, ".sdkman/candidates/java"))
+                }
+                roots.add(Paths.get("/Library/Java/JavaVirtualMachines"))
+                roots.add(Paths.get("/opt/homebrew/Cellar/openjdk@21"))
+                roots.add(Paths.get("/opt/homebrew/Cellar/openjdk@17"))
+            }
+            SystemInfo.isWindows -> {
+                listOfNotNull(System.getenv("ProgramFiles"), System.getenv("LocalAppData"))
+                    .filter { it.isNotBlank() }
+                    .forEach { base ->
+                        roots.add(Paths.get(base, "Java"))
+                        roots.add(Paths.get(base, "Zulu"))
+                        roots.add(Paths.get(base, "Eclipse Adoptium"))
+                        roots.add(Paths.get(base, "BellSoft"))
+                    }
+            }
+            else -> {
+                if (userHome.isNotEmpty()) {
+                    roots.add(Paths.get(userHome, ".sdkman/candidates/java"))
+                }
+                roots.add(Paths.get("/usr/lib/jvm"))
+            }
+        }
+
+        val found = mutableListOf<Pair<Path, Int>>()
+        val javaBinName = if (SystemInfo.isWindows) "java.exe" else "java"
+        for (root in roots) {
+            if (!root.isDirectory()) continue
+            runCatching {
+                Files.list(root).use { children ->
+                    children.filter { it.isDirectory() && !it.fileName.toString().startsWith(".") }.forEach { dir ->
+                        val homeCandidate = if (SystemInfo.isMac && dir.resolve("Contents/Home").isDirectory()) {
+                            dir.resolve("Contents/Home")
+                        } else {
+                            dir
+                        }
+                        if (homeCandidate.resolve("bin").resolve(javaBinName).isRegularFile()) {
+                            val feature = readJdkFeatureFromReleaseFile(homeCandidate)
+                            if (feature != null && feature >= 17) {
+                                found.add(homeCandidate to feature)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return found
     }
 
     @JvmStatic

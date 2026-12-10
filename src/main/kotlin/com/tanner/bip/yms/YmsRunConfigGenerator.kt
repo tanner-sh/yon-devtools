@@ -13,8 +13,6 @@ import com.intellij.openapi.command.WriteCommandAction
 import com.intellij.openapi.module.Module
 import com.intellij.openapi.module.ModuleManager
 import com.intellij.openapi.project.Project
-import com.intellij.openapi.projectRoots.JavaSdk
-import com.intellij.openapi.projectRoots.JavaSdkVersion
 import com.intellij.openapi.roots.ModuleRootManager
 import com.intellij.openapi.roots.OrderRootType
 import com.intellij.openapi.vfs.VfsUtil
@@ -23,6 +21,7 @@ import com.tanner.base.BusinessException
 import com.tanner.bip.client.BipNetworkUtil
 import com.tanner.bip.config.BipCredentialStore
 import com.tanner.bip.config.BipProjectSettings
+import com.tanner.bip.deps.BipMavenRunner
 import java.nio.file.Files
 import java.nio.file.Path
 import kotlin.io.path.isRegularFile
@@ -82,6 +81,7 @@ object YmsRunConfigGenerator {
     fun buildVmParameters(params: LaunchParameters): String {
         val home = params.ymsHome.toAbsolutePath().toString()
         val lines = mutableListOf<String>()
+        lines.add("-Dfile.encoding=UTF-8")
         lines.add(quoteProp("javax.net.ssl.trustStore", "$home/cacerts"))
         lines.add("-Dapp.metainfo.ping_connect_timeout=200")
         lines.add(quoteProp("YMS_WORK_PATH", "$home/workarea"))
@@ -156,7 +156,8 @@ object YmsRunConfigGenerator {
         val traceLogDir = ymsHome.resolve("logs")
         Files.createDirectories(traceLogDir)
 
-        val jdkFeature = detectProjectJdkFeature(project)
+        val resolvedJdk = BipMavenRunner.resolveFlagshipJdk(project)
+        val jdkFeature = resolvedJdk?.featureVersion ?: 21
         val launchParams = LaunchParameters(
             ymsHome = ymsHome,
             libProjectsFile = libListFile,
@@ -183,6 +184,13 @@ object YmsRunConfigGenerator {
         val appConf = runnerSettings.configuration as ApplicationConfiguration
         appConf.mainClassName = YMS_MAIN_CLASS
         appConf.setModule(launcherModule)
+        if (resolvedJdk != null && resolvedJdk.differsFromProjectSdk) {
+            appConf.isAlternativeJrePathEnabled = true
+            appConf.alternativeJrePath = resolvedJdk.homePath.toAbsolutePath().toString()
+        } else {
+            appConf.isAlternativeJrePathEnabled = false
+            appConf.alternativeJrePath = null
+        }
         appConf.workingDirectory = ymsHome.toAbsolutePath().toString()
         appConf.vmParameters = buildVmParameters(launchParams)
         appConf.envs = buildEnvironmentVariables(launchParams)
@@ -244,12 +252,6 @@ object YmsRunConfigGenerator {
             app.invokeAndWait(task)
         }
         return resolvedModule ?: throw BusinessException("创建 YMS 启动引导模块失败")
-    }
-
-    private fun detectProjectJdkFeature(project: Project): Int {
-        val sdk = com.intellij.openapi.roots.ProjectRootManager.getInstance(project).projectSdk ?: return 21
-        val version: JavaSdkVersion? = JavaSdk.getInstance().getVersion(sdk)
-        return version?.maxLanguageLevel?.toJavaVersion()?.feature ?: 21
     }
 
     private fun quoteProp(key: String, value: String): String {

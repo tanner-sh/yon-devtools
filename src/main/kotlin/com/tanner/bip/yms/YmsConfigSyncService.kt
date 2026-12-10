@@ -248,12 +248,16 @@ object YmsConfigSyncService {
         val base = project.basePath ?: throw IllegalStateException("未找到项目根目录")
         val target = Paths.get(base, ".idea", "yms-local-config", "yms_middleware.json")
         if (!target.isRegularFile()) {
+            val detectedApp = runCatching {
+                YmsWorkspaceScanner.scan(Paths.get(base)).microservices.firstOrNull()?.moduleName
+            }.getOrNull().orEmpty().ifBlank { "my-app-name" }
             Files.createDirectories(target.parent)
             val template = """
                 {
                   "objectStorage.clients": {
-                    "my-app-name_logicStorage": {
-                      "name": "my-app-name_logicStorage",
+                    "${detectedApp}_logicStorage": {
+                      "name": "${detectedApp}_logicStorage",
+                      "apps": "$detectedApp",
                       "pool": "local-file-storage",
                       "appBucketName": ""
                     }
