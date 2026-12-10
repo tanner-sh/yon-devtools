@@ -1,0 +1,215 @@
+package com.tanner.bip.yms
+
+import com.intellij.openapi.progress.ProgressIndicator
+import com.intellij.openapi.project.Project
+import com.tanner.base.BusinessException
+import com.tanner.bip.config.BipProjectSettings
+import com.tanner.bip.deps.BipMavenRunner
+import com.tanner.bip.deps.BipMavenSettingsService
+import com.tanner.bip.deps.BipProcessConsoleRunner
+import java.nio.charset.StandardCharsets
+import java.nio.file.Files
+import java.nio.file.Path
+import java.nio.file.Paths
+import java.nio.file.StandardCopyOption
+import kotlin.io.path.exists
+import kotlin.io.path.isDirectory
+import kotlin.io.path.isRegularFile
+
+object YmsHomeDeployService {
+
+    const val LIBRARY_PROJECTS_LIST_FILE: String = ".libraryProjects.list"
+    const val YMS_BOOTSTRAP_JAR: String = "yms.jar"
+
+    data class DeployedYmsModule(
+        val name: String,
+        val context: String,
+        val deployedDir: Path
+    )
+
+    @JvmStatic
+    fun scanDeployedModules(ymsHome: Path): List<DeployedYmsModule> {
+        val modulesDir = ymsHome.resolve("modules")
+        if (!modulesDir.isDirectory()) {
+            return emptyList()
+        }
+        val result = mutableListOf<DeployedYmsModule>()
+        Files.list(modulesDir).use { topDirs ->
+            topDirs.filter { it.isDirectory() }.forEach { topDir ->
+                Files.list(topDir).use { subDirs ->
+                    subDirs.filter { it.isDirectory() }.forEach { fullModuleDir ->
+                        val moduleXml = fullModuleDir
+                            .resolve("WEB-INF")
+                            .resolve("classes")
+                            .resolve("iuap-yms-module")
+                            .resolve("module.xml")
+                        val parsed = YmsWorkspaceScanner.parseModuleXmlFile(moduleXml)
+                        if (parsed != null) {
+                            result.add(DeployedYmsModule(parsed.first, parsed.second, fullModuleDir))
+                        }
+                    }
+                }
+            }
+        }
+        return result.sortedBy { it.name }
+    }
+
+    @JvmStatic
+    fun writeLibraryProjectsFile(
+        ymsHome: Path,
+        libraries: List<YmsWorkspaceScanner.SecondPartyLibraryProject>
+    ): Path {
+        Files.createDirectories(ymsHome)
+        val target = ymsHome.resolve(LIBRARY_PROJECTS_LIST_FILE)
+        val content = libraries.joinToString("\n") { it.moduleDir.toAbsolutePath().toString() }
+            .let { if (it.isNotEmpty()) "$it\n" else "" }
+        Files.writeString(target, content, StandardCharsets.UTF_8)
+        return target
+    }
+
+    @JvmStatic
+    fun syncSecondPartyJarsToYmsHome(
+        ymsHome: Path,
+        libraries: List<YmsWorkspaceScanner.SecondPartyLibraryProject>
+    ) {
+        val extLibDir = ymsHome.resolve("external").resolve("lib")
+        if (!extLibDir.isDirectory()) {
+            return
+        }
+        for (lib in libraries) {
+            val jarName = "${lib.artifactId}-${lib.version}.jar"
+            val builtJar = lib.moduleDir.resolve("target").resolve(jarName)
+            val existingTarget = extLibDir.resolve(jarName)
+            if (builtJar.isRegularFile() && existingTarget.isRegularFile()) {
+                Files.copy(builtJar, existingTarget, StandardCopyOption.REPLACE_EXISTING)
+            }
+        }
+    }
+
+    @JvmStatic
+    @Throws(BusinessException::class)
+    fun deploySelectedModules(
+        project: Project,
+        selectedModuleNames: Set<String>,
+        forceRedeployExisting: Boolean = false,
+        indicator: ProgressIndicator? = null
+    ): Path {
+        val basePath = project.basePath ?: throw BusinessException("未找到工作区根目录")
+        val workspaceRoot = Paths.get(basePath)
+        val settings = BipProjectSettings.getInstance(project)
+        val state = settings.state
+        val ymsHome = settings.effectiveYmsHome(project)
+        Files.createDirectories(ymsHome)
+
+        val settingsXml = BipMavenSettingsService.ensureAndBindProjectMavenSettings(project, overwriteExisting = false)
+        val scanResult = YmsWorkspaceScanner.scan(workspaceRoot)
+        val libListFile = writeLibraryProjectsFile(ymsHome, scanResult.libraries)
+
+        val alreadyDeployed = if (forceRedeployExisting) {
+            emptySet()
+        } else {
+            scanDeployedModules(ymsHome).map { it.name }.toSet()
+        }
+
+        val workspaceSelected = scanResult.microservices.filter { it.moduleName in selectedModuleNames }
+        val toDeploy = workspaceSelected.filter { it.moduleName !in alreadyDeployed }
+
+        if (workspaceSelected.isEmpty() && !ymsHome.resolve(YMS_BOOTSTRAP_JAR).isRegularFile()) {
+            val pluginVer = state.ymsModulePluginVersion.trim().ifEmpty { "8.3.1-SNAPSHOT" }
+            indicator?.text = "正在从 Maven 仓库初始化 YMS Home ($pluginVer)…"
+            val args = buildList {
+                add("-U")
+                add("com.yonyou.iuap:yms-module-maven-plugin:$pluginVer:build")
+                add("-Dyms.dev.libProjectsFile=${libListFile.toAbsolutePath()}")
+                add("-Dyms.workDirectory=${ymsHome.toAbsolutePath()}")
+                add("-Dyms.dev.skipRun=true")
+                add("-Dyms.dev=true")
+                add("-Dyms.generateConfigFiles=true")
+                if (state.ymsVersion.isNotBlank()) {
+                    add("-Dyms.ymsHomeVersion=${state.ymsVersion.trim()}")
+                }
+            }
+            val cmd = BipMavenRunner.buildMavenCommandLine(project, workspaceRoot, args, settingsXml)
+            val output = BipProcessConsoleRunner.runCapturing(cmd, indicator, timeoutMs = 15 * 60 * 1000)
+            if (output.exitCode != 0) {
+                throw BusinessException("初始化 YMS Home 失败 (退出码 ${output.exitCode}):\n${tailOutput(output.stdout + "\n" + output.stderr)}")
+            }
+        } else {
+            val installedParents = mutableSetOf<Path>()
+            for (ms in toDeploy) {
+                if (ms.rootParentPomDir != ms.moduleDir && installedParents.add(ms.rootParentPomDir)) {
+                    indicator?.text = "正在编译安装父工程 (${ms.rootParentPomDir.fileName})…"
+                    val parentCmd = BipMavenRunner.buildMavenCommandLine(
+                        project = project,
+                        workingDirectory = ms.rootParentPomDir,
+                        arguments = listOf("-Dmaven.test.skip=true", "install"),
+                        explicitSettingsXml = settingsXml
+                    )
+                    val parentOut = BipProcessConsoleRunner.runCapturing(parentCmd, indicator, timeoutMs = 15 * 60 * 1000)
+                    if (parentOut.exitCode != 0) {
+                        throw BusinessException("父工程编译失败 (${ms.rootParentPomDir.fileName}):\n${tailOutput(parentOut.stdout + "\n" + parentOut.stderr)}")
+                    }
+                }
+
+                indicator?.text = "正在构建并部署本地微服务到 YMS Home: ${ms.moduleName}…"
+                val deployArgs = buildList {
+                    add("-U")
+                    add("-Dmaven.test.skip=true")
+                    add("package")
+                    add("yms-module:dev")
+                    add("-Dyms.dev.libProjectsFile=${libListFile.toAbsolutePath()}")
+                    add("-Dyms.workDirectory=${ymsHome.toAbsolutePath()}")
+                    add("-Dyms.dev.skipRun=true")
+                    add("-Dyms.generateConfigFiles=true")
+                    if (state.ymsVersion.isNotBlank()) {
+                        add("-Dyms.ymsHomeVersion=${state.ymsVersion.trim()}")
+                    }
+                }
+                val deployCmd = BipMavenRunner.buildMavenCommandLine(project, ms.moduleDir, deployArgs, settingsXml)
+                val deployOut = BipProcessConsoleRunner.runCapturing(deployCmd, indicator, timeoutMs = 15 * 60 * 1000)
+                if (deployOut.exitCode != 0) {
+                    throw BusinessException("部署微服务 ${ms.moduleName} 失败:\n${tailOutput(deployOut.stdout + "\n" + deployOut.stderr)}")
+                }
+            }
+        }
+
+        syncSecondPartyJarsToYmsHome(ymsHome, scanResult.libraries)
+        val ymsJar = ymsHome.resolve(YMS_BOOTSTRAP_JAR)
+        if (!ymsJar.isRegularFile()) {
+            throw BusinessException("部署完成后未找到 $ymsJar，请检查 Maven 仓库配置与工程 yms-module-maven-plugin 依赖")
+        }
+        return ymsHome
+    }
+
+    @JvmStatic
+    @Throws(BusinessException::class)
+    fun cleanYmsHome(project: Project, ymsHome: Path) {
+        val normalized = ymsHome.toAbsolutePath().normalize()
+        val projectRoot = project.basePath?.let { Paths.get(it).toAbsolutePath().normalize() }
+        val userHome = System.getProperty("user.home")?.let { Paths.get(it).toAbsolutePath().normalize() }
+
+        if (normalized == projectRoot || normalized == userHome || normalized.parent == null) {
+            throw BusinessException("拒绝清理高风险目录: $normalized（请将 YMS Home 设置为独立的子目录如 yms-home）")
+        }
+        if (!normalized.exists()) {
+            return
+        }
+        Files.list(normalized).use { children ->
+            children.forEach { child ->
+                deleteRecursively(child)
+            }
+        }
+    }
+
+    internal fun deleteRecursively(target: Path) {
+        if (!target.exists()) return
+        Files.walk(target)
+            .sorted(Comparator.reverseOrder())
+            .forEach { Files.deleteIfExists(it) }
+    }
+
+    private fun tailOutput(text: String, maxChars: Int = 800): String {
+        val trimmed = text.trim()
+        return if (trimmed.length <= maxChars) trimmed else "…" + trimmed.takeLast(maxChars)
+    }
+}

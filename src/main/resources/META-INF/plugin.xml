@@ -127,6 +127,24 @@
                 id="dev.bip.deps.frontend"
                 text="安装前端 npm 依赖…"/>
 
+        <action class="com.tanner.bip.yms.action.YmsLaunchCenterAction"
+                description="部署微服务到本地 YMS Home、拉取平台配置并启动 IDEA 原生 Debug 调试"
+                icon="AllIcons.Actions.StartDebugger"
+                id="dev.bip.yms.launch"
+                text="启动 / 调试本地 YMS 微服务…"/>
+
+        <action class="com.tanner.bip.yms.action.SyncYmsConfigAction"
+                description="从远端 YMS 配置中心拉取配置、节点映射及工作台 SSL 证书到本地 YMS Home"
+                icon="AllIcons.Actions.BuildLoadChanges"
+                id="dev.bip.yms.syncconfig"
+                text="同步平台 YMS 配置与证书"/>
+
+        <action class="com.tanner.bip.yms.action.CleanYmsHomeAction"
+                description="清空本地 YMS Home 下已部署的模块与缓存文件"
+                icon="AllIcons.Actions.GC"
+                id="dev.bip.yms.clean"
+                text="清理本地 YMS Home"/>
+
         <group description="YonBIP 旗舰版开发辅助与联调工具"
                icon="/img/logo.svg"
                id="dev.bip.group"
@@ -136,6 +154,10 @@
             <separator/>
             <reference id="dev.bip.deps.backend"/>
             <reference id="dev.bip.deps.frontend"/>
+            <separator/>
+            <reference id="dev.bip.yms.launch"/>
+            <reference id="dev.bip.yms.syncconfig"/>
+            <reference id="dev.bip.yms.clean"/>
         </group>
 
         <group class="com.tanner.debug.action.AppGroupAction"

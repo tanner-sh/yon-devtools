@@ -1,0 +1,272 @@
+package com.tanner.bip.yms
+
+import com.google.gson.GsonBuilder
+import com.google.gson.JsonElement
+import com.google.gson.JsonObject
+import com.google.gson.JsonParser
+import com.intellij.openapi.fileEditor.FileEditorManager
+import com.intellij.openapi.project.Project
+import com.intellij.openapi.vfs.LocalFileSystem
+import com.tanner.base.BusinessException
+import com.tanner.bip.client.BipEndpointResolver
+import com.tanner.bip.client.BipHttpClient
+import com.tanner.bip.client.BipNetworkUtil
+import com.tanner.bip.config.BipProjectSettings
+import java.nio.charset.StandardCharsets
+import java.nio.file.Files
+import java.nio.file.Path
+import java.nio.file.Paths
+import kotlin.io.path.isDirectory
+import kotlin.io.path.isRegularFile
+
+object YmsConfigSyncService {
+
+    const val IP_NODE_MAPPING_FILE: String = "ip_node_mapping.json"
+    private val REQUIRED_CORE_CONFIGS = listOf(
+        "module_config.json",
+        "yms_middleware.json",
+        "yonbip_config.json"
+    )
+    private val PRETTY_GSON = GsonBuilder().setPrettyPrinting().disableHtmlEscaping().create()
+
+    data class SyncSummary(
+        val configDir: Path,
+        val writtenFiles: List<String>,
+        val usedCachedFallback: Boolean,
+        val warnings: List<String>
+    )
+
+    @JvmStatic
+    @Throws(BusinessException::class)
+    fun syncAllToYmsHome(
+        project: Project,
+        ymsHome: Path,
+        localModules: List<YmsHomeDeployService.DeployedYmsModule>
+    ): SyncSummary {
+        val settings = BipProjectSettings.getInstance(project)
+        val state = settings.state
+        val ymsCloudOrigin = settings.effectiveYmsCloudOrigin()
+        if (ymsCloudOrigin.isBlank()) {
+            throw BusinessException("请先在「Tools -> UAP Dev -> YonBIP 旗舰版」中配置工作台或 YMSCloud 地址")
+        }
+
+        val configDir = ymsHome.resolve("config")
+        Files.createDirectories(configDir)
+        val warnings = mutableListOf<String>()
+        val written = mutableListOf<String>()
+        var fallbackUsed = false
+
+        val envCode = state.envCode.ifBlank { "dev" }
+        val bindIp = BipNetworkUtil.resolveLocalBindIpv4(state.serverBindAddress, state.serverBindAddressPattern)
+        val port = state.serverPort
+
+        // 1. Pull & patch ip_node_mapping.json
+        val mappingFile = configDir.resolve(IP_NODE_MAPPING_FILE)
+        val baseMappingObj: JsonObject = try {
+            val mappingUrl = BipEndpointResolver.buildIpNodeMappingUrl(ymsCloudOrigin, envCode)
+            val rawMapping = BipHttpClient.getWithAkSk(project, mappingUrl)
+            extractIpNodeMappingData(rawMapping)
+        } catch (e: Exception) {
+            if (mappingFile.isRegularFile()) {
+                fallbackUsed = true
+                warnings.add("拉取远端 ip_node_mapping.json 失败 (${e.message})，已沿用本地缓存并更新本机路由")
+                runCatching {
+                    JsonParser.parseString(Files.readString(mappingFile, StandardCharsets.UTF_8)).asJsonObject
+                }.getOrDefault(JsonObject())
+            } else {
+                throw BusinessException("拉取 ip_node_mapping.json 失败: ${e.message}")
+            }
+        }
+
+        val localRdbgaItems = localModules.map {
+            RdbgaCodec.RdbgaItem(it.name, it.context, bindIp, port)
+        }
+        val externalItems = RdbgaCodec.parsePlain(state.externalRdbgaEntries)
+        val patchedMapping = applyLocalModuleMappings(baseMappingObj, localRdbgaItems + externalItems)
+        Files.writeString(mappingFile, PRETTY_GSON.toJson(patchedMapping), StandardCharsets.UTF_8)
+        written.add(IP_NODE_MAPPING_FILE)
+
+        // 2. Pull YMS Console configuration JSONs
+        if (localModules.isNotEmpty()) {
+            val configUrl = BipEndpointResolver.buildYmsConfigPullUrl(
+                ymsCloudOrigin,
+                envCode,
+                localModules.map { it.name }
+            )
+            try {
+                val rawConfig = BipHttpClient.getWithAkSk(project, configUrl)
+                val filesMap = parseConsoleConfigResponse(rawConfig)
+                for ((fileName, jsonElement) in filesMap) {
+                    Files.writeString(
+                        configDir.resolve(fileName),
+                        PRETTY_GSON.toJson(jsonElement),
+                        StandardCharsets.UTF_8
+                    )
+                    written.add(fileName)
+                }
+            } catch (e: Exception) {
+                if (hasRequiredCachedConfigs(configDir)) {
+                    fallbackUsed = true
+                    warnings.add("拉取 YMS 配置中心文件失败 (${e.message})，已回退使用本地缓存配置启动")
+                } else {
+                    throw BusinessException("拉取 YMS 配置中心文件失败: ${e.message}")
+                }
+            }
+        }
+
+        // 3. Merge project-local overrides (.idea/yms-local-config and compatible .vscode/yms-local-config)
+        project.basePath?.let { base ->
+            val root = Paths.get(base)
+            mergeLocalOverrideDirectory(root.resolve(".vscode/yms-local-config"), configDir)
+            mergeLocalOverrideDirectory(root.resolve(".idea/yms-local-config"), configDir)
+        }
+
+        // 4. Ensure <ymsHome>/cacerts includes workbench & ymsCloud certificates
+        YmsTrustStoreUtil.ensureYmsHomeCacerts(
+            project = project,
+            ymsHome = ymsHome,
+            httpsOrigins = listOf(settings.effectiveWorkbenchOrigin(), ymsCloudOrigin)
+        )
+
+        return SyncSummary(
+            configDir = configDir,
+            writtenFiles = written.distinct(),
+            usedCachedFallback = fallbackUsed,
+            warnings = warnings
+        )
+    }
+
+    @JvmStatic
+    @Throws(BusinessException::class)
+    fun extractIpNodeMappingData(responseBody: String): JsonObject {
+        val root = try {
+            JsonParser.parseString(responseBody).asJsonObject
+        } catch (e: Exception) {
+            throw BusinessException("解析 ip_node_mapping 响应失败: ${e.message}")
+        }
+        val code = root.get("code")?.takeIf { !it.isJsonNull }?.asInt
+        if (code != null && code != 200) {
+            val msg = root.get("message")?.takeIf { !it.isJsonNull }?.asString ?: responseBody.take(200)
+            throw BusinessException("平台返回异常 ($code): $msg")
+        }
+        val data = root.get("data")
+        if (data == null || !data.isJsonObject) {
+            throw BusinessException("ip_node_mapping 响应缺少有效的 data 对象")
+        }
+        return data.asJsonObject.deepCopy()
+    }
+
+    @JvmStatic
+    fun applyLocalModuleMappings(
+        baseMappings: JsonObject,
+        overrideItems: List<RdbgaCodec.RdbgaItem>
+    ): JsonObject {
+        val copy = baseMappings.deepCopy()
+        for (item in overrideItems) {
+            val moduleKey = item.module.trim()
+            if (moduleKey.isEmpty()) continue
+            val existing = copy.get(moduleKey)?.takeIf { it.isJsonObject }?.asJsonObject?.deepCopy()
+                ?: JsonObject()
+            existing.addProperty("context", item.normalizedContext())
+            val nodesArr = com.google.gson.JsonArray().apply {
+                add("${item.host.trim()}:${item.port}")
+            }
+            existing.add("ip_nodes", nodesArr)
+            copy.add(moduleKey, existing)
+        }
+        return copy
+    }
+
+    @JvmStatic
+    @Throws(BusinessException::class)
+    fun parseConsoleConfigResponse(responseBody: String): Map<String, JsonElement> {
+        val root = try {
+            JsonParser.parseString(responseBody).asJsonObject
+        } catch (e: Exception) {
+            throw BusinessException("解析 YMS 配置中心 JSON 失败: ${e.message}")
+        }
+        val errMsg = root.get("error_message")?.takeIf { !it.isJsonNull }?.asString.orEmpty()
+        if (errMsg.isNotBlank()) {
+            throw BusinessException(errMsg)
+        }
+        val out = LinkedHashMap<String, JsonElement>()
+        for ((key, value) in root.entrySet()) {
+            if (key.endsWith(".json")) {
+                out[key] = value
+            }
+        }
+        return out
+    }
+
+    @JvmStatic
+    fun mergeLocalOverrideDirectory(localOverrideDir: Path, targetConfigDir: Path) {
+        if (!localOverrideDir.isDirectory()) return
+        Files.createDirectories(targetConfigDir)
+        Files.list(localOverrideDir).use { files ->
+            files.filter { it.isRegularFile() && it.fileName.toString().endsWith(".json") }
+                .forEach { overrideFile ->
+                    val srcObj = runCatching {
+                        JsonParser.parseString(Files.readString(overrideFile, StandardCharsets.UTF_8)).asJsonObject
+                    }.getOrNull() ?: return@forEach
+
+                    val targetFile = targetConfigDir.resolve(overrideFile.fileName)
+                    val targetObj = if (targetFile.isRegularFile()) {
+                        runCatching {
+                            JsonParser.parseString(Files.readString(targetFile, StandardCharsets.UTF_8)).asJsonObject
+                        }.getOrNull() ?: JsonObject()
+                    } else {
+                        JsonObject()
+                    }
+
+                    val merged = shallowMergeJsonObjects(targetObj, srcObj)
+                    Files.writeString(targetFile, PRETTY_GSON.toJson(merged), StandardCharsets.UTF_8)
+                }
+        }
+    }
+
+    @JvmStatic
+    fun shallowMergeJsonObjects(target: JsonObject, overrideObj: JsonObject): JsonObject {
+        val result = target.deepCopy()
+        for ((key, overrideVal) in overrideObj.entrySet()) {
+            val existingVal = result.get(key)
+            if (existingVal != null && existingVal.isJsonObject && overrideVal.isJsonObject) {
+                val mergedChild = existingVal.asJsonObject.deepCopy()
+                for ((ck, cv) in overrideVal.asJsonObject.entrySet()) {
+                    mergedChild.add(ck, cv)
+                }
+                result.add(key, mergedChild)
+            } else {
+                result.add(key, overrideVal)
+            }
+        }
+        return result
+    }
+
+    @JvmStatic
+    fun createOrOpenLocalMiddlewareOverride(project: Project): Path {
+        val base = project.basePath ?: throw IllegalStateException("未找到项目根目录")
+        val target = Paths.get(base, ".idea", "yms-local-config", "yms_middleware.json")
+        if (!target.isRegularFile()) {
+            Files.createDirectories(target.parent)
+            val template = """
+                {
+                  "objectStorage.clients": {
+                    "my-app-name_logicStorage": {
+                      "name": "my-app-name_logicStorage",
+                      "pool": "local-file-storage",
+                      "appBucketName": ""
+                    }
+                  }
+                }
+            """.trimIndent() + "\n"
+            Files.writeString(target, template, StandardCharsets.UTF_8)
+        }
+        LocalFileSystem.getInstance().refreshAndFindFileByNioFile(target)?.let { vf ->
+            FileEditorManager.getInstance(project).openFile(vf, true)
+        }
+        return target
+    }
+
+    private fun hasRequiredCachedConfigs(configDir: Path): Boolean =
+        REQUIRED_CORE_CONFIGS.all { configDir.resolve(it).isRegularFile() }
+}

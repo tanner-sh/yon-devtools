@@ -1,0 +1,115 @@
+package com.tanner.bip.yms;
+
+import com.google.gson.JsonElement;
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
+import kotlin.Pair;
+import org.junit.Assert;
+import org.junit.Rule;
+import org.junit.Test;
+import org.junit.rules.TemporaryFolder;
+
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.Collections;
+import java.util.Map;
+
+public class YmsConfigSyncServiceTest {
+
+    @Rule
+    public TemporaryFolder temp = new TemporaryFolder();
+
+    @Test
+    public void extractsAndOverlaysLocalIpNodeMapping() throws Exception {
+        String apiResp = """
+                {
+                  "code": 200,
+                  "message": "ok",
+                  "data": {
+                    "yonbip-fi-erm": {
+                      "context": "/old-ctx",
+                      "ip_nodes": ["10.99.0.1:30080"],
+                      "extra": "keep"
+                    },
+                    "iuap-auth": {
+                      "context": "/iuap-auth",
+                      "ip_nodes": ["10.99.0.2:30080"]
+                    }
+                  }
+                }
+                """;
+        JsonObject base = YmsConfigSyncService.extractIpNodeMappingData(apiResp);
+        JsonObject patched = YmsConfigSyncService.applyLocalModuleMappings(
+                base,
+                Collections.singletonList(new RdbgaCodec.RdbgaItem("yonbip-fi-erm", "/yonbip-fi-erm", "192.168.3.8", 62871))
+        );
+
+        JsonObject erm = patched.getAsJsonObject("yonbip-fi-erm");
+        Assert.assertEquals("/yonbip-fi-erm", erm.get("context").getAsString());
+        Assert.assertEquals("192.168.3.8:62871", erm.getAsJsonArray("ip_nodes").get(0).getAsString());
+        Assert.assertEquals("keep", erm.get("extra").getAsString());
+
+        JsonObject auth = patched.getAsJsonObject("iuap-auth");
+        Assert.assertEquals("10.99.0.2:30080", auth.getAsJsonArray("ip_nodes").get(0).getAsString());
+    }
+
+    @Test
+    public void parsesConsoleConfigAndMergesLocalOverrides() throws Exception {
+        String rawConsole = """
+                {
+                  "yms_middleware.json": {
+                    "redis": { "host": "10.0.0.5" },
+                    "objectStorage.clients": {
+                      "remote_bucket": { "pool": "oss" }
+                    }
+                  },
+                  "module_config.json": { "app": "demo" },
+                  "non_json_meta": "ignored"
+                }
+                """;
+        Map<String, JsonElement> parsed = YmsConfigSyncService.parseConsoleConfigResponse(rawConsole);
+        Assert.assertEquals(2, parsed.size());
+        Assert.assertTrue(parsed.containsKey("yms_middleware.json"));
+        Assert.assertTrue(parsed.containsKey("module_config.json"));
+
+        Path configDir = Files.createDirectories(temp.getRoot().toPath().resolve("config"));
+        Files.writeString(
+                configDir.resolve("yms_middleware.json"),
+                parsed.get("yms_middleware.json").toString(),
+                StandardCharsets.UTF_8
+        );
+
+        Path overrideDir = Files.createDirectories(temp.getRoot().toPath().resolve(".idea/yms-local-config"));
+        Files.writeString(
+                overrideDir.resolve("yms_middleware.json"),
+                """
+                {
+                  "objectStorage.clients": {
+                    "local_logicStorage": { "pool": "local-file-storage" }
+                  }
+                }
+                """,
+                StandardCharsets.UTF_8
+        );
+
+        YmsConfigSyncService.mergeLocalOverrideDirectory(overrideDir, configDir);
+        JsonObject merged = JsonParser.parseString(
+                Files.readString(configDir.resolve("yms_middleware.json"), StandardCharsets.UTF_8)
+        ).getAsJsonObject();
+
+        Assert.assertEquals("10.0.0.5", merged.getAsJsonObject("redis").get("host").getAsString());
+        JsonObject clients = merged.getAsJsonObject("objectStorage.clients");
+        Assert.assertTrue(clients.has("remote_bucket"));
+        Assert.assertEquals("local-file-storage", clients.getAsJsonObject("local_logicStorage").get("pool").getAsString());
+    }
+
+    @Test
+    public void parsesYmsModuleXmlAttributes() {
+        String xml = "<module name=\"yonbip-fi-erm\" context=\"/yonbip-fi-erm\"><ymsjar/></module>";
+        Pair<String, String> info = YmsWorkspaceScanner.parseModuleXmlString(xml);
+        Assert.assertNotNull(info);
+        Assert.assertEquals("yonbip-fi-erm", info.getFirst());
+        Assert.assertEquals("/yonbip-fi-erm", info.getSecond());
+    }
+}
