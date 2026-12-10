@@ -143,9 +143,9 @@ class YmsLaunchDialog(private val project: Project) : DialogWrapper(project, tru
         val savedSelection = settings.state.selectedModules.toSet()
 
         checkTable.setBusy(true)
-        UapBackgroundTasks.run(
+        UapBackgroundTasks.runModalSafe(
             project = project,
-            title = "正在扫描工作区与 YMS Home 微服务模块…",
+            isDisposedCheck = { isDisposed },
             onUiRestore = { checkTable.setBusy(false) },
             backgroundWork = {
                 val wsScan = YmsWorkspaceScanner.scan(Paths.get(basePath))

@@ -587,9 +587,9 @@ class YprDiscCenterDialog(private val project: Project) : DialogWrapper(project,
 
     private fun scanWorkspaceUnits() {
         moduleCheckTable.setBusy(true)
-        UapBackgroundTasks.run(
+        UapBackgroundTasks.runModalSafe(
             project = project,
-            title = "正在扫描工作区可出盘的前后端制品模块…",
+            isDisposedCheck = { isDisposed },
             onUiRestore = { moduleCheckTable.setBusy(false) },
             backgroundWork = {
                 val beScan = YmsWorkspaceScanner.scan(workspaceRoot)

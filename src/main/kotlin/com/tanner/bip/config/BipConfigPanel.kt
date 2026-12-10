@@ -283,9 +283,8 @@ class BipConfigPanel(private val project: Project) : Disposable {
         }
 
         val testUrl = BipEndpointResolver.buildIpNodeMappingUrl(targetOrigin, env)
-        UapBackgroundTasks.run(
+        UapBackgroundTasks.runModalSafe(
             project = project,
-            title = "正在校验 YonBIP 旗舰版平台连接与 AK/SK 签名…",
             isDisposedCheck = { disposed },
             onUiPrepare = { testConnBtn.isEnabled = false },
             onUiRestore = { testConnBtn.isEnabled = true },

@@ -1,5 +1,7 @@
 package com.tanner.ui
 
+import com.intellij.openapi.application.ApplicationManager
+import com.intellij.openapi.application.ModalityState
 import com.intellij.openapi.progress.ProcessCanceledException
 import com.intellij.openapi.progress.ProgressIndicator
 import com.intellij.openapi.progress.ProgressManager
@@ -86,5 +88,56 @@ object UapBackgroundTasks {
             }
         }
         ProgressManager.getInstance().run(task)
+    }
+
+    /**
+     * Runs lightweight background work on IDEA's pooled executor and delivers UI callbacks via
+     * `ModalityState.any()` so callbacks execute immediately even inside open modal `DialogWrapper`
+     * or Settings dialogs (where `Task.Backgroundable.onSuccess` would stay blocked in `NON_MODAL`).
+     */
+    @JvmStatic
+    fun <T> runModalSafe(
+        project: Project?,
+        isDisposedCheck: (() -> Boolean)? = null,
+        onUiPrepare: (() -> Unit)? = null,
+        onUiRestore: (() -> Unit)? = null,
+        backgroundWork: () -> T,
+        onSuccess: (T) -> Unit,
+        onFailure: ((Throwable) -> Unit)? = null,
+        errorNotificationTitle: String = "操作执行失败"
+    ) {
+        onUiPrepare?.invoke()
+        val app = ApplicationManager.getApplication()
+        app.executeOnPooledThread {
+            var result: T? = null
+            var failure: Throwable? = null
+            try {
+                result = backgroundWork()
+            } catch (t: Throwable) {
+                failure = t
+            }
+            app.invokeLater({
+                val unavailable = (isDisposedCheck?.invoke() == true) || (project != null && project.isDisposed)
+                if (unavailable) {
+                    return@invokeLater
+                }
+                onUiRestore?.invoke()
+                val err = failure
+                if (err != null) {
+                    if (onFailure != null) {
+                        onFailure.invoke(err)
+                    } else {
+                        UapNotifications.error(
+                            project,
+                            errorNotificationTitle,
+                            err.message?.takeIf { it.isNotBlank() } ?: err.javaClass.simpleName
+                        )
+                    }
+                    return@invokeLater
+                }
+                @Suppress("UNCHECKED_CAST")
+                onSuccess(result as T)
+            }, ModalityState.any())
+        }
     }
 }
