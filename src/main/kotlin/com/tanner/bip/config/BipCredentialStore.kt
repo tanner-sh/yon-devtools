@@ -1,0 +1,63 @@
+package com.tanner.bip.config
+
+import com.intellij.credentialStore.CredentialAttributes
+import com.intellij.credentialStore.Credentials
+import com.intellij.credentialStore.generateServiceName
+import com.intellij.ide.passwordSafe.PasswordSafe
+import com.intellij.openapi.project.Project
+
+object BipCredentialStore {
+
+    private const val SUBSYSTEM = "uap-dev.yonbip"
+
+    @JvmStatic
+    fun getAccessSecret(project: Project): String =
+        PasswordSafe.instance.getPassword(attributes(project, "accessSecret")).orEmpty()
+
+    @JvmStatic
+    fun setAccessSecret(project: Project, accessKey: String, accessSecret: String) {
+        val attr = attributes(project, "accessSecret")
+        if (accessSecret.isBlank()) {
+            PasswordSafe.instance.set(attr, null)
+        } else {
+            PasswordSafe.instance.set(attr, Credentials(accessKey.ifBlank { "ak" }, accessSecret))
+        }
+    }
+
+    @JvmStatic
+    fun getSessionCookie(project: Project): String =
+        PasswordSafe.instance.getPassword(attributes(project, "sessionCookie")).orEmpty()
+
+    @JvmStatic
+    fun setSessionCookie(project: Project, cookie: String) {
+        val attr = attributes(project, "sessionCookie")
+        if (cookie.isBlank()) {
+            PasswordSafe.instance.set(attr, null)
+        } else {
+            PasswordSafe.instance.set(attr, Credentials("cookie", cookie.trim()))
+        }
+    }
+
+    @JvmStatic
+    fun getMavenRepoCredentials(project: Project): Pair<String, String>? {
+        val creds = PasswordSafe.instance.get(attributes(project, "mavenRepo")) ?: return null
+        val user = creds.userName.orEmpty().trim()
+        val pass = creds.getPasswordAsString().orEmpty()
+        return if (user.isNotEmpty() || pass.isNotEmpty()) user to pass else null
+    }
+
+    @JvmStatic
+    fun setMavenRepoCredentials(project: Project, username: String, password: String) {
+        val attr = attributes(project, "mavenRepo")
+        if (username.isBlank() && password.isBlank()) {
+            PasswordSafe.instance.set(attr, null)
+        } else {
+            PasswordSafe.instance.set(attr, Credentials(username.trim(), password))
+        }
+    }
+
+    private fun attributes(project: Project, slot: String): CredentialAttributes {
+        val scopeKey = "${project.locationHash}.$slot"
+        return CredentialAttributes(generateServiceName(SUBSYSTEM, scopeKey))
+    }
+}

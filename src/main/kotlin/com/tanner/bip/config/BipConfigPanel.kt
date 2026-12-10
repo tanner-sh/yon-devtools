@@ -1,0 +1,375 @@
+package com.tanner.bip.config
+
+import com.google.gson.JsonParser
+import com.intellij.openapi.Disposable
+import com.intellij.openapi.options.ConfigurationException
+import com.intellij.openapi.project.Project
+import com.intellij.openapi.ui.MessageType
+import com.intellij.ui.DocumentAdapter
+import com.intellij.ui.components.JBLabel
+import com.intellij.ui.components.JBPasswordField
+import com.intellij.ui.components.JBTextField
+import com.intellij.ui.dsl.builder.AlignX
+import com.intellij.ui.dsl.builder.panel
+import com.intellij.util.ui.JBUI
+import com.intellij.util.ui.UIUtil
+import com.tanner.bip.client.BipEndpointResolver
+import com.tanner.bip.client.BipHttpClient
+import com.tanner.bip.client.BipNetworkUtil
+import com.tanner.ui.UapBackgroundTasks
+import com.tanner.ui.UapNotifications
+import com.tanner.ui.UapUiComponents
+import javax.swing.JButton
+import javax.swing.JComponent
+import javax.swing.JPanel
+import javax.swing.event.DocumentEvent
+import javax.swing.text.JTextComponent
+
+class BipConfigPanel(private val project: Project) : Disposable {
+
+    val workbenchUrlField = JBTextField().apply {
+        emptyText.text = "例如：https://bip-daily.yonyoucloud.com"
+    }
+    val ymsCloudUrlField = JBTextField().apply {
+        emptyText.text = "选填，留空则默认与工作台地址一致"
+    }
+    val yprUrlField = JBTextField().apply {
+        emptyText.text = "选填，留空则默认与 YMSCloud 地址一致"
+    }
+    val envCodeField = JBTextField().apply {
+        emptyText.text = "默认 dev（如 dev / test / pre / online）"
+    }
+    val accessKeyField = JBTextField().apply {
+        emptyText.text = "平台 AccessKey"
+    }
+    val accessSecretField = JBPasswordField().apply {
+        emptyText.text = "平台 AccessSecret（加密存储于系统钥匙串）"
+    }
+
+    val ymsHomeBrowseField = UapUiComponents.createDirectoryBrowseField(
+        project = project,
+        chooserTitle = "选择本地 YMS Home 目录",
+        emptyText = "选填，留空默认使用 <当前项目>/yms-home",
+        fallbackPathSupplier = { project.basePath }
+    )
+    val ymsVersionField = JBTextField().apply {
+        emptyText.text = "选填，留空跟随工程 pom.xml（如 25.7.0-RELEASE）"
+    }
+    val ymsPluginVersionField = JBTextField().apply {
+        emptyText.text = "无本地微服务工程时使用（默认 8.3.1-SNAPSHOT）"
+    }
+    val bindAddressField = JBTextField().apply {
+        val detected = BipNetworkUtil.resolveLocalBindIpv4()
+        emptyText.text = "选填，留空自动探测本机局域网/VPN 网卡（当前探测：$detected）"
+    }
+    val bindPatternField = JBTextField().apply {
+        emptyText.text = "选填，网卡 IP 正则过滤（如 ^10\\.20\\.）"
+    }
+    val serverPortField = JBTextField().apply {
+        emptyText.text = "默认 62871"
+    }
+    val externalRdbgaField = JBTextField().apply {
+        emptyText.text = "选填，多机联调附加项（如 modA,/modA@10.1.2.3:62871）"
+    }
+
+    val mavenRepoDomainField = JBTextField().apply {
+        emptyText.text = BipProjectSettings.DEFAULT_MAVEN_REPO_DOMAIN
+    }
+    val mavenRepoUserField = JBTextField().apply {
+        emptyText.text = "选填，私服需要认证时填写用户名"
+    }
+    val mavenRepoPassField = JBPasswordField().apply {
+        emptyText.text = "选填，私服密码（加密存储）"
+    }
+    val npmRegistryField = JBTextField().apply {
+        emptyText.text = BipProjectSettings.DEFAULT_NPM_REGISTRY_URL
+    }
+    val chromePathBrowseField = UapUiComponents.createFileBrowseField(
+        project = project,
+        chooserTitle = "选择 Google Chrome 可执行文件",
+        emptyText = "选填，留空自动探测系统安装的 Google Chrome"
+    )
+    val yprCtlVersionField = JBTextField().apply {
+        emptyText.text = BipProjectSettings.DEFAULT_YPR_CTL_VERSION
+    }
+    val yprCtlCustomJarField = UapUiComponents.createFileBrowseField(
+        project = project,
+        chooserTitle = "选择本地离线 iuap-ypr-ctl.jar",
+        emptyText = "选填，留空自动从项目 Maven 私服按需拉取 iuap-ypr-ctl-v2",
+        allowedExtensions = setOf("jar")
+    )
+    val manualCookieField = JBPasswordField().apply {
+        emptyText.text = "选填，默认从联调 Chrome 自动提取 yht_access_token；也可在此手动覆盖"
+    }
+
+    private val testConnBtn = JButton("测试平台连接")
+    private val statusLabel = JBLabel("所有凭证通过 IDEA PasswordSafe 存储，不污染系统环境变量或全局 Maven/npm 配置").apply {
+        foreground = UIUtil.getContextHelpForeground()
+        font = JBUI.Fonts.smallFont()
+    }
+
+    val component: JPanel
+
+    @Volatile
+    private var disposed = false
+    private var suppressModifyTracking = false
+    private var dirty = false
+
+    init {
+        component = panel {
+            group("平台地址与 AK/SK 鉴权") {
+                row("工作台地址：") {
+                    cell(workbenchUrlField).align(AlignX.FILL).resizableColumn()
+                }
+                row("YMSCloud 地址：") {
+                    cell(ymsCloudUrlField).align(AlignX.FILL).resizableColumn()
+                }
+                row("环境编码 (env)：") {
+                    cell(envCodeField).align(AlignX.FILL).resizableColumn()
+                    cell(testConnBtn)
+                }
+                row("AccessKey：") {
+                    cell(accessKeyField).align(AlignX.FILL)
+                }
+                row("AccessSecret：") {
+                    cell(accessSecretField).align(AlignX.FILL)
+                }
+            }
+
+            group("本地 YMS 容器与联调路由") {
+                row("YMS Home 目录：") {
+                    cell(ymsHomeBrowseField).align(AlignX.FILL)
+                }
+                row("本地启动端口：") {
+                    cell(serverPortField).align(AlignX.FILL)
+                    label("YMS 版本：")
+                    cell(ymsVersionField).align(AlignX.FILL)
+                }
+                row("绑定网卡 IP：") {
+                    cell(bindAddressField).align(AlignX.FILL)
+                    label("网卡匹配正则：")
+                    cell(bindPatternField).align(AlignX.FILL)
+                }
+                row("外部联调 RDBGA：") {
+                    cell(externalRdbgaField).align(AlignX.FILL)
+                }
+            }
+
+            collapsibleGroup("制品仓库、联调 Chrome 与制盘高级配置", indent = false) {
+                row("Maven 私服域名：") {
+                    cell(mavenRepoDomainField).align(AlignX.FILL)
+                }
+                row("Maven 私服账号：") {
+                    cell(mavenRepoUserField).align(AlignX.FILL)
+                    label("密码：")
+                    cell(mavenRepoPassField).align(AlignX.FILL)
+                }
+                row("前端 npm 私服源：") {
+                    cell(npmRegistryField).align(AlignX.FILL)
+                }
+                row("YPR 平台地址：") {
+                    cell(yprUrlField).align(AlignX.FILL)
+                }
+                row("制盘工具版本：") {
+                    cell(yprCtlVersionField).align(AlignX.FILL)
+                    label("YMS 插件版本：")
+                    cell(ymsPluginVersionField).align(AlignX.FILL)
+                }
+                row("离线制盘 JAR：") {
+                    cell(yprCtlCustomJarField).align(AlignX.FILL)
+                }
+                row("Chrome 路径：") {
+                    cell(chromePathBrowseField).align(AlignX.FILL)
+                }
+                row("会话 Cookie 兜底：") {
+                    cell(manualCookieField).align(AlignX.FILL)
+                }
+            }
+
+            row {
+                cell(statusLabel)
+            }
+        }
+
+        installListeners()
+        reset()
+    }
+
+    private fun installListeners() {
+        val adapter = object : DocumentAdapter() {
+            override fun textChanged(e: DocumentEvent) {
+                if (!suppressModifyTracking) {
+                    dirty = true
+                }
+            }
+        }
+        allTextComponents().forEach { it.document.addDocumentListener(adapter) }
+
+        testConnBtn.addActionListener {
+            runConnectionTest()
+        }
+    }
+
+    private fun allTextComponents(): List<JTextComponent> = listOf(
+        workbenchUrlField,
+        ymsCloudUrlField,
+        yprUrlField,
+        envCodeField,
+        accessKeyField,
+        accessSecretField,
+        ymsHomeBrowseField.textField,
+        ymsVersionField,
+        ymsPluginVersionField,
+        bindAddressField,
+        bindPatternField,
+        serverPortField,
+        externalRdbgaField,
+        mavenRepoDomainField,
+        mavenRepoUserField,
+        mavenRepoPassField,
+        npmRegistryField,
+        chromePathBrowseField.textField,
+        yprCtlVersionField,
+        yprCtlCustomJarField.textField,
+        manualCookieField
+    )
+
+    private fun runConnectionTest() {
+        val wb = workbenchUrlField.text.trim()
+        val cloud = ymsCloudUrlField.text.trim()
+        val env = envCodeField.text.trim().ifBlank { "dev" }
+        val ak = accessKeyField.text.trim()
+        val sk = String(accessSecretField.password).trim()
+
+        val targetOrigin = BipEndpointResolver.resolveYmsCloudOrigin(wb, cloud)
+        if (targetOrigin.isBlank()) {
+            UapNotifications.showInlineBalloon(workbenchUrlField, "请先填写工作台地址", MessageType.WARNING)
+            return
+        }
+        if (ak.isBlank() || sk.isBlank()) {
+            UapNotifications.showInlineBalloon(accessKeyField, "请填写 AccessKey 与 AccessSecret", MessageType.WARNING)
+            return
+        }
+
+        val testUrl = BipEndpointResolver.buildIpNodeMappingUrl(targetOrigin, env)
+        UapBackgroundTasks.run(
+            project = project,
+            title = "正在校验 YonBIP 旗舰版平台连接与 AK/SK 签名…",
+            isDisposedCheck = { disposed },
+            onUiPrepare = { testConnBtn.isEnabled = false },
+            onUiRestore = { testConnBtn.isEnabled = true },
+            backgroundWork = {
+                val body = BipHttpClient.getWithAkSk(testUrl, ak, sk)
+                val obj = runCatching { JsonParser.parseString(body).asJsonObject }.getOrNull()
+                val code = obj?.get("code")?.asInt
+                val msg = obj?.get("message")?.asString.orEmpty()
+                val count = obj?.getAsJsonObject("data")?.size() ?: 0
+                if (code != null && code != 200) {
+                    throw IllegalStateException("平台返回码 $code: ${msg.ifBlank { body.take(200) }}")
+                }
+                count
+            },
+            onSuccess = { nodeCount ->
+                UapNotifications.showInlineBalloon(
+                    testConnBtn,
+                    "连接与 YYCToken 签名校验成功（环境 $env 共获取到 $nodeCount 个服务节点映射）",
+                    MessageType.INFO
+                )
+            },
+            onFailure = { err ->
+                UapNotifications.showInlineBalloon(
+                    testConnBtn,
+                    "连接失败：${err.message ?: err.javaClass.simpleName}",
+                    MessageType.ERROR
+                )
+            }
+        )
+    }
+
+    fun isModified(): Boolean = dirty
+
+    @Throws(ConfigurationException::class)
+    fun apply() {
+        val portText = serverPortField.text.trim().ifBlank { BipProjectSettings.DEFAULT_SERVER_PORT.toString() }
+        val parsedPort = portText.toIntOrNull()
+        if (parsedPort == null || parsedPort !in 1..65535) {
+            throw ConfigurationException("本地启动端口必须是 1~65535 之间的整数")
+        }
+
+        val settings = BipProjectSettings.getInstance(project).state
+        settings.workbenchUrl = workbenchUrlField.text.trim()
+        settings.ymsCloudUrl = ymsCloudUrlField.text.trim()
+        settings.yprUrl = yprUrlField.text.trim()
+        settings.envCode = envCodeField.text.trim().ifBlank { "dev" }
+        settings.accessKey = accessKeyField.text.trim()
+        settings.ymsHomePath = ymsHomeBrowseField.text.trim()
+        settings.ymsVersion = ymsVersionField.text.trim()
+        settings.ymsModulePluginVersion = ymsPluginVersionField.text.trim().ifBlank { "8.3.1-SNAPSHOT" }
+        settings.serverBindAddress = bindAddressField.text.trim()
+        settings.bindPatternSafeAssign(bindPatternField.text.trim())
+        settings.serverPort = parsedPort
+        settings.externalRdbgaEntries = externalRdbgaField.text.trim()
+        settings.mavenRepoDomain = mavenRepoDomainField.text.trim().ifBlank { BipProjectSettings.DEFAULT_MAVEN_REPO_DOMAIN }
+        settings.npmRegistryUrl = npmRegistryField.text.trim().ifBlank { BipProjectSettings.DEFAULT_NPM_REGISTRY_URL }
+        settings.chromeExecutablePath = chromePathBrowseField.text.trim()
+        settings.yprCtlVersion = yprCtlVersionField.text.trim().ifBlank { BipProjectSettings.DEFAULT_YPR_CTL_VERSION }
+        settings.yprCtlCustomJarPath = yprCtlCustomJarField.text.trim()
+
+        BipCredentialStore.setAccessSecret(project, settings.accessKey, String(accessSecretField.password).trim())
+        BipCredentialStore.setMavenRepoCredentials(
+            project,
+            mavenRepoUserField.text.trim(),
+            String(mavenRepoPassField.password)
+        )
+        BipCredentialStore.setSessionCookie(project, String(manualCookieField.password).trim())
+
+        dirty = false
+    }
+
+    private fun BipProjectSettings.State.bindPatternSafeAssign(pattern: String) {
+        if (pattern.isNotEmpty()) {
+            runCatching { Regex(pattern) }.onFailure {
+                throw ConfigurationException("网卡匹配正则语法无效：${it.message}")
+            }
+        }
+        this.serverBindAddressPattern = pattern
+    }
+
+    fun reset() {
+        suppressModifyTracking = true
+        try {
+            val s = BipProjectSettings.getInstance(project).state
+            workbenchUrlField.text = s.workbenchUrl
+            ymsCloudUrlField.text = s.ymsCloudUrl
+            yprUrlField.text = s.yprUrl
+            envCodeField.text = s.envCode.ifBlank { "dev" }
+            accessKeyField.text = s.accessKey
+            accessSecretField.text = BipCredentialStore.getAccessSecret(project)
+            ymsHomeBrowseField.text = s.ymsHomePath
+            ymsVersionField.text = s.ymsVersion
+            ymsPluginVersionField.text = s.ymsModulePluginVersion.ifBlank { "8.3.1-SNAPSHOT" }
+            bindAddressField.text = s.serverBindAddress
+            bindPatternField.text = s.serverBindAddressPattern
+            serverPortField.text = s.serverPort.toString()
+            externalRdbgaField.text = s.externalRdbgaEntries
+            mavenRepoDomainField.text = s.mavenRepoDomain.ifBlank { BipProjectSettings.DEFAULT_MAVEN_REPO_DOMAIN }
+            val repoCreds = BipCredentialStore.getMavenRepoCredentials(project)
+            mavenRepoUserField.text = repoCreds?.first.orEmpty()
+            mavenRepoPassField.text = repoCreds?.second.orEmpty()
+            npmRegistryField.text = s.npmRegistryUrl.ifBlank { BipProjectSettings.DEFAULT_NPM_REGISTRY_URL }
+            chromePathBrowseField.text = s.chromeExecutablePath
+            yprCtlVersionField.text = s.yprCtlVersion.ifBlank { BipProjectSettings.DEFAULT_YPR_CTL_VERSION }
+            yprCtlCustomJarField.text = s.yprCtlCustomJarPath
+            manualCookieField.text = BipCredentialStore.getSessionCookie(project)
+            dirty = false
+        } finally {
+            suppressModifyTracking = false
+        }
+    }
+
+    fun preferredFocusedComponent(): JComponent = workbenchUrlField
+
+    override fun dispose() {
+        disposed = true
+    }
+}

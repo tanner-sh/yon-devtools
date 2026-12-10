@@ -43,4 +43,42 @@ object UapUiComponents {
         }
         return field
     }
+
+    @JvmStatic
+    @JvmOverloads
+    fun createFileBrowseField(
+        project: Project?,
+        chooserTitle: String,
+        emptyText: String? = null,
+        allowedExtensions: Set<String> = emptySet(),
+        fallbackPathSupplier: (() -> String?)? = null
+    ): TextFieldWithBrowseButton {
+        val field = TextFieldWithBrowseButton()
+        if (!emptyText.isNullOrBlank()) {
+            (field.textField as? JBTextField)?.emptyText?.text = emptyText
+        }
+        field.addActionListener {
+            val currentPath = field.text.trim().ifBlank {
+                fallbackPathSupplier?.invoke().orEmpty().ifBlank {
+                    project?.basePath.orEmpty()
+                }
+            }
+            val normalizedExts = allowedExtensions.map { it.lowercase() }.toSet()
+            val descriptor = FileChooserDescriptorFactory.createSingleFileNoJarsDescriptor()
+                .withTitle(chooserTitle)
+                .withFileFilter { vf ->
+                    normalizedExts.isEmpty() || vf.extension?.lowercase() in normalizedExts
+                }
+            val initialVf = if (currentPath.isNotBlank()) {
+                LocalFileSystem.getInstance().findFileByIoFile(File(currentPath))
+            } else {
+                null
+            }
+            val selected = FileChooser.chooseFile(descriptor, project, initialVf)
+            if (selected != null) {
+                field.text = FileUtil.toSystemDependentName(selected.path)
+            }
+        }
+        return field
+    }
 }

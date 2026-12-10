@@ -109,6 +109,20 @@
                 id="dev.application.client.create"
                 text="创建客户端配置 (Client)"/>
 
+        <action class="com.tanner.bip.config.action.BipConfigAction"
+                description="配置当前项目的 YonBIP 旗舰版工作台、AK/SK、YMS Home 与联调参数"
+                icon="AllIcons.General.Settings"
+                id="dev.bip.config"
+                text="旗舰版环境配置…"/>
+
+        <group description="YonBIP 旗舰版开发辅助与联调工具"
+               icon="/img/logo.svg"
+               id="dev.bip.group"
+               popup="true"
+               text="YonBIP 旗舰版">
+            <reference id="dev.bip.config"/>
+        </group>
+
         <group class="com.tanner.debug.action.AppGroupAction"
                description="生成 UAP 调试运行配置"
                icon="AllIcons.Actions.StartDebugger"
@@ -134,6 +148,8 @@
             <separator/>
             <reference id="dev.patcher.export"/>
             <reference id="dev.debug"/>
+            <separator/>
+            <reference id="dev.bip.group"/>
         </group>
 
         <group description="UAP 开发工具与环境配置"
@@ -153,6 +169,8 @@
             <separator/>
             <reference id="dev.actionsearch"/>
             <reference id="dev.langsearch"/>
+            <separator/>
+            <reference id="dev.bip.group"/>
         </group>
     </actions>
 
@@ -183,6 +201,11 @@
                 parentId="tools"
                 displayName="UAP Dev"
                 instance="com.tanner.devconfig.UapDevConfigurable"/>
+        <projectConfigurable
+                id="com.tanner.bip.config.configurable"
+                parentId="com.tanner.devconfig.configurable"
+                displayName="YonBIP 旗舰版"
+                instance="com.tanner.bip.config.BipDevConfigurable"/>
         <searchEverywhereContributor
                 implementation="com.tanner.actionsearch.UapActionSearchEverywhereContributor$Factory"/>
         <toolWindow
@@ -192,6 +215,7 @@
                 icon="/img/log.svg"/>
         <moduleType id="NCCMODULE" implementationClass="com.tanner.module.UapModuleType"/>
         <projectService serviceImplementation="com.tanner.base.UapProjectEnvironment"/>
+        <projectService serviceImplementation="com.tanner.bip.config.BipProjectSettings"/>
         <notificationGroup id="Task Notification Group" displayType="BALLOON"/>
     </extensions>
 

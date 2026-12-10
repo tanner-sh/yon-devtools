@@ -19,6 +19,7 @@ object UapNotifications {
 
     const val GROUP_ID: String = "Task Notification Group"
     const val SETTINGS_DISPLAY_NAME: String = "UAP Dev"
+    const val BIP_SETTINGS_DISPLAY_NAME: String = "YonBIP 旗舰版"
 
     @JvmStatic
     fun info(project: Project?, title: String, content: String) {
@@ -64,6 +65,25 @@ object UapNotifications {
                 notification.addAction(
                     NotificationAction.createSimpleExpiring("打开 UAP 配置…") {
                         ShowSettingsUtil.getInstance().showSettingsDialog(project, SETTINGS_DISPLAY_NAME)
+                    }
+                )
+            }
+            notification.notify(project)
+        }
+    }
+
+    @JvmStatic
+    fun notifyMissingBipConfig(
+        project: Project?,
+        message: String = "请先在「Tools -> UAP Dev -> YonBIP 旗舰版」中配置工作台地址与 AK/SK"
+    ) {
+        runOnEdt {
+            val group = NotificationGroupManager.getInstance().getNotificationGroup(GROUP_ID) ?: return@runOnEdt
+            val notification = group.createNotification("未完成 YonBIP 旗舰版配置", message, NotificationType.WARNING)
+            if (project != null && !project.isDisposed) {
+                notification.addAction(
+                    NotificationAction.createSimpleExpiring("打开旗舰版配置…") {
+                        ShowSettingsUtil.getInstance().showSettingsDialog(project, BIP_SETTINGS_DISPLAY_NAME)
                     }
                 )
             }
