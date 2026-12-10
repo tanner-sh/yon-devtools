@@ -1,50 +1,18 @@
-package com.tanner.actionsearch.entity;
+package com.tanner.actionsearch.entity
 
-public class Action {
+class Action(
+    var name: String?,
+    var label: String?,
+    var clazz: String?
+) {
 
-    private String name;
-    private String label;
-    private String clazz;
+    constructor() : this(null, null, null)
 
-    public Action() {
-    }
-
-    public Action(String name, String label, String clazz) {
-        this.name = name;
-        this.label = label;
-        this.clazz = clazz;
-    }
-
-    public String getName() {
-        return name;
-    }
-
-    public void setName(String name) {
-        this.name = name;
-    }
-
-    public String getLabel() {
-        return label;
-    }
-
-    public void setLabel(String label) {
-        this.label = label;
-    }
-
-    public String getClazz() {
-        return clazz;
-    }
-
-    public void setClazz(String clazz) {
-        this.clazz = clazz;
-    }
-
-    @Override
-    public String toString() {
+    override fun toString(): String {
         return "Action{" +
                 "name='" + name + '\'' +
                 ", label='" + label + '\'' +
                 ", clazz='" + clazz + '\'' +
-                '}';
+                '}'
     }
 }

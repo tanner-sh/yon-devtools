@@ -1,349 +1,360 @@
-package com.tanner.logwatcher;
+package com.tanner.logwatcher
 
-import com.intellij.execution.ui.ConsoleView;
-import com.intellij.execution.ui.ConsoleViewContentType;
-import com.intellij.openapi.Disposable;
-import com.intellij.openapi.application.Application;
-import com.intellij.openapi.application.ApplicationManager;
-import com.intellij.util.concurrency.AppExecutorUtil;
+import com.intellij.execution.ui.ConsoleView
+import com.intellij.execution.ui.ConsoleViewContentType
+import com.intellij.openapi.Disposable
+import com.intellij.openapi.application.Application
+import com.intellij.openapi.application.ApplicationManager
+import com.intellij.util.concurrency.AppExecutorUtil
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.IOException
+import java.nio.ByteBuffer
+import java.nio.channels.FileChannel
+import java.nio.charset.Charset
+import java.nio.charset.StandardCharsets
+import java.nio.file.Files
+import java.nio.file.NoSuchFileException
+import java.nio.file.Path
+import java.nio.file.StandardOpenOption
+import java.util.ArrayDeque
+import java.util.Queue
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ScheduledExecutorService
+import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.TimeUnit
+import java.util.function.Predicate
 
-import java.io.ByteArrayOutputStream;
-import java.io.File;
-import java.io.IOException;
-import java.nio.ByteBuffer;
-import java.nio.channels.FileChannel;
-import java.nio.charset.Charset;
-import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
-import java.nio.file.NoSuchFileException;
-import java.nio.file.Path;
-import java.nio.file.StandardOpenOption;
-import java.util.ArrayDeque;
-import java.util.Map;
-import java.util.Queue;
-import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.ScheduledExecutorService;
-import java.util.concurrent.ScheduledFuture;
-import java.util.concurrent.TimeUnit;
-import java.util.function.Predicate;
-import java.util.stream.Stream;
+class LogWatcherService : Disposable {
 
-public class LogWatcherService implements Disposable {
+    @Volatile
+    private var disposed = false
 
-    static final int MAX_PENDING_LINES = 5000;
-    public static final Charset NC_LOG_CHARSET = Charset.forName("GB2312");
-    public static final Charset YMS_LOG_CHARSET = StandardCharsets.UTF_8;
-    public static final Predicate<File> NC_LOG_FILE_FILTER = file -> "nc-log.log".equals(file.getName());
-    public static final Predicate<File> YMS_LOG_FILE_FILTER = file -> file.getName().endsWith(".log");
+    @Volatile
+    var isPaused: Boolean = false
 
-    private volatile boolean disposed;
-    private volatile boolean paused;
-    private volatile long watchVersion;
-    private volatile ConsoleView consoleView;
-    private volatile Charset activeCharset = NC_LOG_CHARSET;
+    @Volatile
+    private var watchVersion: Long = 0
 
-    private final Map<Path, WatchedFileState> watchedFiles = new ConcurrentHashMap<>();
-    private final Object outputLock = new Object();
-    private final ArrayDeque<String> pendingOutput = new ArrayDeque<>();
-    private long droppedLines;
+    @Volatile
+    private var consoleView: ConsoleView? = null
 
-    private final ScheduledExecutorService scanner =
-            AppExecutorUtil.createBoundedScheduledExecutorService("YonLogWatcherScanner", 1);
-    private ScheduledFuture<?> scanTask;
-    private final ScheduledFuture<?> outputTask =
-            AppExecutorUtil.getAppScheduledExecutorService().scheduleWithFixedDelay(
-                    this::flushPendingOutput, 100, 100, TimeUnit.MILLISECONDS);
+    @Volatile
+    private var activeCharset: Charset = NC_LOG_CHARSET
 
-    public void setConsoleView(ConsoleView consoleView) {
-        this.consoleView = consoleView;
+    private val watchedFiles: MutableMap<Path, WatchedFileState> = ConcurrentHashMap()
+    private val outputLock = Any()
+    private val pendingOutput = ArrayDeque<String>()
+    private var droppedLines: Long = 0
+
+    private val scanner: ScheduledExecutorService =
+        AppExecutorUtil.createBoundedScheduledExecutorService("YonLogWatcherScanner", 1)
+    private var scanTask: ScheduledFuture<*>? = null
+    private val outputTask: ScheduledFuture<*> =
+        AppExecutorUtil.getAppScheduledExecutorService().scheduleWithFixedDelay(
+            { flushPendingOutput() }, 100, 100, TimeUnit.MILLISECONDS
+        )
+
+    fun setConsoleView(consoleView: ConsoleView?) {
+        this.consoleView = consoleView
     }
 
-    public synchronized void restartWatching(Path rootDirectory) {
-        restartWatching(rootDirectory, NC_LOG_CHARSET, NC_LOG_FILE_FILTER);
+    @Synchronized
+    fun restartWatching(rootDirectory: Path) {
+        restartWatching(rootDirectory, NC_LOG_CHARSET, NC_LOG_FILE_FILTER)
     }
 
-    public synchronized void restartWatching(
-            Path rootDirectory,
-            Charset charset,
-            Predicate<File> fileFilter
+    @Synchronized
+    fun restartWatching(
+        rootDirectory: Path,
+        charset: Charset?,
+        fileFilter: Predicate<File>?
     ) {
         if (disposed) {
-            return;
+            return
         }
-        Charset targetCharset = charset != null ? charset : NC_LOG_CHARSET;
-        Predicate<File> targetFilter = fileFilter != null ? fileFilter : NC_LOG_FILE_FILTER;
-        this.activeCharset = targetCharset;
-        Path normalizedRoot = rootDirectory.toAbsolutePath().normalize();
-        long version = ++watchVersion;
-        scanner.execute(() -> {
+        val targetCharset = charset ?: NC_LOG_CHARSET
+        val targetFilter = fileFilter ?: NC_LOG_FILE_FILTER
+        this.activeCharset = targetCharset
+        val normalizedRoot = rootDirectory.toAbsolutePath().normalize()
+        val version = ++watchVersion
+        scanner.execute {
             if (!isCurrentWatch(version)) {
-                return;
+                return@execute
             }
-            resetWatcher();
-            scanAndPollLogFiles(normalizedRoot, targetCharset, targetFilter, true, version);
+            resetWatcher()
+            scanAndPollLogFiles(normalizedRoot, targetCharset, targetFilter, true, version)
             if (isCurrentWatch(version)) {
                 scanTask = scanner.scheduleWithFixedDelay(
-                        () -> scanAndPollLogFiles(normalizedRoot, targetCharset, targetFilter, false, version),
-                        500, 500, TimeUnit.MILLISECONDS);
-                String status = Files.isDirectory(normalizedRoot)
-                        ? "Log watcher started for directory: " : "Waiting for log directory: ";
-                appendLog(status + normalizedRoot);
+                    { scanAndPollLogFiles(normalizedRoot, targetCharset, targetFilter, false, version) },
+                    500, 500, TimeUnit.MILLISECONDS
+                )
+                val status = if (Files.isDirectory(normalizedRoot))
+                    "Log watcher started for directory: " else "Waiting for log directory: "
+                appendLog(status + normalizedRoot)
             }
-        });
+        }
     }
 
-    private boolean isCurrentWatch(long version) {
-        return !disposed && watchVersion == version;
+    private fun isCurrentWatch(version: Long): Boolean {
+        return !disposed && watchVersion == version
     }
 
-    private void scanAndPollLogFiles(
-            Path rootDirectory,
-            Charset targetCharset,
-            Predicate<File> targetFilter,
-            boolean startAtEnd,
-            long version
+    private fun scanAndPollLogFiles(
+        rootDirectory: Path,
+        targetCharset: Charset,
+        targetFilter: Predicate<File>,
+        startAtEnd: Boolean,
+        version: Long
     ) {
         if (!isCurrentWatch(version) || !Files.isDirectory(rootDirectory)) {
-            return;
+            return
         }
-        try (Stream<Path> stream = Files.walk(rootDirectory)) {
-            stream.filter(Files::isRegularFile)
-                    .filter(path -> path.getFileName().toString().endsWith(".log"))
-                    .filter(path -> targetFilter.test(path.toFile()))
-                    .forEach(path -> registerLogFileIfAbsent(rootDirectory, path, startAtEnd, version));
-        } catch (Exception e) {
-            if (isCurrentWatch(version)) {
-                appendLog("Failed to scan log directory: " + e.getMessage());
-            }
-        }
-
-        for (WatchedFileState state : watchedFiles.values()) {
-            if (!isCurrentWatch(version)) {
-                return;
-            }
-            pollLogFile(state, targetCharset, version);
-        }
-    }
-
-    private void registerLogFileIfAbsent(
-            Path rootDirectory,
-            Path file,
-            boolean startAtEnd,
-            long version
-    ) {
-        Path filePath = file.toAbsolutePath().normalize();
-        if (!isCurrentWatch(version) || watchedFiles.containsKey(filePath)) {
-            return;
-        }
-        String displayName;
         try {
-            displayName = rootDirectory.relativize(filePath).toString();
-        } catch (IllegalArgumentException ignored) {
-            displayName = filePath.getFileName().toString();
-        }
-        long initialOffset = 0L;
-        if (startAtEnd) {
-            try {
-                initialOffset = Files.size(filePath);
-            } catch (IOException ignored) {
-                initialOffset = 0L;
+            Files.walk(rootDirectory).use { stream ->
+                stream.filter { Files.isRegularFile(it) }
+                    .filter { it.fileName.toString().endsWith(".log") }
+                    .filter { targetFilter.test(it.toFile()) }
+                    .forEach { registerLogFileIfAbsent(rootDirectory, it, startAtEnd, version) }
+            }
+        } catch (e: Exception) {
+            if (isCurrentWatch(version)) {
+                appendLog("Failed to scan log directory: " + e.message)
             }
         }
-        WatchedFileState state = new WatchedFileState(filePath, displayName, initialOffset);
-        if (watchedFiles.putIfAbsent(filePath, state) == null) {
-            appendLog("Watching log file: " + filePath);
+
+        for (state in watchedFiles.values) {
+            if (!isCurrentWatch(version)) {
+                return
+            }
+            pollLogFile(state, targetCharset, version)
         }
     }
 
-    private void pollLogFile(WatchedFileState state, Charset targetCharset, long version) {
-        if (!Files.isRegularFile(state.filePath)) {
-            return;
+    private fun registerLogFileIfAbsent(
+        rootDirectory: Path,
+        file: Path,
+        startAtEnd: Boolean,
+        version: Long
+    ) {
+        val filePath = file.toAbsolutePath().normalize()
+        if (!isCurrentWatch(version) || watchedFiles.containsKey(filePath)) {
+            return
         }
-        try (FileChannel channel = FileChannel.open(state.filePath, StandardOpenOption.READ)) {
-            long size = channel.size();
-            if (size < state.offset) {
-                state.offset = 0L;
-                state.pendingLineBytes.reset();
+        val displayName = try {
+            rootDirectory.relativize(filePath).toString()
+        } catch (ignored: IllegalArgumentException) {
+            filePath.fileName.toString()
+        }
+        var initialOffset = 0L
+        if (startAtEnd) {
+            initialOffset = try {
+                Files.size(filePath)
+            } catch (ignored: IOException) {
+                0L
             }
-            if (size == state.offset) {
-                return;
-            }
-            channel.position(state.offset);
-            ByteBuffer buffer = ByteBuffer.allocate(8192);
-            while (isCurrentWatch(version)) {
-                buffer.clear();
-                int read = channel.read(buffer);
-                if (read <= 0) {
-                    break;
+        }
+        val state = WatchedFileState(filePath, displayName, initialOffset)
+        if (watchedFiles.putIfAbsent(filePath, state) == null) {
+            appendLog("Watching log file: $filePath")
+        }
+    }
+
+    private fun pollLogFile(state: WatchedFileState, targetCharset: Charset, version: Long) {
+        if (!Files.isRegularFile(state.filePath)) {
+            return
+        }
+        try {
+            FileChannel.open(state.filePath, StandardOpenOption.READ).use { channel ->
+                val size = channel.size()
+                if (size < state.offset) {
+                    state.offset = 0L
+                    state.pendingLineBytes.reset()
                 }
-                state.offset += read;
-                buffer.flip();
-                while (buffer.hasRemaining()) {
-                    byte b = buffer.get();
-                    if (b == '\n') {
-                        emitLine(state, targetCharset, version);
-                    } else {
-                        state.pendingLineBytes.write(b);
+                if (size == state.offset) {
+                    return
+                }
+                channel.position(state.offset)
+                val buffer = ByteBuffer.allocate(8192)
+                while (isCurrentWatch(version)) {
+                    buffer.clear()
+                    val read = channel.read(buffer)
+                    if (read <= 0) {
+                        break
+                    }
+                    state.offset += read.toLong()
+                    buffer.flip()
+                    while (buffer.hasRemaining()) {
+                        val b = buffer.get()
+                        if (b == '\n'.code.toByte()) {
+                            emitLine(state, targetCharset, version)
+                        } else {
+                            state.pendingLineBytes.write(b.toInt())
+                        }
                     }
                 }
             }
-        } catch (NoSuchFileException ignored) {
+        } catch (ignored: NoSuchFileException) {
             // Rotated or deleted mid-poll; keep watching in case it reappears.
-        } catch (IOException e) {
+        } catch (e: IOException) {
             if (isCurrentWatch(version)) {
-                appendLog("[" + state.displayName + "] " + e.getMessage());
+                appendLog("[" + state.displayName + "] " + e.message)
             }
         }
     }
 
-    private void emitLine(WatchedFileState state, Charset targetCharset, long version) {
-        byte[] raw = state.pendingLineBytes.toByteArray();
-        state.pendingLineBytes.reset();
-        int len = raw.length;
-        if (len > 0 && raw[len - 1] == '\r') {
-            len--;
+    private fun emitLine(state: WatchedFileState, targetCharset: Charset, version: Long) {
+        val raw = state.pendingLineBytes.toByteArray()
+        state.pendingLineBytes.reset()
+        var len = raw.size
+        if (len > 0 && raw[len - 1] == '\r'.code.toByte()) {
+            len--
         }
         if (isCurrentWatch(version)) {
-            String line = new String(raw, 0, len, targetCharset);
-            appendLog("[" + state.displayName + "] " + line);
+            val line = String(raw, 0, len, targetCharset)
+            appendLog("[" + state.displayName + "] " + line)
         }
     }
 
-    public synchronized void stopWatching() {
+    @Synchronized
+    fun stopWatching() {
         if (disposed) {
-            return;
+            return
         }
-        long version = ++watchVersion;
-        scanner.execute(() -> {
+        val version = ++watchVersion
+        scanner.execute {
             if (isCurrentWatch(version)) {
-                resetWatcher();
-                appendLog("Log watcher stopped.");
+                resetWatcher()
+                appendLog("Log watcher stopped.")
             }
-        });
-    }
-
-    private void resetWatcher() {
-        if (scanTask != null) {
-            scanTask.cancel(false);
-            scanTask = null;
         }
-        watchedFiles.clear();
     }
 
-    public void appendLog(String message) {
+    private fun resetWatcher() {
+        val task = scanTask
+        if (task != null) {
+            task.cancel(false)
+            scanTask = null
+        }
+        watchedFiles.clear()
+    }
+
+    fun appendLog(message: String?) {
         if (message == null || disposed) {
-            return;
+            return
         }
-        synchronized (outputLock) {
-            if (pendingOutput.size() >= MAX_PENDING_LINES) {
-                pendingOutput.pollFirst();
-                droppedLines++;
+        synchronized(outputLock) {
+            if (pendingOutput.size >= MAX_PENDING_LINES) {
+                pendingOutput.pollFirst()
+                droppedLines++
             }
-            pendingOutput.addLast(message);
+            pendingOutput.addLast(message)
         }
     }
 
-    public void setPaused(boolean paused) {
-        this.paused = paused;
-    }
-
-    public boolean isPaused() {
-        return paused;
-    }
-
-    private void flushPendingOutput() {
-        ConsoleView currentConsole = consoleView;
-        if (currentConsole == null || disposed || paused) {
-            return;
+    private fun flushPendingOutput() {
+        val currentConsole = consoleView
+        if (currentConsole == null || disposed || isPaused) {
+            return
         }
-        String text = drainBufferedBatch(500);
+        val text = drainBufferedBatch(500)
         if (text.isEmpty()) {
-            return;
+            return
         }
-        Application app = ApplicationManager.getApplication();
-        if (app != null) {
-            app.invokeLater(() -> {
-                if (!disposed) {
-                    currentConsole.print(text, ConsoleViewContentType.NORMAL_OUTPUT);
-                }
-            });
+        val app: Application? = ApplicationManager.getApplication()
+        app?.invokeLater {
+            if (!disposed) {
+                currentConsole.print(text, ConsoleViewContentType.NORMAL_OUTPUT)
+            }
         }
     }
 
-    String drainBufferedBatch(int limit) {
-        synchronized (outputLock) {
-            if (pendingOutput.isEmpty() && droppedLines == 0) {
-                return "";
+    fun drainBufferedBatch(limit: Int): String {
+        synchronized(outputLock) {
+            if (pendingOutput.isEmpty() && droppedLines == 0L) {
+                return ""
             }
-            StringBuilder batch = new StringBuilder();
+            val batch = StringBuilder()
             if (droppedLines > 0) {
                 batch.append("[提示] 暂停或高吞吐期间已省略 ")
-                        .append(droppedLines)
-                        .append(" 行旧日志\n");
-                droppedLines = 0;
+                    .append(droppedLines)
+                    .append(" 行旧日志\n")
+                droppedLines = 0
             }
-            batch.append(drainMessages(pendingOutput, limit));
-            return batch.toString();
+            batch.append(drainMessages(pendingOutput, limit))
+            return batch.toString()
         }
     }
 
-    int pendingLineCount() {
-        synchronized (outputLock) {
-            return pendingOutput.size();
+    fun pendingLineCount(): Int {
+        synchronized(outputLock) {
+            return pendingOutput.size
         }
     }
 
-    long droppedLineCount() {
-        synchronized (outputLock) {
-            return droppedLines;
+    fun droppedLineCount(): Long {
+        synchronized(outputLock) {
+            return droppedLines
         }
     }
 
-    static String drainMessages(Queue<String> messages, int limit) {
-        StringBuilder batch = new StringBuilder();
-        int count = 0;
-        String message;
-        while (count < limit && (message = messages.poll()) != null) {
-            batch.append(message).append('\n');
-            count++;
-        }
-        return batch.toString();
+    fun watchedFileCount(): Int {
+        return watchedFiles.size
     }
 
-    int watchedFileCount() {
-        return watchedFiles.size();
+    fun logCharset(): Charset {
+        return activeCharset
     }
 
-    Charset logCharset() {
-        return activeCharset;
-    }
-
-    @Override
-    public synchronized void dispose() {
+    @Synchronized
+    override fun dispose() {
         if (disposed) {
-            return;
+            return
         }
-        disposed = true;
-        outputTask.cancel(false);
-        resetWatcher();
-        scanner.shutdownNow();
-        synchronized (outputLock) {
-            pendingOutput.clear();
-            droppedLines = 0;
+        disposed = true
+        outputTask.cancel(false)
+        resetWatcher()
+        scanner.shutdownNow()
+        synchronized(outputLock) {
+            pendingOutput.clear()
+            droppedLines = 0
         }
-        consoleView = null;
+        consoleView = null
     }
 
-    private static final class WatchedFileState {
-        final Path filePath;
-        final String displayName;
-        long offset;
-        final ByteArrayOutputStream pendingLineBytes = new ByteArrayOutputStream(256);
+    private class WatchedFileState(
+        val filePath: Path,
+        val displayName: String,
+        var offset: Long
+    ) {
+        val pendingLineBytes = ByteArrayOutputStream(256)
+    }
 
-        WatchedFileState(Path filePath, String displayName, long offset) {
-            this.filePath = filePath;
-            this.displayName = displayName;
-            this.offset = offset;
+    companion object {
+        const val MAX_PENDING_LINES = 5000
+
+        @JvmField
+        val NC_LOG_CHARSET: Charset = Charset.forName("GB2312")
+
+        @JvmField
+        val YMS_LOG_CHARSET: Charset = StandardCharsets.UTF_8
+
+        @JvmField
+        val NC_LOG_FILE_FILTER: Predicate<File> = Predicate { file -> "nc-log.log" == file.name }
+
+        @JvmField
+        val YMS_LOG_FILE_FILTER: Predicate<File> = Predicate { file -> file.name.endsWith(".log") }
+
+        @JvmStatic
+        fun drainMessages(messages: Queue<String>, limit: Int): String {
+            val batch = StringBuilder()
+            var count = 0
+            while (count < limit) {
+                val message = messages.poll() ?: break
+                batch.append(message).append('\n')
+                count++
+            }
+            return batch.toString()
         }
     }
 }

@@ -1,148 +1,140 @@
-package com.tanner.actionsearch;
+package com.tanner.actionsearch
 
-import com.intellij.ide.util.gotoByName.ChooseByNameItemProvider;
-import com.intellij.ide.util.gotoByName.ChooseByNameViewModel;
-import com.intellij.openapi.progress.ProgressIndicator;
-import com.intellij.openapi.project.Project;
-import com.intellij.util.Processor;
-import com.tanner.actionsearch.entity.Action;
-import com.tanner.base.UapProjectEnvironment;
-import org.jetbrains.annotations.NotNull;
-import org.jetbrains.annotations.Nullable;
+import com.intellij.ide.util.gotoByName.ChooseByNameItemProvider
+import com.intellij.ide.util.gotoByName.ChooseByNameViewModel
+import com.intellij.openapi.progress.ProgressIndicator
+import com.intellij.openapi.project.Project
+import com.intellij.util.Processor
+import com.intellij.util.containers.ContainerUtil
+import com.tanner.actionsearch.entity.Action
+import com.tanner.base.UapProjectEnvironment
+import java.io.File
+import java.io.IOException
+import java.nio.file.Files
+import java.nio.file.Path
+import java.nio.file.Paths
+import java.util.Collections
 
-import java.io.File;
-import java.io.IOException;
-import java.nio.file.Files;
-import java.nio.file.Path;
-import java.nio.file.Paths;
-import java.util.ArrayList;
-import java.util.List;
-import java.util.Locale;
-import java.util.stream.Stream;
+class MyChooseByNameItemProvider : ChooseByNameItemProvider {
 
-public class MyChooseByNameItemProvider implements ChooseByNameItemProvider {
-
-    private static volatile ActionIndexCache sharedCache;
-
-    @Override
-    public @NotNull List<String> filterNames(
-            @NotNull ChooseByNameViewModel base,
-            String @NotNull [] names,
-            @NotNull String pattern) {
-        return new ArrayList<>();
+    override fun filterNames(
+        base: ChooseByNameViewModel,
+        names: Array<String>,
+        pattern: String
+    ): List<String> {
+        return ArrayList()
     }
 
-    @Override
-    public boolean filterElements(
-            @NotNull ChooseByNameViewModel base,
-            @NotNull String pattern,
-            boolean everywhere,
-            @NotNull ProgressIndicator cancelled,
-            @NotNull Processor<Object> consumer) {
-        String normalizedPattern = pattern.toLowerCase(Locale.ROOT);
-        List<NccActionItem> allItems = loadAllNccActionItems(base.getProject(), cancelled);
-        List<NccActionItem> matched = allItems.stream()
-                .filter(item -> matches(item, normalizedPattern))
-                .toList();
-        cancelled.checkCanceled();
-        return com.intellij.util.containers.ContainerUtil.process(matched, consumer);
+    override fun filterElements(
+        base: ChooseByNameViewModel,
+        pattern: String,
+        everywhere: Boolean,
+        cancelled: ProgressIndicator,
+        consumer: Processor<Any>
+    ): Boolean {
+        val normalizedPattern = pattern.lowercase()
+        val allItems = loadAllNccActionItems(base.project, cancelled)
+        val matched = allItems.filter { item -> matches(item, normalizedPattern) }
+        cancelled.checkCanceled()
+        return ContainerUtil.process(matched, consumer)
     }
 
-    public static boolean matches(NccActionItem item, String normalizedPattern) {
-        if (normalizedPattern.isEmpty()) {
-            return true;
+    companion object {
+
+        @Volatile
+        private var sharedCache: ActionIndexCache? = null
+
+        @JvmStatic
+        fun matches(item: NccActionItem, normalizedPattern: String): Boolean {
+            if (normalizedPattern.isEmpty()) {
+                return true
+            }
+            return containsIgnoreCase(item.name, normalizedPattern) ||
+                    containsIgnoreCase(item.label, normalizedPattern) ||
+                    containsIgnoreCase(item.clazz, normalizedPattern)
         }
-        return containsIgnoreCase(item.getName(), normalizedPattern)
-                || containsIgnoreCase(item.getLabel(), normalizedPattern)
-                || containsIgnoreCase(item.getClazz(), normalizedPattern);
-    }
 
-    private static boolean containsIgnoreCase(String value, String normalizedPattern) {
-        return value != null && value.toLowerCase(Locale.ROOT).contains(normalizedPattern);
-    }
+        private fun containsIgnoreCase(value: String?, normalizedPattern: String): Boolean {
+            return value != null && value.lowercase().contains(normalizedPattern)
+        }
 
-    public static List<NccActionItem> loadAllNccActionItems(
-            Project project, @Nullable ProgressIndicator indicator) {
-        if (project == null || project.isDisposed()) {
-            return List.of();
+        @JvmStatic
+        fun loadAllNccActionItems(project: Project?, indicator: ProgressIndicator?): List<NccActionItem> {
+            if (project == null || project.isDisposed) {
+                return emptyList()
+            }
+            val instance = UapProjectEnvironment.getInstance(project) ?: return emptyList()
+            return loadAllNccActionItemsFromHome(instance.uapHomePath, indicator)
         }
-        UapProjectEnvironment instance = UapProjectEnvironment.getInstance(project);
-        if (instance == null) {
-            return List.of();
-        }
-        return loadAllNccActionItemsFromHome(instance.getUapHomePath(), indicator);
-    }
 
-    public static List<NccActionItem> loadAllNccActionItemsFromHome(
-            String uapHomePath, @Nullable ProgressIndicator indicator) {
-        if (uapHomePath == null || uapHomePath.isBlank()) {
-            return List.of();
-        }
-        Path yyconfigPath = Paths.get(uapHomePath)
+        @JvmStatic
+        fun loadAllNccActionItemsFromHome(uapHomePath: String?, indicator: ProgressIndicator?): List<NccActionItem> {
+            if (uapHomePath == null || uapHomePath.isBlank()) {
+                return emptyList()
+            }
+            val yyconfigPath = Paths.get(uapHomePath)
                 .resolve(Paths.get("hotwebs", "nccloud", "WEB-INF", "extend", "yyconfig", "modules"))
                 .toAbsolutePath()
-                .normalize();
-        if (!Files.isDirectory(yyconfigPath)) {
-            return List.of();
-        }
-
-        List<File> xmlFiles;
-        try (Stream<Path> walk = Files.walk(yyconfigPath)) {
-            xmlFiles = walk.filter(Files::isRegularFile)
-                    .filter(p -> p.getFileName().toString().endsWith(".xml") && p.toString().contains("action"))
-                    .map(Path::toFile)
-                    .toList();
-        } catch (IOException ignored) {
-            return List.of();
-        }
-
-        DirectoryStamp stamp = computeStamp(yyconfigPath, xmlFiles);
-        ActionIndexCache current = sharedCache;
-        if (current != null && current.stamp().equals(stamp)) {
-            return current.items();
-        }
-
-        List<Action> actionList = new ArrayList<>();
-        for (File actionFile : xmlFiles) {
-            if (indicator != null) {
-                indicator.checkCanceled();
+                .normalize()
+            if (!Files.isDirectory(yyconfigPath)) {
+                return emptyList()
             }
-            try {
-                actionList.addAll(ActionXmlParser.parse(actionFile));
-            } catch (Exception ignored) {
+
+            val xmlFiles: List<File> = try {
+                Files.walk(yyconfigPath).use { walk ->
+                    walk.filter { Files.isRegularFile(it) }
+                        .filter { it.fileName.toString().endsWith(".xml") && it.toString().contains("action") }
+                        .map { it.toFile() }
+                        .toList()
+                }
+            } catch (ignored: IOException) {
+                return emptyList()
             }
-        }
-        List<NccActionItem> items = actionList.stream()
-                .map(a -> new NccActionItem(a.getName(), a.getLabel(), a.getClazz()))
-                .toList();
-        sharedCache = new ActionIndexCache(stamp, items);
-        return items;
-    }
 
-    private static DirectoryStamp computeStamp(Path root, List<File> files) {
-        long maxLastModified = 0L;
-        long totalBytes = 0L;
-        long pathHash = 1L;
-        for (File f : files) {
-            long lm = f.lastModified();
-            if (lm > maxLastModified) {
-                maxLastModified = lm;
+            val stamp = computeStamp(yyconfigPath, xmlFiles)
+            val current = sharedCache
+            if (current != null && current.stamp == stamp) {
+                return current.items
             }
-            totalBytes += f.length();
-            pathHash = 31L * pathHash + f.getPath().hashCode();
+
+            val actionList = ArrayList<Action>()
+            for (actionFile in xmlFiles) {
+                indicator?.checkCanceled()
+                try {
+                    actionList.addAll(ActionXmlParser.parse(actionFile))
+                } catch (ignored: Exception) {
+                }
+            }
+            val items: List<NccActionItem> = Collections.unmodifiableList(
+                actionList.map { a -> NccActionItem(a.name, a.label, a.clazz) }
+            )
+            sharedCache = ActionIndexCache(stamp, items)
+            return items
         }
-        return new DirectoryStamp(root.toString(), files.size(), maxLastModified, totalBytes, pathHash);
+
+        private fun computeStamp(root: Path, files: List<File>): DirectoryStamp {
+            var maxLastModified = 0L
+            var totalBytes = 0L
+            var pathHash = 1L
+            for (f in files) {
+                val lm = f.lastModified()
+                if (lm > maxLastModified) {
+                    maxLastModified = lm
+                }
+                totalBytes += f.length()
+                pathHash = 31L * pathHash + f.path.hashCode()
+            }
+            return DirectoryStamp(root.toString(), files.size, maxLastModified, totalBytes, pathHash)
+        }
     }
 
-    private record DirectoryStamp(
-            String rootPath,
-            int fileCount,
-            long maxLastModified,
-            long totalBytes,
-            long pathHash
-    ) {
-    }
+    private data class DirectoryStamp(
+        val rootPath: String,
+        val fileCount: Int,
+        val maxLastModified: Long,
+        val totalBytes: Long,
+        val pathHash: Long
+    )
 
-    private record ActionIndexCache(DirectoryStamp stamp, List<NccActionItem> items) {
-    }
+    private data class ActionIndexCache(val stamp: DirectoryStamp, val items: List<NccActionItem>)
 }

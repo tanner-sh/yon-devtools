@@ -1,30 +1,12 @@
-package com.tanner.actionsearch.entity;
+package com.tanner.actionsearch.entity
 
-import java.util.List;
+class Actions(var actions: List<Action>?) {
 
-public class Actions {
+    constructor() : this(null)
 
-    private List<Action> actions;
-
-    public Actions() {
-    }
-
-    public Actions(List<Action> actions) {
-        this.actions = actions;
-    }
-
-    public List<Action> getActions() {
-        return actions;
-    }
-
-    public void setActions(List<Action> actions) {
-        this.actions = actions;
-    }
-
-    @Override
-    public String toString() {
+    override fun toString(): String {
         return "Actions{" +
                 "actions=" + actions +
-                '}';
+                '}'
     }
 }

@@ -1,47 +1,38 @@
-package com.tanner.actionsearch;
+package com.tanner.actionsearch
 
-import com.tanner.actionsearch.entity.Action;
-import com.tanner.base.XmlUtil;
-import org.w3c.dom.Element;
-import org.w3c.dom.Node;
-import org.w3c.dom.NodeList;
+import com.tanner.actionsearch.entity.Action
+import com.tanner.base.XmlUtil
+import org.w3c.dom.Element
+import java.io.File
 
-import java.io.File;
-import java.util.ArrayList;
-import java.util.List;
+object ActionXmlParser {
 
-public final class ActionXmlParser {
-
-    private ActionXmlParser() {
-    }
-
-    public static List<Action> parse(File file) throws Exception {
-        NodeList nodes = XmlUtil.parse(file).getElementsByTagName("action");
-        List<Action> actions = new ArrayList<>(nodes.getLength());
-        for (int index = 0; index < nodes.getLength(); index++) {
-            Node node = nodes.item(index);
-            if (!(node instanceof Element element)) {
-                continue;
-            }
-            String name = value(element, "name");
-            String label = value(element, "label");
-            String clazz = value(element, "class");
+    @JvmStatic
+    @Throws(Exception::class)
+    fun parse(file: File): List<Action> {
+        val nodes = XmlUtil.parse(file).getElementsByTagName("action")
+        val actions = ArrayList<Action>(nodes.length)
+        for (index in 0 until nodes.length) {
+            val element = nodes.item(index) as? Element ?: continue
+            val name = value(element, "name")
+            val label = value(element, "label")
+            var clazz = value(element, "class")
             if (clazz.isBlank()) {
-                clazz = value(element, "clazz");
+                clazz = value(element, "clazz")
             }
-            actions.add(new Action(name, label, clazz));
+            actions.add(Action(name, label, clazz))
         }
-        return actions;
+        return actions
     }
 
-    private static String value(Element element, String name) {
+    private fun value(element: Element, name: String): String {
         if (element.hasAttribute(name)) {
-            return element.getAttribute(name).trim();
+            return element.getAttribute(name).trim { it <= ' ' }
         }
-        NodeList children = element.getElementsByTagName(name);
-        if (children.getLength() == 0) {
-            return "";
+        val children = element.getElementsByTagName(name)
+        if (children.length == 0) {
+            return ""
         }
-        return children.item(0).getTextContent().trim();
+        return children.item(0).textContent.trim { it <= ' ' }
     }
 }

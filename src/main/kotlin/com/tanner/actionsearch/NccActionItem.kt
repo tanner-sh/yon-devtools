@@ -1,90 +1,57 @@
-package com.tanner.actionsearch;
+package com.tanner.actionsearch
 
-import com.intellij.icons.AllIcons;
-import com.intellij.navigation.ItemPresentation;
-import com.intellij.navigation.NavigationItem;
-import com.intellij.openapi.util.NlsSafe;
-import org.jetbrains.annotations.Nullable;
+import com.intellij.icons.AllIcons
+import com.intellij.navigation.ItemPresentation
+import com.intellij.navigation.NavigationItem
+import com.intellij.openapi.util.NlsSafe
+import javax.swing.Icon
 
-import javax.swing.*;
+class NccActionItem(
+    private var name: String?,
+    var label: String?,
+    var clazz: String?
+) : NavigationItem {
 
-public class NccActionItem implements NavigationItem {
-
-    private String name;
-    private String label;
-    private String clazz;
-
-    public NccActionItem(String name, String label, String clazz) {
-        this.name = name;
-        this.label = label;
-        this.clazz = clazz;
+    override fun getName(): String? {
+        return name
     }
 
-    public String getName() {
-        return name;
+    fun setName(name: String?) {
+        this.name = name
     }
 
-    public void setName(String name) {
-        this.name = name;
-    }
-
-    public String getLabel() {
-        return label;
-    }
-
-    public void setLabel(String label) {
-        this.label = label;
-    }
-
-    public String getClazz() {
-        return clazz;
-    }
-
-    public void setClazz(String clazz) {
-        this.clazz = clazz;
-    }
-
-    @Override
-    public @Nullable ItemPresentation getPresentation() {
-        return new ItemPresentation() {
-            @Override
-            public @NlsSafe @Nullable String getPresentableText() {
-                return (label == null || label.isBlank() ? name : label) + " [" + name + "]";
+    override fun getPresentation(): ItemPresentation? {
+        return object : ItemPresentation {
+            override fun getPresentableText(): @NlsSafe String? {
+                return (if (label.isNullOrBlank()) name else label) + " [" + name + "]"
             }
 
-            @Override
-            public @NlsSafe @Nullable String getLocationString() {
-                return clazz;
+            override fun getLocationString(): @NlsSafe String? {
+                return clazz
             }
 
-            @Override
-            public @Nullable Icon getIcon(boolean unused) {
-                return AllIcons.Nodes.Class;
+            override fun getIcon(unused: Boolean): Icon? {
+                return AllIcons.Nodes.Class
             }
-        };
+        }
     }
 
-    @Override
-    public void navigate(boolean requestFocus) {
-
+    override fun navigate(requestFocus: Boolean) {
     }
 
-    @Override
-    public boolean canNavigate() {
-        return false;
+    override fun canNavigate(): Boolean {
+        return false
     }
 
-    @Override
-    public boolean canNavigateToSource() {
-        return false;
+    override fun canNavigateToSource(): Boolean {
+        return false
     }
 
-    @Override
-    public String toString() {
+    override fun toString(): String {
         return "NccActionItem{" +
                 "name='" + name + '\'' +
                 ", label='" + label + '\'' +
                 ", clazz='" + clazz + '\'' +
-                '}';
+                '}'
     }
 }
