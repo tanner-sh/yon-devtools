@@ -5,10 +5,14 @@ import com.intellij.openapi.util.text.StringUtil
 import com.tanner.bip.config.BipCredentialStore
 import com.tanner.bip.config.BipProjectSettings
 import java.nio.charset.StandardCharsets
+import java.nio.file.FileVisitResult
 import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.Paths
+import java.nio.file.SimpleFileVisitor
+import java.nio.file.attribute.BasicFileAttributes
 import kotlin.io.path.exists
+import kotlin.io.path.isDirectory
 import kotlin.io.path.isRegularFile
 
 object BipMavenSettingsService {
@@ -16,29 +20,113 @@ object BipMavenSettingsService {
     const val RELATIVE_SETTINGS_DIR: String = ".yoncode"
     const val SETTINGS_FILE_NAME: String = "settings.xml"
 
+    private val IGNORED_POM_SCAN_DIRS = setOf(
+        ".git",
+        ".idea",
+        ".vscode",
+        ".yoncode",
+        "node_modules",
+        "target",
+        "build",
+        "dist",
+        "yms-home",
+        "web-home",
+        "disks",
+        "disk",
+        "docs",
+        "sql",
+        "yonyoucloud-buildproduct",
+        "NGINX_OSS"
+    )
+
     @JvmStatic
     fun resolveProjectSettingsXmlPath(project: Project): Path {
+        BipIdeaMavenBridge.getProjectUserSettingsFile(project)
+            ?.takeIf { it.isRegularFile() }
+            ?.let { return it }
+
         val basePath = project.basePath ?: "."
         val root = Paths.get(basePath)
-        val yoncodeSettings = root.resolve(RELATIVE_SETTINGS_DIR).resolve(SETTINGS_FILE_NAME)
-        if (yoncodeSettings.isRegularFile()) {
-            return yoncodeSettings
-        }
         val rootSettings = root.resolve(SETTINGS_FILE_NAME)
-        if (rootSettings.isRegularFile()) {
-            return rootSettings
+        val yoncodeSettings = root.resolve(RELATIVE_SETTINGS_DIR).resolve(SETTINGS_FILE_NAME)
+        return when {
+            yoncodeSettings.isRegularFile() -> yoncodeSettings
+            rootSettings.isRegularFile() -> rootSettings
+            else -> yoncodeSettings
         }
-        return yoncodeSettings
+    }
+
+    /**
+     * Scans the workspace (up to [maxDepth]) for top-level Maven aggregator/root `pom.xml` files.
+     * Supports YonBIP multi-directory workspaces where `pom.xml` sits inside `<workspace>/<app>-be/pom.xml`
+     * instead of `<workspace>/pom.xml`. Once a directory containing `pom.xml` is found, its child
+     * submodules are skipped because Maven imports `<modules>` from the parent reactor POM automatically.
+     */
+    @JvmStatic
+    fun discoverRootPomFiles(workspaceRoot: Path, maxDepth: Int = 4): List<Path> {
+        if (!workspaceRoot.exists() || !workspaceRoot.isDirectory()) {
+            return emptyList()
+        }
+        val rootPom = workspaceRoot.resolve("pom.xml")
+        if (rootPom.isRegularFile()) {
+            return listOf(rootPom)
+        }
+        val found = mutableListOf<Path>()
+        Files.walkFileTree(
+            workspaceRoot,
+            emptySet(),
+            maxDepth,
+            object : SimpleFileVisitor<Path>() {
+                override fun preVisitDirectory(dir: Path, attrs: BasicFileAttributes): FileVisitResult {
+                    if (dir != workspaceRoot) {
+                        val name = dir.fileName?.toString().orEmpty()
+                        if (name.startsWith(".") || name in IGNORED_POM_SCAN_DIRS) {
+                            return FileVisitResult.SKIP_SUBTREE
+                        }
+                        val pom = dir.resolve("pom.xml")
+                        if (pom.isRegularFile()) {
+                            found.add(pom)
+                            return FileVisitResult.SKIP_SUBTREE
+                        }
+                    }
+                    return FileVisitResult.CONTINUE
+                }
+            }
+        )
+        return found.sortedBy { it.toString() }
     }
 
     @JvmStatic
+    @JvmOverloads
     fun ensureAndBindProjectMavenSettings(
         project: Project,
         overwriteExisting: Boolean = false
     ): Path {
         val basePath = project.basePath ?: throw IllegalStateException("未找到项目根目录")
+        val root = Paths.get(basePath)
+        val rootSettings = root.resolve(SETTINGS_FILE_NAME)
+        val yoncodeSettings = root.resolve(RELATIVE_SETTINGS_DIR).resolve(SETTINGS_FILE_NAME)
+
+        val chosenPath = if (!overwriteExisting) {
+            val currentlyBound = BipIdeaMavenBridge.getProjectUserSettingsFile(project)?.takeIf { it.isRegularFile() }
+            when {
+                currentlyBound != null && currentlyBound.startsWith(root) -> currentlyBound
+                rootSettings.isRegularFile() && !yoncodeSettings.isRegularFile() -> rootSettings
+                else -> ensureYoncodeSettingsXml(project, overwrite = false)
+            }
+        } else {
+            ensureYoncodeSettingsXml(project, overwrite = true)
+        }
+
+        BipIdeaMavenBridge.bindProjectSettingsAndSync(project, chosenPath, downloadSources = true)
+        return chosenPath
+    }
+
+    @JvmStatic
+    fun ensureYoncodeSettingsXml(project: Project, overwrite: Boolean): Path {
+        val basePath = project.basePath ?: throw IllegalStateException("未找到项目根目录")
         val targetPath = Paths.get(basePath, RELATIVE_SETTINGS_DIR, SETTINGS_FILE_NAME)
-        if (overwriteExisting || !targetPath.exists()) {
+        if (overwrite || !targetPath.exists()) {
             val settings = BipProjectSettings.getInstance(project).state
             val creds = BipCredentialStore.getMavenRepoCredentials(project)
             val xml = renderSettingsXml(
@@ -49,7 +137,6 @@ object BipMavenSettingsService {
             Files.createDirectories(targetPath.parent)
             Files.writeString(targetPath, xml, StandardCharsets.UTF_8)
         }
-        BipIdeaMavenBridge.bindProjectSettingsAndSync(project, targetPath, downloadSources = true)
         return targetPath
     }
 
