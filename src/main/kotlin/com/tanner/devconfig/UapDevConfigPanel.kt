@@ -344,8 +344,8 @@ class UapDevConfigPanel(
                     if (result != null) {
                         suppressModifyTracking = true
                         try {
-                            mustTablePanel.replaceRows(result.mustRows())
-                            selTablePanel.replaceRows(result.selectedRows())
+                            mustTablePanel.replaceRows(result.mustRows)
+                            selTablePanel.replaceRows(result.selectedRows)
                         } finally {
                             suppressModifyTracking = false
                         }

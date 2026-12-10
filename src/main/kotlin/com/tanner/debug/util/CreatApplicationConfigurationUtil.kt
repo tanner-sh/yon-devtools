@@ -1,36 +1,30 @@
-package com.tanner.debug.util;
+package com.tanner.debug.util
 
-import com.intellij.execution.RunManager;
-import com.intellij.execution.RunnerAndConfigurationSettings;
-import com.intellij.execution.application.ApplicationConfiguration;
-import com.intellij.execution.application.ApplicationConfigurationType;
-import com.intellij.execution.configurations.RunConfiguration;
-import com.intellij.openapi.actionSystem.AnActionEvent;
-import com.intellij.openapi.module.LanguageLevelUtil;
-import com.intellij.openapi.module.Module;
-import com.intellij.openapi.project.Project;
-import com.intellij.pom.java.LanguageLevel;
-import com.tanner.base.BaseUtil;
-import com.tanner.base.BusinessException;
-import com.tanner.base.UapProjectEnvironment;
-import com.tanner.prop.entity.ClusterInfo;
-import com.tanner.prop.entity.DomainInfo;
-import com.tanner.prop.entity.IpAndPort;
-import com.tanner.prop.entity.SingleServerInfo;
-import com.intellij.openapi.util.text.StringUtil;
-import com.tanner.prop.xml.PropXml;
+import com.intellij.execution.RunManager
+import com.intellij.execution.ShortenCommandLine
+import com.intellij.execution.application.ApplicationConfiguration
+import com.intellij.execution.application.ApplicationConfigurationType
+import com.intellij.openapi.actionSystem.AnActionEvent
+import com.intellij.openapi.module.LanguageLevelUtil
+import com.intellij.openapi.module.Module
+import com.intellij.openapi.project.Project
+import com.intellij.openapi.util.text.StringUtil
+import com.tanner.base.BaseUtil
+import com.tanner.base.BusinessException
+import com.tanner.base.UapProjectEnvironment
+import com.tanner.prop.entity.ClusterInfo
+import com.tanner.prop.entity.DomainInfo
+import com.tanner.prop.entity.IpAndPort
+import com.tanner.prop.entity.SingleServerInfo
+import com.tanner.prop.xml.PropXml
+import java.io.File
 
-import java.io.File;
-import java.util.Objects;
+object CreatApplicationConfigurationUtil {
 
-import static com.intellij.execution.ShortenCommandLine.CLASSPATH_FILE;
-
-public class CreatApplicationConfigurationUtil {
-
-    public static final int DEFALUT_PORT = 80;
-    public static final String DEFALUT_IP = "127.0.0.1";
-    private static final String serverClass = "ufmiddle.start.tomcat.StartDirectServer";
-    private static final String clientClass = "nc.starter.test.JStarter";
+    const val DEFALUT_PORT: Int = 80
+    const val DEFALUT_IP: String = "127.0.0.1"
+    private const val serverClass = "ufmiddle.start.tomcat.StartDirectServer"
+    private const val clientClass = "nc.starter.test.JStarter"
 
     /**
      * 设置启动application
@@ -38,96 +32,103 @@ public class CreatApplicationConfigurationUtil {
      * @param event      event
      * @param serverFlag serverFlag
      */
-    public static void createApplicationConfiguration(AnActionEvent event, boolean serverFlag)
-            throws BusinessException {
-        String configName = serverFlag ? " - server" : " - client";
-        Project project = BaseUtil.getProject(event);
-        RunManager runManager = RunManager.getInstance(project);
-        //当前选择module
-        Module selectModule = BaseUtil.getModule(event);
-        if (selectModule == null) {
-            throw new BusinessException("请选择模块");
-        }
-        configName = selectModule.getName() + configName;
-        RunnerAndConfigurationSettings existing = runManager.findConfigurationByName(configName);
-        String expectedMainClass = serverFlag ? serverClass : clientClass;
-        if (existing != null && (!(existing.getConfiguration()
-                instanceof ApplicationConfiguration existingApplication)
-                || !expectedMainClass.equals(existingApplication.getMainClassName()))) {
-            throw new BusinessException("已存在同名的非 UAP 运行配置: " + configName);
+    @JvmStatic
+    @Throws(BusinessException::class)
+    fun createApplicationConfiguration(event: AnActionEvent, serverFlag: Boolean) {
+        var configName = if (serverFlag) " - server" else " - client"
+        val project = BaseUtil.getProject(event)
+        val runManager = RunManager.getInstance(project)
+        //当前选择module（BaseUtil.getModule 在未选择模块时抛出 BusinessException("请选择模块")）
+        val selectModule: Module = BaseUtil.getModule(event)
+        configName = selectModule.name + configName
+        val existing = runManager.findConfigurationByName(configName)
+        val expectedMainClass = if (serverFlag) serverClass else clientClass
+        if (existing != null) {
+            val existingApplication = existing.configuration
+            if (existingApplication !is ApplicationConfiguration
+                || expectedMainClass != existingApplication.mainClassName
+            ) {
+                throw BusinessException("已存在同名的非 UAP 运行配置: $configName")
+            }
         }
         // 先完整创建新配置，验证成功后才替换旧配置。
-        RunnerAndConfigurationSettings newSettings = runManager.createConfiguration(configName,
-                ApplicationConfigurationType.class);
-        ApplicationConfiguration conf =
-                (ApplicationConfiguration) newSettings.getConfiguration();
-        setConfiguration(project, selectModule, conf, serverFlag);
+        val newSettings = runManager.createConfiguration(configName, ApplicationConfigurationType::class.java)
+        val conf = newSettings.configuration as ApplicationConfiguration
+        setConfiguration(project, selectModule, conf, serverFlag)
         if (existing != null) {
-            runManager.removeConfiguration(existing);
+            runManager.removeConfiguration(existing)
         }
-        runManager.addConfiguration(newSettings);
-        runManager.setSelectedConfiguration(newSettings);
+        runManager.addConfiguration(newSettings)
+        runManager.selectedConfiguration = newSettings
     }
 
-    private static void setConfiguration(Project project, Module selectModule,
-                                         ApplicationConfiguration conf,
-                                         boolean serverFlag) throws BusinessException {
+    @Throws(BusinessException::class)
+    private fun setConfiguration(
+        project: Project, selectModule: Module,
+        conf: ApplicationConfiguration,
+        serverFlag: Boolean
+    ) {
         //检查并设置nc home
-        UapProjectEnvironment environment = UapProjectEnvironment.getInstance(project);
-        String homePath = environment.getUapHomePath();
-        if (StringUtil.isEmptyOrSpaces(homePath)) {
-            throw new BusinessException("请先设置NC Home");
+        val environment: UapProjectEnvironment = UapProjectEnvironment.getInstance(project)
+            ?: throw BusinessException("请先设置NC Home")
+        val homePath: String? = environment.uapHomePath
+        if (homePath == null || StringUtil.isEmptyOrSpaces(homePath)) {
+            throw BusinessException("请先设置NC Home")
         }
-        PropXml propXml = new PropXml();
-        String filename = new File(homePath).getPath() + "/ierp/bin/prop.xml";
-        File file = new File(filename);
+        val propXml = PropXml()
+        val filename = File(homePath).path + "/ierp/bin/prop.xml"
+        val file = File(filename)
         if (!file.exists()) {
-            throw new BusinessException("file :prop.xml not exists!");
+            throw BusinessException("file :prop.xml not exists!")
         }
-        LanguageLevel languageLevel = LanguageLevelUtil.getEffectiveLanguageLevel(selectModule);
-        int feature = languageLevel.toJavaVersion().feature;
+        val languageLevel = LanguageLevelUtil.getEffectiveLanguageLevel(selectModule)
+        val feature = languageLevel.toJavaVersion().feature
         if (serverFlag) {
-            conf.setMainClassName(serverClass);
-            String exModules = environment.getEx_modules();
-            conf.setVMParameters(getDefalutsServerVMParameters(feature, exModules, homePath));
+            conf.mainClassName = serverClass
+            val exModules: String? = environment.ex_modules
+            conf.vmParameters = getDefalutsServerVMParameters(feature, exModules, homePath)
         } else {
             // ip和端口号读取home中的，没有就取默认值127.0.0.1:80
-            IpAndPort ipAndPort = new IpAndPort();
-            ipAndPort.setAddress(DEFALUT_IP);
-            ipAndPort.setPort(DEFALUT_PORT);
+            var ipAndPort = IpAndPort()
+            ipAndPort.address = DEFALUT_IP
+            ipAndPort.port = DEFALUT_PORT
             try {
-                DomainInfo domainInfo = propXml.loadPropInfo(file).getDomain();
-                SingleServerInfo serverInfo = domainInfo.getServer();
+                val domainInfo: DomainInfo = propXml.loadPropInfo(file).domain
+                var serverInfo: SingleServerInfo? = domainInfo.server
                 //如果severInfo拿不到，尝试判断是集群配置，获取主服务配置
                 if (serverInfo == null) {
-                    ClusterInfo clusterInfo = domainInfo.getCluster();
+                    val clusterInfo: ClusterInfo? = domainInfo.cluster
                     if (clusterInfo != null) {
-                        serverInfo = clusterInfo.getMgr();
+                        serverInfo = clusterInfo.mgr
                     }
                 }
                 if (serverInfo != null) {
                     // 优先http，然后是https，然后是ajp
-                    if (serverInfo.getHttp() != null && serverInfo.getHttp().length > 0) {
-                        ipAndPort = serverInfo.getHttp()[0];
-                    } else if (serverInfo.getHttps() != null && serverInfo.getHttps().length > 0) {
-                        ipAndPort = serverInfo.getHttps()[0];
-                    } else if (serverInfo.getAjp() != null && serverInfo.getAjp().length > 0) {
-                        ipAndPort = serverInfo.getAjp()[0];
+                    val http: Array<IpAndPort>? = serverInfo.http
+                    val https: Array<IpAndPort>? = serverInfo.https
+                    val ajp: Array<IpAndPort>? = serverInfo.ajp
+                    if (!http.isNullOrEmpty()) {
+                        ipAndPort = http[0]
+                    } else if (!https.isNullOrEmpty()) {
+                        ipAndPort = https[0]
+                    } else if (!ajp.isNullOrEmpty()) {
+                        ipAndPort = ajp[0]
                     }
                 }
-            } catch (Exception e) {
-                throw new BusinessException("please check the file :prop.xml\n" + e.getMessage());
+            } catch (e: Exception) {
+                throw BusinessException("please check the file :prop.xml\n" + e.message)
             }
             //本地调试移动用127.0.0.1
-            ipAndPort.setAddress(DEFALUT_IP);
-            String clientIp = StringUtil.isEmptyOrSpaces(ipAndPort.getAddress()) ? DEFALUT_IP : ipAndPort.getAddress();
-            String clientPort = String.valueOf(ipAndPort.getPort() == null ? DEFALUT_PORT : ipAndPort.getPort());
-            conf.setMainClassName(clientClass);
-            conf.setVMParameters(getDefalutsClientVMParameters(feature, clientIp, clientPort));
+            ipAndPort.address = DEFALUT_IP
+            val address: String? = ipAndPort.address
+            val clientIp = if (address == null || StringUtil.isEmptyOrSpaces(address)) DEFALUT_IP else address
+            val clientPort = (ipAndPort.port ?: DEFALUT_PORT).toString()
+            conf.mainClassName = clientClass
+            conf.vmParameters = getDefalutsClientVMParameters(feature, clientIp, clientPort)
         }
-        conf.setModule(selectModule);
-        conf.setWorkingDirectory(homePath);
-        conf.setShortenCommandLine(CLASSPATH_FILE);
+        conf.setModule(selectModule)
+        conf.workingDirectory = homePath
+        conf.shortenCommandLine = ShortenCommandLine.CLASSPATH_FILE
     }
 
     /**
@@ -135,64 +136,69 @@ public class CreatApplicationConfigurationUtil {
      *
      * @throws BusinessException BusinessException
      */
-    public static void update(Project project) throws BusinessException {
-        RunManager runManager = RunManager.getInstance(project);
-        for (RunnerAndConfigurationSettings settings : runManager.getAllSettings()) {
-            RunConfiguration configuration = settings.getConfiguration();
-            if (configuration instanceof ApplicationConfiguration conf
-                    && (serverClass.equals(conf.getMainClassName())
-                    || clientClass.equals(conf.getMainClassName()))) {
-                Module module = conf.getConfigurationModule().getModule();
+    @JvmStatic
+    @Throws(BusinessException::class)
+    fun update(project: Project?) {
+        // 无项目上下文（例如无项目打开配置对话框）时不存在可更新的运行配置
+        if (project == null) {
+            return
+        }
+        val runManager = RunManager.getInstance(project)
+        for (settings in runManager.allSettings) {
+            val conf = settings.configuration
+            if (conf is ApplicationConfiguration
+                && (serverClass == conf.mainClassName || clientClass == conf.mainClassName)
+            ) {
+                val module = conf.configurationModule.module
                 if (module != null) {
-                    setConfiguration(project, module, conf,
-                            serverClass.equals(conf.getMainClassName()));
+                    setConfiguration(project, module, conf, serverClass == conf.mainClassName)
                 }
             }
         }
     }
 
-    private static String getDefalutsServerVMParameters(int feature, String exModules, String homePath) {
-        StringBuilder parameters = new StringBuilder();
-        parameters.append("-Dnc.exclude.modules=").append(exModules).append("\n");
-        parameters.append("-Dnc.runMode=develop\n");
-        appendVmProperty(parameters, "nc.server.location", homePath);
-        appendVmProperty(parameters, "EJBConfigDir", homePath + "/ejbXMLs");
-        appendVmProperty(parameters, "ExtServiceConfigDir", homePath + "/ejbXMLs");
-        parameters.append("-Duap.hotwebs=").append("nccloud,fs,fbip").append("\n");
-        parameters.append("-Duap.disable.codescan=false\n");
-        appendVmProperty(parameters, "org.owasp.esapi.resources", homePath + "/ierp/bin/esapi");
-        parameters.append("-Dfile.encoding=").append("GB2312").append("\n"); // 默认编码
-        parameters.append("-Duser.timezone=").append("GMT+8").append("\n");// 默认时区
+    private fun getDefalutsServerVMParameters(feature: Int, exModules: String?, homePath: String): String {
+        val parameters = StringBuilder()
+        parameters.append("-Dnc.exclude.modules=").append(exModules).append("\n")
+        parameters.append("-Dnc.runMode=develop\n")
+        appendVmProperty(parameters, "nc.server.location", homePath)
+        appendVmProperty(parameters, "EJBConfigDir", "$homePath/ejbXMLs")
+        appendVmProperty(parameters, "ExtServiceConfigDir", "$homePath/ejbXMLs")
+        parameters.append("-Duap.hotwebs=").append("nccloud,fs,fbip").append("\n")
+        parameters.append("-Duap.disable.codescan=false\n")
+        appendVmProperty(parameters, "org.owasp.esapi.resources", "$homePath/ierp/bin/esapi")
+        parameters.append("-Dfile.encoding=").append("GB2312").append("\n") // 默认编码
+        parameters.append("-Duser.timezone=").append("GMT+8").append("\n") // 默认时区
         if (feature >= 8) {//jdk8以上
-            parameters.append("-Xmx1024m\n");
-            parameters.append("-XX:MetaspaceSize=128m\n");
-            parameters.append("-XX:MaxMetaspaceSize=512m\n");
+            parameters.append("-Xmx1024m\n")
+            parameters.append("-XX:MetaspaceSize=128m\n")
+            parameters.append("-XX:MaxMetaspaceSize=512m\n")
         } else {
-            parameters.append("-Xms512m\n");
-            parameters.append("-Xmx1024m\n");
-            parameters.append("-XX:MaxPermSize=128m\n");
+            parameters.append("-Xms512m\n")
+            parameters.append("-Xmx1024m\n")
+            parameters.append("-XX:MaxPermSize=128m\n")
         }
-        return parameters.toString();
+        return parameters.toString()
     }
 
-    static void appendVmProperty(StringBuilder parameters, String name, String value) {
+    @JvmStatic
+    fun appendVmProperty(parameters: StringBuilder, name: String, value: String?) {
         parameters.append("-D").append(name).append("=\"")
-                .append(Objects.toString(value, "").replace("\"", "\\\""))
-                .append("\"\n");
+            .append((value ?: "").replace("\"", "\\\""))
+            .append("\"\n")
     }
 
-    private static String getDefalutsClientVMParameters(int feature, String clientIp,
-                                                        String clientPort) {
-        StringBuilder parameters = new StringBuilder();
-        parameters.append("-Dnc.runMode=develop\n");
-        parameters.append("-Dnc.jstart.server=").append(clientIp).append("\n");
-        parameters.append("-Dnc.jstart.port=").append(clientPort).append("\n");
-        parameters.append("-Xmx768m\n");
+    private fun getDefalutsClientVMParameters(feature: Int, clientIp: String, clientPort: String): String {
+        val parameters = StringBuilder()
+        parameters.append("-Dnc.runMode=develop\n")
+        parameters.append("-Dnc.jstart.server=").append(clientIp).append("\n")
+        parameters.append("-Dnc.jstart.port=").append(clientPort).append("\n")
+        parameters.append("-Xmx768m\n")
         if (feature < 8) {
-            parameters.append("-XX:MaxPermSize=256m\n");
+            parameters.append("-XX:MaxPermSize=256m\n")
         }
-        parameters.append("-Dnc.fi.autogenfile=N\n");
-        return parameters.toString();
+        parameters.append("-Dnc.fi.autogenfile=N\n")
+        return parameters.toString()
     }
 
 }

@@ -366,13 +366,13 @@ class UapDataSourceComponent @JvmOverloads constructor(
             onUiRestore = { testBtn.isEnabled = !isDataSourceLoading },
             backgroundWork = {
                 try {
-                    ClassLoaderUtil.getUapJdbcClassLoader(settings.homePath()).use { classLoader ->
+                    ClassLoaderUtil.getUapJdbcClassLoader(settings.homePath).use { classLoader ->
                         DbUtil.getConnection(
                             classLoader,
-                            settings.driverClass(),
-                            settings.jdbcUrl(),
-                            settings.user(),
-                            settings.password()
+                            settings.driverClass,
+                            settings.jdbcUrl,
+                            settings.user,
+                            settings.password
                         ).use {
                             null
                         }

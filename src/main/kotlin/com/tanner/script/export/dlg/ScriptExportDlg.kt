@@ -157,11 +157,11 @@ class ScriptExportDlg(event: AnActionEvent) : DialogWrapper(event.project) {
             backgroundWork = { indicator ->
                 indicator.isIndeterminate = true
                 ScriptExportTool(
-                    settings.homePath(),
-                    settings.driverClass(),
-                    settings.jdbcUrl(),
-                    settings.user(),
-                    settings.password(),
+                    settings.homePath,
+                    settings.driverClass,
+                    settings.jdbcUrl,
+                    settings.user,
+                    settings.password,
                     exportMode,
                     splitGo
                 ).export(exportPath, heavyNodeCode, lightNodeCode, mdName, mdModule, indicator)

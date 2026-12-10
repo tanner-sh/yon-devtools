@@ -1,145 +1,145 @@
-package com.tanner.devconfig.util;
+package com.tanner.devconfig.util
 
-import com.intellij.openapi.project.Project;
-import com.tanner.base.BusinessException;
-import com.tanner.base.ModuleFileUtil;
-import com.tanner.base.UapProjectEnvironment;
-import com.tanner.base.XmlUtil;
-import com.tanner.debug.util.CreatApplicationConfigurationUtil;
-import com.intellij.openapi.util.text.StringUtil;
-import com.tanner.ui.BulkTableModel;
-import org.w3c.dom.Document;
-import org.w3c.dom.Element;
+import com.intellij.openapi.project.Project
+import com.intellij.openapi.util.text.StringUtil
+import com.tanner.base.BusinessException
+import com.tanner.base.ModuleFileUtil
+import com.tanner.base.UapProjectEnvironment
+import com.tanner.base.XmlUtil
+import com.tanner.debug.util.CreatApplicationConfigurationUtil
+import com.tanner.ui.BulkTableModel
+import org.w3c.dom.Document
+import java.io.File
+import java.io.FileInputStream
+import javax.swing.JTable
+import javax.swing.table.TableModel
 
-import javax.swing.*;
-import javax.swing.table.TableModel;
-import java.io.File;
-import java.io.FileInputStream;
-import java.io.InputStream;
-import java.util.ArrayList;
-import java.util.Arrays;
-import java.util.Collections;
-import java.util.HashMap;
-import java.util.HashSet;
-import java.util.List;
-import java.util.Map;
-import java.util.Objects;
-import java.util.Set;
-
-public class TableModelUtil {
+object TableModelUtil {
 
     /**
      * 必选模块面板
-     **/
-    public final static int MODULE_TYPE_MUST = 0;
+     */
+    const val MODULE_TYPE_MUST: Int = 0
 
     /**
      * 启动模块面板
-     **/
-    public final static int MODULE_TYPE_SEL = 1;
+     */
+    const val MODULE_TYPE_SEL: Int = 1
 
-    public static BulkTableModel createMustModel() {
-        return new BulkTableModel(
-                new String[]{"序号", "选中", "模块名称"},
-                new Class<?>[]{Integer.class, Boolean.class, String.class},
-                Set.of(1)) {
-            @Override
-            public boolean isCellEditable(int row, int column) {
-                Object moduleName = getValueAt(row, 2);
-                return column == 1 && !ModuleFileUtil.getMustMoudleSet().contains(moduleName);
+    @JvmStatic
+    fun createMustModel(): BulkTableModel {
+        return object : BulkTableModel(
+            arrayOf("序号", "选中", "模块名称"),
+            arrayOf<Class<*>>(Int::class.javaObjectType, Boolean::class.javaObjectType, String::class.java),
+            setOf(1)
+        ) {
+            override fun isCellEditable(row: Int, column: Int): Boolean {
+                val moduleName = getValueAt(row, 2)
+                return column == 1
+                        && (moduleName !is String || !ModuleFileUtil.getMustMoudleSet().contains(moduleName))
             }
-        };
+        }
     }
 
-    public static BulkTableModel createSelModel() {
-        return new BulkTableModel(
-                new String[]{"序号", "启动", "模块名称"},
-                new Class<?>[]{Integer.class, Boolean.class, String.class},
-                Set.of(1));
+    @JvmStatic
+    fun createSelModel(): BulkTableModel {
+        return BulkTableModel(
+            arrayOf("序号", "启动", "模块名称"),
+            arrayOf<Class<*>>(Int::class.javaObjectType, Boolean::class.javaObjectType, String::class.java),
+            setOf(1)
+        )
     }
 
-    public static ModuleTableData loadModuleData(String homePath, String mustModuleStr,
-                                                 String selModuleStr) {
-        File moduleFile = new File(homePath + File.separator + "modules");
-        List<String> moduleList = new ArrayList<>();
+    @JvmStatic
+    fun loadModuleData(homePath: String?, mustModuleStr: String?, selModuleStr: String?): ModuleTableData {
+        val moduleFile = File(homePath + File.separator + "modules")
+        val moduleList = ArrayList<String>()
         if (moduleFile.exists()) {
-            File[] moduleArr = moduleFile.listFiles();
+            val moduleArr = moduleFile.listFiles()
             if (moduleArr != null) {
-                for (File module : moduleArr) {
-                    String moduleName = getNCModuleName(module);
-                    if (!StringUtil.isEmptyOrSpaces(moduleName)) {//判定是nc模块
-                        moduleList.add(module.getName());
+                for (module in moduleArr) {
+                    val moduleName = getNCModuleName(module)
+                    if (moduleName != null && !StringUtil.isEmptyOrSpaces(moduleName)) {//判定是nc模块
+                        moduleList.add(module.name)
                     }
                 }
             }
         }
         //排序
-        Collections.sort(moduleList);
+        moduleList.sort()
         //获取模块配置
-        Set<String> mustModuleSet = new HashSet<>();
-        Set<String> exModuleSet = new HashSet<>();
-        if (StringUtil.isEmptyOrSpaces(mustModuleStr)) {
-            mustModuleSet = ModuleFileUtil.getMustMoudleSet();
+        val mustModuleSet: Set<String> = if (mustModuleStr == null || StringUtil.isEmptyOrSpaces(mustModuleStr)) {
+            ModuleFileUtil.getMustMoudleSet()
         } else {
-            String[] strings = mustModuleStr.split(",");
-            mustModuleSet.addAll(Arrays.asList(strings));
+            HashSet(splitByComma(mustModuleStr))
         }
-        if (!StringUtil.isEmptyOrSpaces(selModuleStr)) {
-            String[] strings = selModuleStr.split(",");
-            exModuleSet.addAll(Arrays.asList(strings));
+        val exModuleSet = HashSet<String>()
+        if (selModuleStr != null && !StringUtil.isEmptyOrSpaces(selModuleStr)) {
+            exModuleSet.addAll(splitByComma(selModuleStr))
         }
-        List<Object[]> mustRows = new ArrayList<>(moduleList.size());
-        List<Object[]> selectedRows = new ArrayList<>(moduleList.size());
-        int i = 1;
-        for (String str : moduleList) {
-            boolean checked = mustModuleSet.contains(str);
-            mustRows.add(new Object[]{i, checked, str});
-            checked = exModuleSet.contains(str);
-            selectedRows.add(new Object[]{i, !checked, str});
-            i++;
+        val mustRows = ArrayList<Array<Any?>>(moduleList.size)
+        val selectedRows = ArrayList<Array<Any?>>(moduleList.size)
+        var i = 1
+        for (str in moduleList) {
+            var checked = mustModuleSet.contains(str)
+            mustRows.add(arrayOf(i, checked, str))
+            checked = exModuleSet.contains(str)
+            selectedRows.add(arrayOf(i, !checked, str))
+            i++
         }
-        return new ModuleTableData(mustRows, selectedRows);
+        return ModuleTableData(mustRows, selectedRows)
     }
 
-    public record ModuleTableData(List<Object[]> mustRows, List<Object[]> selectedRows) {
-    }
+    /**
+     * 与 Java `String.split(",")` 语义一致：丢弃末尾的空串
+     */
+    private fun splitByComma(str: String): List<String> = str.split(",").dropLastWhile { it.isEmpty() }
 
-    public static Map<String, Boolean> snapshotTableSelections(TableModel model) {
-        Map<String, Boolean> selections = new HashMap<>(model.getRowCount());
-        for (int row = 0; row < model.getRowCount(); row++) {
-            Object name = model.getValueAt(row, 2);
+    @JvmRecord
+    data class ModuleTableData(val mustRows: List<Array<Any?>>, val selectedRows: List<Array<Any?>>)
+
+    @JvmStatic
+    fun snapshotTableSelections(model: TableModel): Map<String, Boolean> {
+        val selections = HashMap<String, Boolean>(model.rowCount)
+        for (row in 0 until model.rowCount) {
+            val name = model.getValueAt(row, 2)
             if (name != null) {
-                selections.put(String.valueOf(name), Boolean.TRUE.equals(model.getValueAt(row, 1)));
+                selections[name.toString()] = model.getValueAt(row, 1) == true
             }
         }
-        return selections;
+        return selections
     }
 
-    public static ModuleTableData mergeUnappliedSelections(
-            ModuleTableData freshData,
-            Map<String, Boolean> mustSelections,
-            Map<String, Boolean> startSelections) {
-        if ((mustSelections == null || mustSelections.isEmpty())
-                && (startSelections == null || startSelections.isEmpty())) {
-            return freshData;
+    @JvmStatic
+    fun mergeUnappliedSelections(
+        freshData: ModuleTableData,
+        mustSelections: Map<String, Boolean>?,
+        startSelections: Map<String, Boolean>?
+    ): ModuleTableData {
+        if (mustSelections.isNullOrEmpty() && startSelections.isNullOrEmpty()) {
+            return freshData
         }
-        List<Object[]> mergedMust = new ArrayList<>(freshData.mustRows().size());
-        for (Object[] row : freshData.mustRows()) {
-            String moduleName = String.valueOf(row[2]);
-            boolean checked = mustSelections != null && mustSelections.containsKey(moduleName)
-                    ? mustSelections.get(moduleName)
-                    : Boolean.TRUE.equals(row[1]);
-            mergedMust.add(new Object[]{row[0], checked, row[2]});
+        val mergedMust = ArrayList<Array<Any?>>(freshData.mustRows.size)
+        for (row in freshData.mustRows) {
+            val moduleName = row[2].toString()
+            val checked = if (mustSelections != null && mustSelections.containsKey(moduleName)) {
+                mustSelections.getValue(moduleName)
+            } else {
+                row[1] == true
+            }
+            mergedMust.add(arrayOf(row[0], checked, row[2]))
         }
-        List<Object[]> mergedSel = new ArrayList<>(freshData.selectedRows().size());
-        for (Object[] row : freshData.selectedRows()) {
-            String moduleName = String.valueOf(row[2]);
-            boolean checked = startSelections != null && startSelections.containsKey(moduleName)
-                    ? startSelections.get(moduleName)
-                    : Boolean.TRUE.equals(row[1]);
-            mergedSel.add(new Object[]{row[0], checked, row[2]});
+        val mergedSel = ArrayList<Array<Any?>>(freshData.selectedRows.size)
+        for (row in freshData.selectedRows) {
+            val moduleName = row[2].toString()
+            val checked = if (startSelections != null && startSelections.containsKey(moduleName)) {
+                startSelections.getValue(moduleName)
+            } else {
+                row[1] == true
+            }
+            mergedSel.add(arrayOf(row[0], checked, row[2]))
         }
-        return new ModuleTableData(mergedMust, mergedSel);
+        return ModuleTableData(mergedMust, mergedSel)
     }
 
     /**
@@ -148,78 +148,75 @@ public class TableModelUtil {
      * @param module module
      * @return String
      */
-    private static String getNCModuleName(File module) {
-        String ncModuleName = null;
-        String moduleFilePath =
-                module.getPath() + File.separator + "META-INF" + File.separator + "module.xml";
+    private fun getNCModuleName(module: File): String? {
+        var ncModuleName: String? = null
+        val moduleFilePath = module.path + File.separator + "META-INF" + File.separator + "module.xml"
         try {
-            File file = new File(moduleFilePath);
+            val file = File(moduleFilePath)
             if (file.exists()) {
-                Document doc;
-                try (InputStream in = new FileInputStream(file)) {
-                    doc = XmlUtil.parse(in);
-                }
-                Element root = doc.getDocumentElement();
-                ncModuleName = root.getAttribute("name");
+                val doc: Document = FileInputStream(file).use { XmlUtil.parse(it) }
+                val root = doc.documentElement
+                ncModuleName = root.getAttribute("name")
             }
-        } catch (Exception e) {
+        } catch (e: Exception) {
             //抛错就认为不是nc项目
         }
-        return ncModuleName;
+        return ncModuleName
     }
 
-    public static void setAllCheckState(JTable table, boolean checked) {
-        if (table.getModel() instanceof BulkTableModel bulkTableModel) {
-            bulkTableModel.setBooleanColumn(1, checked);
-            return;
+    @JvmStatic
+    fun setAllCheckState(table: JTable, checked: Boolean) {
+        val model = table.model
+        if (model is BulkTableModel) {
+            model.setBooleanColumn(1, checked)
+            return
         }
-        int rowCount = table.getRowCount();
-        for (int i = 0; i < rowCount; i++) {
-            table.getModel().setValueAt(checked, i, 1);
-        }
-    }
-
-    public static void saveModuleConfig(Project project, TableModel mustModel, TableModel selModel)
-            throws BusinessException {
-        UapProjectEnvironment environment = UapProjectEnvironment.getInstance(project);
-        if (environment == null) {
-            return;
-        }
-        String oldMust = environment.getMust_modules();
-        String oldEx = environment.getEx_modules();
-        ModuleSelection selection = collectModuleSelection(mustModel, selModel);
-        if (!Objects.equals(Objects.toString(oldMust, ""), selection.mustModules())) {
-            environment.setMust_modules(selection.mustModules());
-        }
-        if (!Objects.equals(Objects.toString(oldEx, ""), selection.excludedModules())) {
-            environment.setEx_modules(selection.excludedModules());
-            CreatApplicationConfigurationUtil.update(project);
+        val rowCount = table.rowCount
+        for (i in 0 until rowCount) {
+            table.model.setValueAt(checked, i, 1)
         }
     }
 
-    static ModuleSelection collectModuleSelection(TableModel mustModel,
-                                                   TableModel selectedModel) {
-        Set<String> mustNames = new HashSet<>();
-        List<String> mustModules = new ArrayList<>();
-        for (int row = 0; row < mustModel.getRowCount(); row++) {
-            if (Boolean.TRUE.equals(mustModel.getValueAt(row, 1))) {
-                String moduleName = String.valueOf(mustModel.getValueAt(row, 2));
-                mustNames.add(moduleName);
-                mustModules.add(moduleName);
+    @JvmStatic
+    @Throws(BusinessException::class)
+    fun saveModuleConfig(project: Project?, mustModel: TableModel, selModel: TableModel) {
+        val environment: UapProjectEnvironment = UapProjectEnvironment.getInstance(project) ?: return
+        val oldMust: String? = environment.must_modules
+        val oldEx: String? = environment.ex_modules
+        val selection = collectModuleSelection(mustModel, selModel)
+        if ((oldMust ?: "") != selection.mustModules) {
+            environment.must_modules = selection.mustModules
+        }
+        if ((oldEx ?: "") != selection.excludedModules) {
+            environment.ex_modules = selection.excludedModules
+            CreatApplicationConfigurationUtil.update(project)
+        }
+    }
+
+    @JvmStatic
+    fun collectModuleSelection(mustModel: TableModel, selectedModel: TableModel): ModuleSelection {
+        val mustNames = HashSet<String>()
+        val mustModules = ArrayList<String>()
+        for (row in 0 until mustModel.rowCount) {
+            if (mustModel.getValueAt(row, 1) == true) {
+                val value: Any? = mustModel.getValueAt(row, 2)
+                val moduleName = value.toString()
+                mustNames.add(moduleName)
+                mustModules.add(moduleName)
             }
         }
-        List<String> excludedModules = new ArrayList<>();
-        for (int row = 0; row < selectedModel.getRowCount(); row++) {
-            String moduleName = String.valueOf(selectedModel.getValueAt(row, 2));
-            boolean selected = Boolean.TRUE.equals(selectedModel.getValueAt(row, 1));
+        val excludedModules = ArrayList<String>()
+        for (row in 0 until selectedModel.rowCount) {
+            val value: Any? = selectedModel.getValueAt(row, 2)
+            val moduleName = value.toString()
+            val selected = selectedModel.getValueAt(row, 1) == true
             if (!selected && !mustNames.contains(moduleName)) {
-                excludedModules.add(moduleName);
+                excludedModules.add(moduleName)
             }
         }
-        return new ModuleSelection(String.join(",", mustModules),
-                String.join(",", excludedModules));
+        return ModuleSelection(mustModules.joinToString(","), excludedModules.joinToString(","))
     }
 
-    record ModuleSelection(String mustModules, String excludedModules) {
-    }
+    @JvmRecord
+    data class ModuleSelection(val mustModules: String, val excludedModules: String)
 }

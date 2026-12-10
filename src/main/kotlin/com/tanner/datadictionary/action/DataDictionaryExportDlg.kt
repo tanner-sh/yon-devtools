@@ -216,16 +216,16 @@ class DataDictionaryExportDlg private constructor(
             },
             backgroundWork = {
                 val indicator = EmptyProgressIndicator()
-                ClassLoaderUtil.getUapJdbcClassLoader(settings.homePath()).use { classLoader ->
+                ClassLoaderUtil.getUapJdbcClassLoader(settings.homePath).use { classLoader ->
                     DbUtil.getConnection(
                         classLoader,
-                        settings.driverClass(),
-                        settings.jdbcUrl(),
-                        settings.user(),
-                        settings.password()
+                        settings.driverClass,
+                        settings.jdbcUrl,
+                        settings.user,
+                        settings.password
                     ).use { connection ->
                         val engine = DbUtil.getEngine(connection)
-                        engine.getAllTableInfo(connection, settings.user(), patterns, indicator)
+                        engine.getAllTableInfo(connection, settings.user, patterns, indicator)
                     }
                 }
             },
@@ -284,13 +284,13 @@ class DataDictionaryExportDlg private constructor(
             cancellable = true,
             backgroundWork = { indicator ->
                 Files.createDirectories(Path.of(targetDirPath))
-                ClassLoaderUtil.getUapJdbcClassLoader(settings.homePath()).use { classLoader ->
+                ClassLoaderUtil.getUapJdbcClassLoader(settings.homePath).use { classLoader ->
                     DbUtil.getConnection(
                         classLoader,
-                        settings.driverClass(),
-                        settings.jdbcUrl(),
-                        settings.user(),
-                        settings.password()
+                        settings.driverClass,
+                        settings.jdbcUrl,
+                        settings.user,
+                        settings.password
                     ).use { connection ->
                         DataDictionaryExportTool(connection, indicator)
                             .export(targetDirPath, selectedTables, exportFormat, filterDefFields)
