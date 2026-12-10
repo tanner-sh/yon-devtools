@@ -12,20 +12,14 @@ import com.intellij.openapi.progress.ProcessCanceledException;
 import com.intellij.openapi.progress.Task;
 import com.intellij.openapi.project.Project;
 import com.tanner.abs.AbstractButtonAction;
-import com.tanner.abs.AbstractDataSourceDialog;
 import com.tanner.abs.AbstractDialog;
 import com.tanner.base.BusinessException;
 import com.tanner.base.ClassLoaderUtil;
 import com.tanner.base.DbUtil;
-import com.tanner.base.UapProjectEnvironment;
 import com.tanner.datadictionary.entity.TableInfo;
 import com.tanner.datadictionary.tool.DataDictionaryExportTool;
-import com.tanner.dbdriver.entity.DriverInfo;
-import com.tanner.devconfig.util.DataSourceUtil;
-import com.tanner.prop.entity.DataSourceMeta;
-import com.tanner.prop.entity.ToolUtils;
+import com.tanner.devconfig.util.DataSourceUtil.ConnectionSettings;
 import org.apache.commons.lang3.StringUtils;
-import org.apache.commons.lang3.Strings;
 import org.jetbrains.annotations.NotNull;
 
 import javax.swing.*;
@@ -45,7 +39,7 @@ public class ExportAction extends AbstractButtonAction {
     @Override
     public void doAction(ActionEvent event) throws BusinessException {
         DataDictionaryExportDlg dlg = (DataDictionaryExportDlg) getDialog();
-        DataSourceUtil.ensureDataSourceLoaded(dlg);
+        ConnectionSettings connectionSettings = dlg.connectionForExport();
         JTable dbTable = dlg.table();
         List<TableInfo> selectedTables = new ArrayList<>();
         for (int row = 0; row < dbTable.getModel().getRowCount(); row++) {
@@ -68,40 +62,16 @@ public class ExportAction extends AbstractButtonAction {
         if (virtualFile == null) {
             return;
         }
-        String driverName = (String) dlg.driverBox().getSelectedItem();
-        DriverInfo info = dlg.getDriverInfoMap().get(driverName);
-        if (info == null) {
-            throw new BusinessException("请选择数据库驱动");
-        }
-        String exampleUrl = info.getDriverUrl();
-        String host = dlg.hostField().getText();
-        String port = dlg.portField().getText();
-        String userName = dlg.userField().getText();
-        String pwd = dlg.passwordField().getText();
-        String dbName = dlg.databaseNameField().getText();
-        String jdbcUrl = ToolUtils.getJDBCUrl(exampleUrl, dbName, host, port);
-        String homePath = UapProjectEnvironment.getInstance(
-                getDialog().getProjectContext()).getUapHomePath();
-        String dsname = (String) dlg.databaseBox().getSelectedItem();
-        DataSourceMeta dataSourceMeta = null;
-        if (StringUtils.isNotBlank(dsname)) {
-            dataSourceMeta = dlg.getDataSourceMetaMap().get(dsname);
-        }
-        if (Strings.CI.contains(exampleUrl, "oceanbase") && dataSourceMeta != null) {
-            jdbcUrl = dataSourceMeta.getDatabaseUrl();
-        }
         String exportAs = (String) dlg.exportFormatBox().getSelectedItem();
         boolean needFilterDefField = dlg.filterDefaultFieldsCheckBox().isSelected();
         JProgressBar progressBar = dlg.progressBar();
         progressBar.setIndeterminate(true);
-        JButton exportButton = dlg.exportButton();
         JLabel statusLabel = dlg.statusLabel();
-        exportButton.setEnabled(false);
-        if (statusLabel != null) {
+        dlg.setExporting(true);
+        if (dlg.isCurrentConnection(connectionSettings)) {
             statusLabel.setText("正在导出数据字典…");
         }
         Project project = getDialog().getProjectContext();
-        String finalJdbcUrl = jdbcUrl;
         Task.Backgroundable task = new Task.Backgroundable(project, "正在导出数据字典…",
                 true) {
             private Exception failure;
@@ -115,15 +85,16 @@ public class ExportAction extends AbstractButtonAction {
                     return;
                 }
                 progressBar.setIndeterminate(false);
-                exportButton.setEnabled(true);
+                dlg.setExporting(false);
             }
 
             @Override
             public void run(@NotNull ProgressIndicator indicator) {
                 try (URLClassLoader classLoader =
-                             ClassLoaderUtil.getUapJdbcClassLoader(homePath);
+                             ClassLoaderUtil.getUapJdbcClassLoader(connectionSettings.homePath());
                      Connection connection = DbUtil.getConnection(classLoader,
-                             info.getDriverClass(), finalJdbcUrl, userName, pwd)) {
+                             connectionSettings.driverClass(), connectionSettings.jdbcUrl(),
+                             connectionSettings.user(), connectionSettings.password())) {
                     new DataDictionaryExportTool(connection, indicator)
                             .export(virtualFile.getPath(), selectedTables, exportAs,
                                     needFilterDefField);
@@ -141,13 +112,13 @@ public class ExportAction extends AbstractButtonAction {
                 }
                 restoreUi();
                 if (failure != null) {
-                    if (statusLabel != null) {
+                    if (dlg.isCurrentConnection(connectionSettings)) {
                         statusLabel.setText("导出失败");
                     }
                     Messages.showWarningDialog("导出过程异常\n" + failure.getMessage(), "错误");
                 } else {
                     progressBar.setValue(100);
-                    if (statusLabel != null) {
+                    if (dlg.isCurrentConnection(connectionSettings)) {
                         statusLabel.setText("导出完成");
                     }
                     Messages.showInfoMessage("数据字典导出完成", "完成");
@@ -160,7 +131,7 @@ public class ExportAction extends AbstractButtonAction {
                     return;
                 }
                 restoreUi();
-                if (statusLabel != null) {
+                if (dlg.isCurrentConnection(connectionSettings)) {
                     statusLabel.setText("已取消导出");
                 }
             }
@@ -171,7 +142,7 @@ public class ExportAction extends AbstractButtonAction {
                     return;
                 }
                 restoreUi();
-                if (statusLabel != null) {
+                if (dlg.isCurrentConnection(connectionSettings)) {
                     statusLabel.setText("导出失败");
                 }
                 String message = StringUtils.defaultIfBlank(

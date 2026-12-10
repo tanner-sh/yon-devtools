@@ -1,6 +1,7 @@
 package com.tanner.datadictionary.action;
 
-import com.intellij.openapi.actionSystem.AnActionEvent;
+import com.intellij.openapi.project.Project;
+import com.intellij.ui.DocumentAdapter;
 import com.intellij.ui.SearchTextField;
 import com.intellij.ui.components.JBLabel;
 import com.intellij.ui.components.JBScrollPane;
@@ -8,18 +9,22 @@ import com.intellij.ui.table.JBTable;
 import com.intellij.ui.TitledSeparator;
 import com.intellij.util.ui.JBUI;
 import com.tanner.abs.AbstractDataSourceDialog;
+import com.tanner.base.BusinessException;
 import com.tanner.devconfig.action.button.datasource.TestConnectionAction;
 import com.tanner.devconfig.action.item.DBBoxListener;
 import com.tanner.devconfig.action.item.DBTypeBoxListener;
 import com.tanner.devconfig.action.item.DriverBoxListener;
 import com.tanner.devconfig.ui.DataSourcePanel;
 import com.tanner.devconfig.util.DataSourceUtil;
+import com.tanner.devconfig.util.DataSourceUtil.ConnectionSettings;
 import com.tanner.ui.BulkTableModel;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
 import javax.swing.*;
+import javax.swing.event.DocumentEvent;
 import java.awt.*;
+import java.util.List;
 import java.util.Set;
 
 public class DataDictionaryExportDlg extends AbstractDataSourceDialog {
@@ -42,9 +47,11 @@ public class DataDictionaryExportDlg extends AbstractDataSourceDialog {
     private final JPanel logPanel = new JPanel(new BorderLayout(JBUI.scale(8), 0));
     private final JProgressBar progressBar = new JProgressBar();
     private final JBLabel statusLabel = new JBLabel("尚未加载数据表");
+    private ConnectionSettings loadedConnection;
+    private boolean exporting;
 
-    public DataDictionaryExportDlg(AnActionEvent event) {
-        super(event.getProject());
+    public DataDictionaryExportDlg(Project project) {
+        super(project);
         dataSourcePanel = new DataSourcePanel(this, false);
         buildUi();
         registerComponents();
@@ -52,6 +59,7 @@ public class DataDictionaryExportDlg extends AbstractDataSourceDialog {
         setResizable(true);
         init();
         initListeners();
+        updateExportButton();
         DataSourceUtil.initDataSourceAsync(this);
     }
 
@@ -132,6 +140,67 @@ public class DataDictionaryExportDlg extends AbstractDataSourceDialog {
         selectAllBtn.addActionListener(new SelectAllAction(this));
         deSelectAllBtn.addActionListener(new DeSelectAllAction(this));
         filterField.getTextEditor().addActionListener(new LoadAction(this));
+        for (JComboBox<String> combo : List.of(databaseBox(), databaseTypeBox(), driverBox())) {
+            combo.addItemListener(event -> connectionChanged());
+        }
+        DocumentAdapter connectionListener = new DocumentAdapter() {
+            @Override
+            protected void textChanged(@NotNull DocumentEvent event) {
+                connectionChanged();
+            }
+        };
+        for (JTextField field : List.of(hostField(), portField(), databaseNameField(),
+                userField(), passwordField())) {
+            field.getDocument().addDocumentListener(connectionListener);
+        }
+    }
+
+    private void connectionChanged() {
+        if (!isDataSourceLoading()) {
+            clearTableList("连接已更改，请重新加载数据表");
+        }
+    }
+
+    void clearTableList(String status) {
+        loadedConnection = null;
+        ((BulkTableModel) dbTable.getModel()).clearRows();
+        statusLabel.setText(status);
+        updateExportButton();
+    }
+
+    boolean isCurrentConnection(ConnectionSettings loaded) {
+        try {
+            return loaded != null && loaded.equals(DataSourceUtil.getConnectionSettings(this));
+        } catch (BusinessException ignored) {
+            return false;
+        }
+    }
+
+    void showLoadedTables(ConnectionSettings settings, List<Object[]> rows) {
+        if (!isCurrentConnection(settings)) {
+            return;
+        }
+        loadedConnection = settings;
+        ((BulkTableModel) dbTable.getModel()).replaceRows(rows);
+        statusLabel.setText("已加载 " + rows.size() + " 张表");
+        updateExportButton();
+    }
+
+    ConnectionSettings connectionForExport() throws BusinessException {
+        if (!isCurrentConnection(loadedConnection)) {
+            clearTableList("连接已更改，请重新加载数据表");
+            throw new BusinessException("请先加载当前连接的数据表");
+        }
+        return loadedConnection;
+    }
+
+    void setExporting(boolean exporting) {
+        this.exporting = exporting;
+        updateExportButton();
+    }
+
+    private void updateExportButton() {
+        exportBtn.setEnabled(!exporting && loadedConnection != null && dbTable.getRowCount() > 0);
     }
 
     @Override
@@ -156,10 +225,6 @@ public class DataDictionaryExportDlg extends AbstractDataSourceDialog {
 
     public JButton loadButton() {
         return loadBtn;
-    }
-
-    public JButton exportButton() {
-        return exportBtn;
     }
 
     public JTable table() {

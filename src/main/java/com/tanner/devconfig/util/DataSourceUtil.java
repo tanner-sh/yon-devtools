@@ -139,7 +139,7 @@ public class DataSourceUtil {
                 "dbBox", "dbTypeBox", "driverBox",
                 "hostText", "portText", "dbNameText", "oidText", "userText", "pwdText",
                 "testBtn", "copyBtn", "delBtn", "setDevBtn", "setBaseBtn",
-                "loadBtn", "exportBtn"
+                "loadBtn"
         }) {
             JComponent component = dialog.getComponent(JComponent.class, key);
             if (component != null) {

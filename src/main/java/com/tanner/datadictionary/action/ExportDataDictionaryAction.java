@@ -7,7 +7,7 @@ public class ExportDataDictionaryAction extends AbstractAnAction {
 
     @Override
     public void doAction(AnActionEvent event) {
-        DataDictionaryExportDlg dialog = new DataDictionaryExportDlg(event);
+        DataDictionaryExportDlg dialog = new DataDictionaryExportDlg(event.getProject());
         dialog.show();
     }
 
