@@ -1,96 +1,86 @@
-package com.tanner.extend.action;
+package com.tanner.extend.action
 
-import com.intellij.openapi.actionSystem.AnActionEvent;
-import com.intellij.openapi.actionSystem.CommonDataKeys;
-import com.intellij.openapi.progress.ProgressIndicator;
-import com.intellij.openapi.util.text.StringUtil;
-import com.intellij.openapi.vfs.VirtualFile;
-import com.tanner.base.BusinessException;
-import com.tanner.base.UapProjectEnvironment;
+import com.intellij.openapi.actionSystem.AnActionEvent
+import com.intellij.openapi.actionSystem.CommonDataKeys
+import com.intellij.openapi.progress.ProgressIndicator
+import com.intellij.openapi.util.text.StringUtil
+import com.tanner.base.BusinessException
+import com.tanner.base.UapProjectEnvironment
+import java.io.File
+import java.nio.file.Files
+import java.nio.file.Path
+import java.nio.file.StandardCopyOption
+import kotlin.streams.asSequence
 
-import java.io.File;
-import java.nio.file.Files;
-import java.nio.file.Path;
-import java.nio.file.StandardCopyOption;
-import java.util.List;
-import java.util.stream.Stream;
+object ExtendCopyUtil {
 
-public final class ExtendCopyUtil {
+    @JvmField
+    val HOME_CONFIG_FILE_PATH: String =
+        File.separator + "hotwebs" + File.separator + "nccloud" + File.separator + "WEB-INF" +
+                File.separator + "extend" + File.separator + "yyconfig"
 
-    public static final String HOME_CONFIG_FILE_PATH =
-            File.separator + "hotwebs" + File.separator + "nccloud" + File.separator + "WEB-INF"
-                    + File.separator + "extend" + File.separator + "yyconfig";
-
-    private ExtendCopyUtil() {
+    @JvmStatic
+    @Throws(Exception::class)
+    fun copyToNCHome(event: AnActionEvent): Int {
+        val homePath = UapProjectEnvironment.getInstance(event.project)?.uapHomePath
+        if (StringUtil.isEmptyOrSpaces(homePath)) {
+            throw BusinessException("Not set NC Home")
+        }
+        val selected = event.getData(CommonDataKeys.VIRTUAL_FILE)
+            ?: throw BusinessException("请选择鉴权文件或目录")
+        return copyToNCHome(homePath, Path.of(selected.path), null)
     }
 
-    public static int copyToNCHome(AnActionEvent event) throws Exception {
-        String homePath = UapProjectEnvironment.getInstance(event.getProject()).getUapHomePath();
+    @JvmStatic
+    @Throws(Exception::class)
+    fun copyToNCHome(homePath: String?, selected: Path?, indicator: ProgressIndicator?): Int {
         if (StringUtil.isEmptyOrSpaces(homePath)) {
-            throw new BusinessException("Not set NC Home");
-        }
-        VirtualFile selected = event.getData(CommonDataKeys.VIRTUAL_FILE);
-        if (selected == null) {
-            throw new BusinessException("请选择鉴权文件或目录");
-        }
-        return copyToNCHome(homePath, Path.of(selected.getPath()), null);
-    }
-
-    public static int copyToNCHome(String homePath, Path selected,
-                                   ProgressIndicator indicator) throws Exception {
-        if (StringUtil.isEmptyOrSpaces(homePath)) {
-            throw new BusinessException("Not set NC Home");
+            throw BusinessException("Not set NC Home")
         }
         if (selected == null) {
-            throw new BusinessException("请选择鉴权文件或目录");
+            throw BusinessException("请选择鉴权文件或目录")
         }
-        Path source = selected.toAbsolutePath().normalize();
-        Path targetRoot = Path.of(homePath + HOME_CONFIG_FILE_PATH)
-                .toAbsolutePath().normalize();
-        List<Path> files;
-        if (Files.isDirectory(source)) {
-            try (Stream<Path> stream = Files.walk(source)) {
-                files = stream.peek(path -> checkCanceled(indicator))
-                        .filter(Files::isRegularFile)
-                        .filter(path -> path.getFileName().toString().endsWith(".xml"))
-                        .toList();
+        val source = selected.toAbsolutePath().normalize()
+        val targetRoot = Path.of(homePath + HOME_CONFIG_FILE_PATH).toAbsolutePath().normalize()
+        val files: List<Path> = if (Files.isDirectory(source)) {
+            Files.walk(source).use { stream ->
+                stream.asSequence()
+                    .onEach { checkCanceled(indicator) }
+                    .filter { Files.isRegularFile(it) }
+                    .filter { it.fileName.toString().endsWith(".xml") }
+                    .toList()
             }
         } else {
-            files = List.of(source);
+            listOf(source)
         }
-        int copied = 0;
-        for (Path file : files) {
-            checkCanceled(indicator);
-            if (!file.getFileName().toString().endsWith(".xml")) {
-                continue;
+        var copied = 0
+        for (file in files) {
+            checkCanceled(indicator)
+            if (!file.fileName.toString().endsWith(".xml")) {
+                continue
             }
-            Path relative = relativeAfterSegment(file, "yyconfig");
-            if (relative == null) {
-                continue;
-            }
-            Path target = targetRoot.resolve(relative).normalize();
+            val relative = relativeAfterSegment(file, "yyconfig") ?: continue
+            val target = targetRoot.resolve(relative).normalize()
             if (!target.startsWith(targetRoot)) {
-                throw new BusinessException("非法鉴权文件路径: " + file);
+                throw BusinessException("非法鉴权文件路径: $file")
             }
-            Files.createDirectories(target.getParent());
-            Files.copy(file, target, StandardCopyOption.REPLACE_EXISTING);
-            copied++;
+            Files.createDirectories(target.parent)
+            Files.copy(file, target, StandardCopyOption.REPLACE_EXISTING)
+            copied++
         }
-        return copied;
+        return copied
     }
 
-    private static void checkCanceled(ProgressIndicator indicator) {
-        if (indicator != null) {
-            indicator.checkCanceled();
-        }
+    private fun checkCanceled(indicator: ProgressIndicator?) {
+        indicator?.checkCanceled()
     }
 
-    private static Path relativeAfterSegment(Path path, String segment) {
-        for (int i = path.getNameCount() - 2; i >= 0; i--) {
-            if (segment.equals(path.getName(i).toString()) && i + 1 < path.getNameCount()) {
-                return path.subpath(i + 1, path.getNameCount());
+    private fun relativeAfterSegment(path: Path, segment: String): Path? {
+        for (i in path.nameCount - 2 downTo 0) {
+            if (segment == path.getName(i).toString() && i + 1 < path.nameCount) {
+                return path.subpath(i + 1, path.nameCount)
             }
         }
-        return null;
+        return null
     }
 }
