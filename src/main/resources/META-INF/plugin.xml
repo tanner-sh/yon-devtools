@@ -115,12 +115,27 @@
                 id="dev.bip.config"
                 text="旗舰版环境配置…"/>
 
+        <action class="com.tanner.bip.deps.action.SyncBipBackendDepsAction"
+                description="生成并绑定项目级 .yoncode/settings.xml 并同步后端 Maven 依赖与源码"
+                icon="AllIcons.Actions.Refresh"
+                id="dev.bip.deps.backend"
+                text="同步后端 Maven 依赖"/>
+
+        <action class="com.tanner.bip.deps.action.InstallBipFrontendDepsAction"
+                description="生成前端子工程项目级 .npmrc 并在隔离控制台执行 npm install"
+                icon="AllIcons.Actions.Download"
+                id="dev.bip.deps.frontend"
+                text="安装前端 npm 依赖…"/>
+
         <group description="YonBIP 旗舰版开发辅助与联调工具"
                icon="/img/logo.svg"
                id="dev.bip.group"
                popup="true"
                text="YonBIP 旗舰版">
             <reference id="dev.bip.config"/>
+            <separator/>
+            <reference id="dev.bip.deps.backend"/>
+            <reference id="dev.bip.deps.frontend"/>
         </group>
 
         <group class="com.tanner.debug.action.AppGroupAction"
@@ -223,6 +238,7 @@
     <idea-version since-build="242"/>
     <depends>com.intellij.modules.platform</depends>
     <depends>com.intellij.java</depends>
+    <depends optional="true" config-file="uap-dev-maven.xml">org.jetbrains.idea.maven</depends>
     <name>uap-dev</name>
     <vendor email="bianhuakai1994@gmail.com" url="https://tanner-sh.github.io/home/">tanner</vendor>
     <version>2.0.0-SNAPSHOT</version>

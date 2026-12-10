@@ -41,6 +41,7 @@ dependencies {
     intellijPlatform {
         intellijIdeaCommunity("2024.2.4")
         bundledPlugin("com.intellij.java")
+        bundledPlugin("org.jetbrains.idea.maven")
         testFramework(TestFrameworkType.Platform)
     }
 
