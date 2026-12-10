@@ -17,6 +17,7 @@ import com.intellij.openapi.roots.ModuleRootManager
 import com.intellij.openapi.roots.OrderRootType
 import com.intellij.openapi.vfs.VfsUtil
 import com.intellij.openapi.vfs.VirtualFileManager
+import com.intellij.openapi.vfs.encoding.EncodingProjectManager
 import com.tanner.base.BusinessException
 import com.tanner.bip.client.BipNetworkUtil
 import com.tanner.bip.config.BipCredentialStore
@@ -82,6 +83,12 @@ object YmsRunConfigGenerator {
         val home = params.ymsHome.toAbsolutePath().toString()
         val lines = mutableListOf<String>()
         lines.add("-Dfile.encoding=UTF-8")
+        lines.add("-Dsun.stdout.encoding=UTF-8")
+        lines.add("-Dsun.stderr.encoding=UTF-8")
+        if (params.jdkFeatureVersion >= 19) {
+            lines.add("-Dstdout.encoding=UTF-8")
+            lines.add("-Dstderr.encoding=UTF-8")
+        }
         lines.add(quoteProp("javax.net.ssl.trustStore", "$home/cacerts"))
         lines.add("-Dapp.metainfo.ping_connect_timeout=200")
         lines.add(quoteProp("YMS_WORK_PATH", "$home/workarea"))
@@ -130,6 +137,15 @@ object YmsRunConfigGenerator {
     }
 
     @JvmStatic
+    fun resolveShortenCommandLine(jdkFeatureVersion: Int): ShortenCommandLine {
+        return if (jdkFeatureVersion >= 9) {
+            ShortenCommandLine.ARGS_FILE
+        } else {
+            ShortenCommandLine.CLASSPATH_FILE
+        }
+    }
+
+    @JvmStatic
     @Throws(BusinessException::class)
     fun createOrUpdateRunConfiguration(
         project: Project,
@@ -171,6 +187,7 @@ object YmsRunConfigGenerator {
             jdkFeatureVersion = jdkFeature
         )
 
+        ensureUtf8ProjectEncoding(project)
         val launcherModule = ensureLauncherBootstrapModule(project, ymsHome, ymsJar)
         val runManager = RunManager.getInstance(project)
         val existing = runManager.findConfigurationByName(DEFAULT_RUN_CONFIG_NAME)
@@ -190,7 +207,7 @@ object YmsRunConfigGenerator {
         appConf.vmParameters = buildVmParameters(launchParams)
         appConf.envs = buildEnvironmentVariables(launchParams)
         appConf.isPassParentEnvs = true
-        appConf.shortenCommandLine = ShortenCommandLine.CLASSPATH_FILE
+        appConf.shortenCommandLine = resolveShortenCommandLine(jdkFeature)
 
         if (existing == null) {
             runManager.addConfiguration(runnerSettings)
@@ -247,6 +264,23 @@ object YmsRunConfigGenerator {
             app.invokeAndWait(task)
         }
         return resolvedModule ?: throw BusinessException("创建 YMS 启动引导模块失败")
+    }
+
+    private fun ensureUtf8ProjectEncoding(project: Project) {
+        val task = Runnable {
+            runCatching {
+                val encMgr = EncodingProjectManager.getInstance(project)
+                if (!encMgr.defaultCharsetName.equals("UTF-8", ignoreCase = true)) {
+                    encMgr.defaultCharsetName = "UTF-8"
+                }
+            }
+        }
+        val app = ApplicationManager.getApplication()
+        if (app.isDispatchThread) {
+            task.run()
+        } else {
+            app.invokeAndWait(task)
+        }
     }
 
     private fun quoteProp(key: String, value: String): String {

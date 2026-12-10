@@ -1,5 +1,6 @@
 package com.tanner.bip.yms;
 
+import com.intellij.execution.ShortenCommandLine;
 import com.tanner.bip.config.BipProjectSdkHelper;
 import org.junit.Assert;
 import org.junit.Rule;
@@ -37,7 +38,12 @@ public class YmsRunConfigGeneratorTest {
 
         String vm = YmsRunConfigGenerator.buildVmParameters(params);
         Assert.assertTrue(vm.contains("-Dfile.encoding=UTF-8"));
+        Assert.assertTrue(vm.contains("-Dsun.stdout.encoding=UTF-8"));
+        Assert.assertTrue(vm.contains("-Dstdout.encoding=UTF-8"));
         Assert.assertTrue(vm.contains("-Djavax.net.ssl.trustStore=\"/tmp/my project/yms-home/cacerts\""));
+        Assert.assertEquals(ShortenCommandLine.ARGS_FILE, YmsRunConfigGenerator.resolveShortenCommandLine(21));
+        Assert.assertEquals(ShortenCommandLine.ARGS_FILE, YmsRunConfigGenerator.resolveShortenCommandLine(17));
+        Assert.assertEquals(ShortenCommandLine.CLASSPATH_FILE, YmsRunConfigGenerator.resolveShortenCommandLine(8));
         Assert.assertTrue(vm.contains("-Dserver.port=62871"));
         Assert.assertTrue(vm.contains("-Duse_local_conf=true"));
         Assert.assertTrue(vm.contains("-Drdbga=bW9kQSwvbW9kQUAxOTIuMTY4LjEuMjA6NjI4NzE="));

@@ -10,6 +10,7 @@ import com.intellij.openapi.roots.ProjectRootManager
 import com.intellij.openapi.roots.ui.configuration.ProjectStructureConfigurable
 import com.intellij.openapi.ui.Messages
 import com.intellij.openapi.util.SystemInfo
+import com.intellij.openapi.vfs.encoding.EncodingProjectManager
 import com.tanner.bip.deps.BipMavenSettingsService
 import com.tanner.ui.UapNotifications
 import java.nio.charset.StandardCharsets
@@ -250,6 +251,12 @@ object BipProjectSdkHelper {
                 targetSdk = created
             }
             ProjectRootManager.getInstance(project).projectSdk = targetSdk
+            runCatching {
+                val encMgr = EncodingProjectManager.getInstance(project)
+                if (!encMgr.defaultCharsetName.equals("UTF-8", ignoreCase = true)) {
+                    encMgr.defaultCharsetName = "UTF-8"
+                }
+            }
         }
         return targetSdk!!
     }
