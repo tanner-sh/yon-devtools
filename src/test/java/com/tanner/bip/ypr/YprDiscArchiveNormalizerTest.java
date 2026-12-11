@@ -189,6 +189,27 @@ public class YprDiscArchiveNormalizerTest {
                 () -> YprDiscArchiveNormalizer.normalizeArchive(rawEvilTar, discEvil)
         );
         assertTrue("Outside directory must survive tampered Application ypr.xml <code>", Files.isRegularFile(victimFile));
+
+        // 5. Normalizing an exploded sibling build directory containing hard-linked files MUST NOT mutate original inode permissions or content!
+        Path discHardlink = createDiscWithConfig("c-hl", "硬链接隔离", "c.5.0.2509", false);
+        Path rawHlTar = createSimulatedV1ProductBuild(discHardlink, "c-hl", "c.5.0.2509", "10405002509", "20261211180000");
+        Path sourceReadonlyJar = discHardlink.resolve("original-readonly.jar");
+        Files.writeString(sourceReadonlyJar, "immutable-jar", StandardCharsets.UTF_8);
+        Set<PosixFilePermission> mode0600 = Set.of(PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE);
+        Files.setPosixFilePermissions(sourceReadonlyJar, mode0600);
+
+        Path explodedJarSlot = discHardlink.resolve(
+                "output/Product/c-hl_c.5.0.2509_20261211180000/MavenRepo/commons-codec/commons-codec/1.15/commons-codec-1.15.jar"
+        );
+        Files.deleteIfExists(explodedJarSlot);
+        Files.createLink(explodedJarSlot, sourceReadonlyJar);
+
+        YprDiscArchiveNormalizer.normalizeArchive(rawHlTar, discHardlink);
+        assertEquals(
+                "Original hard-linked file permissions must remain 0600 (never mutated to 0755 by normalizer!)",
+                mode0600,
+                Files.getPosixFilePermissions(sourceReadonlyJar)
+        );
     }
 
     private Path createDiscWithConfig(String code, String name, String showVersion, boolean needMultilang) throws Exception {

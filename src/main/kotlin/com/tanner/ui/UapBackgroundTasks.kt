@@ -11,6 +11,7 @@ import com.intellij.openapi.project.Project
 object UapBackgroundTasks {
 
     @JvmStatic
+    @JvmOverloads
     fun <T> run(
         project: Project?,
         title: String,
@@ -22,7 +23,8 @@ object UapBackgroundTasks {
         onSuccess: (T) -> Unit,
         onFailure: ((Throwable) -> Unit)? = null,
         onCanceled: (() -> Unit)? = null,
-        errorNotificationTitle: String = "操作执行失败"
+        errorNotificationTitle: String = "操作执行失败",
+        onFinally: (() -> Unit)? = null
     ) {
         onUiPrepare?.invoke()
         val task = object : Task.Backgroundable(project, title, cancellable) {
@@ -85,6 +87,10 @@ object UapBackgroundTasks {
                         )
                     }
                 }
+            }
+
+            override fun onFinished() {
+                onFinally?.invoke()
             }
         }
         ProgressManager.getInstance().run(task)

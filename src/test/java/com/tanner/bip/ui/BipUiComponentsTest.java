@@ -158,9 +158,58 @@ public class BipUiComponentsTest extends BasePlatformTestCase {
                         "tok_bound_to_one",
                         com.tanner.bip.config.BipCredentialStore.getManualSessionCookie(getProject(), "https://wb-one.example.com")
                 );
+
+                // Even if user edits manualCookieField on wb-one and undoes back to tok_bound_to_one BEFORE changing URL to wb-three,
+                // switching URL must clear the field and never bind wb-one's cookie to wb-three!
+                settings.getState().setWorkbenchUrl("https://wb-one.example.com");
+                panel.reset();
+                assertEquals("tok_bound_to_one", new String(panel.getManualCookieField().getPassword()));
+                panel.getManualCookieField().setText("tok_bound_to_one_edited");
+                panel.getManualCookieField().setText("tok_bound_to_one");
+                panel.getWorkbenchUrlField().setText("https://wb-three.example.com");
+                assertEquals(
+                        "Changing workbench URL must immediately clear manual cookie typed under previous URL",
+                        "",
+                        new String(panel.getManualCookieField().getPassword())
+                );
+                panel.apply();
+                org.junit.Assert.assertThrows(
+                        com.tanner.base.BusinessException.class,
+                        () -> com.tanner.bip.client.BipHttpClient.resolveCookieOrThrow(getProject(), "https://wb-three.example.com")
+                );
             } finally {
                 panel.dispose();
             }
+
+            // UapBackgroundTasks.run onFinally executes cleanup even when disposed check skips onSuccess!
+            java.util.concurrent.atomic.AtomicBoolean finallyCalled = new java.util.concurrent.atomic.AtomicBoolean(false);
+            java.util.concurrent.atomic.AtomicBoolean successCalled = new java.util.concurrent.atomic.AtomicBoolean(false);
+            UapBackgroundTasks.run(
+                    getProject(),
+                    "disposed-cleanup-test",
+                    true,
+                    () -> true, // simulate disposed/unavailable UI before onSuccess!
+                    null,
+                    null,
+                    indicator -> "work-done",
+                    val -> {
+                        successCalled.set(true);
+                        return kotlin.Unit.INSTANCE;
+                    },
+                    null,
+                    null,
+                    "err",
+                    () -> {
+                        finallyCalled.set(true);
+                        return kotlin.Unit.INSTANCE;
+                    }
+            );
+            long cleanupDeadline = System.currentTimeMillis() + 5000L;
+            while (!finallyCalled.get() && System.currentTimeMillis() < cleanupDeadline) {
+                PlatformTestUtil.dispatchAllInvocationEventsInIdeEventQueue();
+            }
+            assertTrue("onFinally must always fire to release locks & staging directories", finallyCalled.get());
+            assertFalse("onSuccess must be skipped when disposed", successCalled.get());
 
             // Key-scoped AK/SK storage keeps per-disc distinct AK/SK pairs isolated from project default AK/SK
             settings.getState().setAccessKey("ak-project-default");

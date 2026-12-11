@@ -48,6 +48,7 @@ import javax.swing.JButton
 import javax.swing.JComponent
 import javax.swing.JList
 import kotlin.io.path.isDirectory
+import kotlin.io.path.isRegularFile
 
 class YprDiscCenterDialog(private val project: Project) : DialogWrapper(project, true) {
 
@@ -425,9 +426,13 @@ class YprDiscCenterDialog(private val project: Project) : DialogWrapper(project,
         }
 
         var stagingDiscRef: Path? = null
+        val cleanedUp = java.util.concurrent.atomic.AtomicBoolean(false)
+        val handedOffToChildProcess = java.util.concurrent.atomic.AtomicBoolean(false)
         val cleanupBuildWorkspace = {
-            stagingDiscRef?.let { YonDevToolsPaths.deleteRecursivelyQuietly(it) }
-            YprArtifactCollector.releaseDiscBuildLock(discDir)
+            if (cleanedUp.compareAndSet(false, true)) {
+                stagingDiscRef?.let { YonDevToolsPaths.deleteRecursivelyQuietly(it) }
+                YprArtifactCollector.releaseDiscBuildLock(discDir)
+            }
         }
 
         val scriptSourceDir: Path?
@@ -550,14 +555,6 @@ class YprDiscCenterDialog(private val project: Project) : DialogWrapper(project,
                         strictSelectedOnly = strictPatchPrune
                     )
 
-                    // Persist newly staged selected artifacts & scoped YMS cache back to source disc without deleting unselected modules
-                    YprArtifactCollector.syncSelectedStagedArtifactsToSourceDisc(
-                        stagingDiscDir = stagingDiscDir,
-                        sourceDiscDirectory = discDir,
-                        selectedModuleCodes = selectedCodes,
-                        syncScriptsAndYmsCache = true
-                    )
-
                     val req = YprCtlMavenResolver.YprCtlRequest(
                         mode = mode,
                         discDirectory = stagingDiscDir,
@@ -587,6 +584,7 @@ class YprDiscCenterDialog(private val project: Project) : DialogWrapper(project,
                 val stagingOutDir = stagingDiscDir.resolve("output")
                 val realOutDir = discDir.resolve("output")
                 try {
+                    handedOffToChildProcess.set(true)
                     BipProcessConsoleRunner.runInRunToolWindow(
                         project = project,
                         tabTitle = "YonBIP YPR:${mode.name} ($discName / $showVer)",
@@ -612,11 +610,19 @@ class YprDiscCenterDialog(private val project: Project) : DialogWrapper(project,
                                         verification.producedArchives,
                                         stagingDiscDir
                                     ).ifEmpty { verification.producedArchives }
-                                    YprArtifactCollector.publishProducedArchivesToSourceDisc(
+                                    val published = YprArtifactCollector.publishProducedArchivesToSourceDisc(
                                         producedArchivesInStaging = normalizedInStaging,
                                         stagingDiscDir = stagingDiscDir,
                                         sourceDiscDirectory = discDir
                                     )
+                                    // Write back newly built selected module artifacts ONLY after the disc archive is verified & published!
+                                    YprArtifactCollector.syncSelectedStagedArtifactsToSourceDisc(
+                                        stagingDiscDir = stagingDiscDir,
+                                        sourceDiscDirectory = discDir,
+                                        selectedModuleCodes = selectedCodes,
+                                        syncScriptsAndYmsCache = true
+                                    )
+                                    published
                                 } finally {
                                     cleanupBuildWorkspace()
                                 }
@@ -633,7 +639,8 @@ class YprDiscCenterDialog(private val project: Project) : DialogWrapper(project,
                                 )
                             },
                             onCanceled = { cleanupBuildWorkspace() },
-                            errorNotificationTitle = "YPR 出盘归档标准化失败 ($discName)"
+                            errorNotificationTitle = "YPR 出盘归档标准化失败 ($discName)",
+                            onFinally = { cleanupBuildWorkspace() }
                         )
                     }
                 } catch (e: Throwable) {
@@ -646,7 +653,13 @@ class YprDiscCenterDialog(private val project: Project) : DialogWrapper(project,
                 }
             },
             onCanceled = { cleanupBuildWorkspace() },
-            errorNotificationTitle = "YPR 制品归集或构建准备失败"
+            errorNotificationTitle = "YPR 制品归集或构建准备失败",
+            onFinally = {
+                // Guarantees lock & secret-bearing staging dir are cleaned up even if Project was closed before onSuccess ran!
+                if (!handedOffToChildProcess.get()) {
+                    cleanupBuildWorkspace()
+                }
+            }
         )
     }
 
@@ -659,7 +672,12 @@ class YprDiscCenterDialog(private val project: Project) : DialogWrapper(project,
         )?.trim().orEmpty()
         if (rawName.isEmpty()) return
         val safeName = rawName.replace(Regex("[^a-zA-Z0-9._-]"), "-")
-        YprProductYamlModel.ensureDiscLayout(workspaceRoot, safeName) { createDefaultProductConfig(safeName) }
+        YprProductYamlModel.ensureDiscLayout(
+            workspaceRoot = workspaceRoot,
+            discName = safeName,
+            defaultConfigSupplier = { createDefaultProductConfig(safeName) },
+            secretPersister = { legacyAk, legacySk -> persistMigratedDiscSecret(legacyAk, legacySk, isAuthoritative = true) }
+        )
 
         val all = YprProductYamlModel.listDiscNames(workspaceRoot)
         discCombo.model = DefaultComboBoxModel(all.toTypedArray())
@@ -679,7 +697,22 @@ class YprDiscCenterDialog(private val project: Project) : DialogWrapper(project,
     private fun materializeCurrentDiscDirectory(): Path? {
         val name = selectedDiscName()
         if (name.isEmpty()) return null
-        return YprProductYamlModel.ensureDiscLayout(workspaceRoot, name) { createDefaultProductConfig(name) }
+        return YprProductYamlModel.ensureDiscLayout(
+            workspaceRoot = workspaceRoot,
+            discName = name,
+            defaultConfigSupplier = { createDefaultProductConfig(name) },
+            secretPersister = { legacyAk, legacySk -> persistMigratedDiscSecret(legacyAk, legacySk, isAuthoritative = true) }
+        )
+    }
+
+    private fun persistMigratedDiscSecret(legacyAk: String, legacySk: String, isAuthoritative: Boolean): Boolean {
+        val projectDefaultAk = BipProjectSettings.getInstance(project).state.accessKey.trim()
+        val effectiveAk = legacyAk.trim().ifBlank { projectDefaultAk }
+        if (!isAuthoritative && BipCredentialStore.getAccessSecretForKey(project, effectiveAk).isNotBlank()) {
+            // Non-authoritative residual .properties secret (when product.yaml already exists cleanly) must not overwrite an existing stored secret!
+            return true
+        }
+        return BipCredentialStore.setAccessSecretForKey(project, effectiveAk, legacySk)
     }
 
     private fun createDefaultProductConfig(discName: String): YprProductYamlModel.YprProductConfig {
@@ -700,11 +733,19 @@ class YprDiscCenterDialog(private val project: Project) : DialogWrapper(project,
     private fun loadSelectedDiscIntoForm() {
         val discName = selectedDiscName()
         if (discName.isEmpty()) return
-        selectedDiscPath()?.takeIf { it.isDirectory() }?.let { existingDiscDir ->
-            val projectDefaultAk = BipProjectSettings.getInstance(project).state.accessKey.trim()
-            YprProductYamlModel.migrateAndScrubAllPlaintextSecrets(existingDiscDir) { legacyAk, legacySk ->
-                val effectiveAk = legacyAk.ifBlank { projectDefaultAk }
-                BipCredentialStore.setAccessSecretForKey(project, effectiveAk, legacySk)
+        val candidateDiscDir = selectedDiscPath()
+        if (candidateDiscDir != null) {
+            val rootLegacyProps = if (!candidateDiscDir.isDirectory()) {
+                workspaceRoot.resolve(YprProductYamlModel.LEGACY_DISK_APP_PROPERTIES_REL)
+                    .takeIf { it.isRegularFile() }
+            } else {
+                null
+            }
+            YprProductYamlModel.migrateAndScrubAllPlaintextSecretsWithSourcePriority(
+                discDir = candidateDiscDir,
+                legacyRootDiskProps = rootLegacyProps
+            ) { legacyAk, legacySk, isAuthoritative ->
+                persistMigratedDiscSecret(legacyAk, legacySk, isAuthoritative)
             }
         }
         val cfg = try {

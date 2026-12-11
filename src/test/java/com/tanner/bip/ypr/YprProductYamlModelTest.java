@@ -435,5 +435,62 @@ public class YprProductYamlModelTest {
         assertTrue(scrubbedAppProps.contains("# comment preserved"));
         assertTrue(scrubbedAppProps.contains("productCode=c-ext-demo"));
         assertFalse(scrubbedLegacyProps.contains("sk-in-legacy-props"));
+
+        // Priority conflict: when product.yaml and legacy .properties both have secrets for the SAME AK,
+        // product.yaml's current secret MUST win (never overwritten by stale .properties!), and escaped/multiline keys are scrubbed!
+        Path conflictDisc = tempFolder.newFolder("disc-priority-conflict").toPath();
+        Files.writeString(
+                conflictDisc.resolve("product.yaml"),
+                """
+                code: c-prio
+                name: 优先级测试
+                showVersion: c.6.0.2605
+                ymsConfig:
+                  ymsConsoleUrl: https://yms.example.com
+                  ymsConsoleAccessKey: ak-shared
+                  ymsConsoleAccessSecret: sk-newest-from-yaml
+                """,
+                StandardCharsets.UTF_8
+        );
+        Files.writeString(
+                conflictDisc.resolve("application.properties"),
+                "yms\\.console\\.accessKey = ak-shared\nyms\\.console\\.accessSecret = sk-stale-escaped-key\n",
+                StandardCharsets.UTF_8
+        );
+        Files.writeString(
+                conflictDisc.resolve("product.properties"),
+                "ymsConsoleAccessKey=ak-shared\nymsConfig.\\\n  ymsConsoleAccessSecret=sk-stale-multiline-key\n",
+                StandardCharsets.UTF_8
+        );
+
+        java.util.Map<String, String> persistedMap = new java.util.LinkedHashMap<>();
+        YprProductYamlModel.migrateAndScrubAllPlaintextSecrets(conflictDisc, (ak, sk) -> {
+            persistedMap.put(ak, sk);
+            return true;
+        });
+        assertEquals("product.yaml secret must not be overwritten by stale .properties!", "sk-newest-from-yaml", persistedMap.get("ak-shared"));
+        java.util.Properties checkAppProps = new java.util.Properties();
+        checkAppProps.load(Files.newBufferedReader(conflictDisc.resolve("application.properties"), StandardCharsets.UTF_8));
+        assertEquals("", checkAppProps.getProperty("yms.console.accessSecret", ""));
+        java.util.Properties checkProdProps = new java.util.Properties();
+        checkProdProps.load(Files.newBufferedReader(conflictDisc.resolve("product.properties"), StandardCharsets.UTF_8));
+        assertEquals("", checkProdProps.getProperty("ymsConfig.ymsConsoleAccessSecret", ""));
+
+        // First-time disc creation from legacy root disk/application.properties migrates secret and scrubs root file
+        Path rootMigrateWs = tempFolder.newFolder("ws-first-root-migrate").toPath();
+        Files.createDirectories(rootMigrateWs.resolve("disk"));
+        Files.writeString(
+                rootMigrateWs.resolve("disk/application.properties"),
+                "productCode=c-root-mig\nshowVersion=c.5.0.2507\nyms.console.accessKey=ak-root-only\nyms.console.accessSecret=sk-root-only\n",
+                StandardCharsets.UTF_8
+        );
+        java.util.Map<String, String> rootPersisted = new java.util.LinkedHashMap<>();
+        Path newDiscFromRoot = YprProductYamlModel.ensureDiscLayout(rootMigrateWs, "c-root-mig", null, (ak, sk) -> {
+            rootPersisted.put(ak, sk);
+            return true;
+        });
+        assertEquals("sk-root-only", rootPersisted.get("ak-root-only"));
+        assertFalse(Files.readString(newDiscFromRoot.resolve("product.yaml"), StandardCharsets.UTF_8).contains("sk-root-only"));
+        assertFalse(Files.readString(rootMigrateWs.resolve("disk/application.properties"), StandardCharsets.UTF_8).contains("sk-root-only"));
     }
 }

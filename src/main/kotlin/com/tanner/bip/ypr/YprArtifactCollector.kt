@@ -108,7 +108,13 @@ object YprArtifactCollector {
             val srcSub = normSource.resolve(sub)
             val dstSub = stagingDir.resolve(sub)
             if (srcSub.isDirectory()) {
-                linkOrCopyDirectoryTree(srcSub, dstSub)
+                val onlyArchivesFilter: ((Path) -> Boolean)? = if (sub == "output") {
+                    // Only link baseline .tar.gz archives in output/, skipping any legacy exploded folders
+                    { file -> file.fileName.toString().endsWith(".tar.gz") }
+                } else {
+                    null
+                }
+                linkOrCopyDirectoryTree(srcSub, dstSub, onlyArchivesFilter)
             } else {
                 Files.createDirectories(dstSub)
             }
@@ -123,7 +129,8 @@ object YprArtifactCollector {
     }
 
     /**
-     * Syncs only the newly built [selectedModuleCodes] from [stagingDiscDir] back to [sourceDiscDirectory]
+     * Atomically replaces each selected module directory in [sourceDiscDirectory]`/package/` from [stagingDiscDir]
+     * (building a complete sibling temp directory first and swapping via `Files.move`, rolling back on failure),
      * without ever deleting unselected modules in [sourceDiscDirectory]`/package/`.
      */
     @JvmStatic
@@ -144,8 +151,7 @@ object YprArtifactCollector {
             val stagedMod = resolveSafePackageModuleDir(normStaging, code)
             if (stagedMod.isDirectory()) {
                 val targetMod = resolveSafePackageModuleDir(normSource, code)
-                YonDevToolsPaths.deleteRecursivelyQuietly(targetMod)
-                copyDirectoryTree(stagedMod, targetMod)
+                replaceDirectoryAtomically(stagedMod, targetMod)
             }
         }
         if (syncScriptsAndYmsCache) {
@@ -156,8 +162,37 @@ object YprArtifactCollector {
             val stagedYmsCache = normStaging.resolve(LOCAL_YMS_APPS_DIR_REL)
             val targetYmsCache = normSource.resolve(LOCAL_YMS_APPS_DIR_REL)
             if (stagedYmsCache.isDirectory()) {
-                YonDevToolsPaths.deleteRecursivelyQuietly(targetYmsCache)
-                copyDirectoryTree(stagedYmsCache, targetYmsCache)
+                replaceDirectoryAtomically(stagedYmsCache, targetYmsCache)
+            }
+        }
+    }
+
+    private fun replaceDirectoryAtomically(sourceDir: Path, targetDir: Path) {
+        val normTarget = targetDir.toAbsolutePath().normalize()
+        val parent = normTarget.parent ?: throw BusinessException("无效的目录替换路径: $targetDir")
+        Files.createDirectories(parent)
+        val tmpNew = parent.resolve(".${normTarget.fileName}.sync-${UUID.randomUUID().toString().take(8)}.tmp")
+        var backupOld: Path? = null
+        try {
+            Files.createDirectories(tmpNew)
+            copyDirectoryTree(sourceDir, tmpNew)
+            if (normTarget.exists()) {
+                val bak = parent.resolve(".${normTarget.fileName}.bak-${System.nanoTime()}")
+                Files.move(normTarget, bak, StandardCopyOption.REPLACE_EXISTING)
+                backupOld = bak
+            }
+            try {
+                Files.move(tmpNew, normTarget, StandardCopyOption.REPLACE_EXISTING)
+            } catch (moveErr: Exception) {
+                if (backupOld != null && backupOld.exists() && !normTarget.exists()) {
+                    runCatching { Files.move(backupOld, normTarget, StandardCopyOption.REPLACE_EXISTING) }
+                }
+                throw BusinessException("更新制品目录失败: ${moveErr.message}", moveErr)
+            }
+            backupOld?.let { YonDevToolsPaths.deleteRecursivelyQuietly(it) }
+        } finally {
+            if (tmpNew.exists()) {
+                YonDevToolsPaths.deleteRecursivelyQuietly(tmpNew)
             }
         }
     }
@@ -201,16 +236,24 @@ object YprArtifactCollector {
         return published
     }
 
-    private fun linkOrCopyDirectoryTree(sourceDir: Path, targetDir: Path) {
+    private fun linkOrCopyDirectoryTree(
+        sourceDir: Path,
+        targetDir: Path,
+        fileFilter: ((Path) -> Boolean)? = null
+    ) {
+        Files.createDirectories(targetDir)
         Files.walkFileTree(sourceDir, object : SimpleFileVisitor<Path>() {
             override fun preVisitDirectory(dir: Path, attrs: BasicFileAttributes): FileVisitResult {
-                val rel = sourceDir.relativize(dir)
-                Files.createDirectories(targetDir.resolve(rel))
+                if (fileFilter == null) {
+                    val rel = sourceDir.relativize(dir)
+                    Files.createDirectories(targetDir.resolve(rel))
+                }
                 return FileVisitResult.CONTINUE
             }
 
             override fun visitFile(file: Path, attrs: BasicFileAttributes): FileVisitResult {
                 if (file.fileName?.toString() == ".DS_Store") return FileVisitResult.CONTINUE
+                if (fileFilter != null && !fileFilter(file)) return FileVisitResult.CONTINUE
                 val rel = sourceDir.relativize(file)
                 val dest = targetDir.resolve(rel)
                 Files.createDirectories(dest.parent)

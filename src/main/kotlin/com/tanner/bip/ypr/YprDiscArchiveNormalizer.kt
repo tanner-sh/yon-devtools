@@ -105,11 +105,15 @@ object YprDiscArchiveNormalizer {
 
         var tempExtractRoot: Path? = null
         try {
+            // Always work inside an isolated temporary directory (copying siblingBuildDir instead of mutating it in-place)
+            // so any hard-linked files in siblingBuildDir NEVER have their permissions or XML contents mutated!
+            val tmp = Files.createTempDirectory("ypr-norm-")
+            tempExtractRoot = tmp
             val workingBuildDir = if (siblingBuildDir.isDirectory()) {
-                siblingBuildDir
+                val copiedBuildDir = tmp.resolve(requireSafeArchiveSegment(rawPkgName, "出盘构建目录名"))
+                copyExplodedDirectoryUnlinked(siblingBuildDir, copiedBuildDir)
+                copiedBuildDir
             } else {
-                val tmp = Files.createTempDirectory("ypr-norm-")
-                tempExtractRoot = tmp
                 extractTarGzToDirectory(normArchive, tmp)
                 val topChildren = Files.list(tmp).use { it.toList() }
                 if (topChildren.size == 1 && topChildren[0].isDirectory()) topChildren[0] else tmp
@@ -183,6 +187,25 @@ object YprDiscArchiveNormalizer {
             throw BusinessException("$fieldLabel 越界，已拒绝操作预期目录外路径: $resolved")
         }
         return resolved
+    }
+
+    private fun copyExplodedDirectoryUnlinked(sourceDir: Path, targetDir: Path) {
+        Files.createDirectories(targetDir)
+        Files.walkFileTree(sourceDir, object : SimpleFileVisitor<Path>() {
+            override fun preVisitDirectory(dir: Path, attrs: BasicFileAttributes): FileVisitResult {
+                val rel = sourceDir.relativize(dir)
+                Files.createDirectories(targetDir.resolve(rel))
+                return FileVisitResult.CONTINUE
+            }
+
+            override fun visitFile(file: Path, attrs: BasicFileAttributes): FileVisitResult {
+                val rel = sourceDir.relativize(file)
+                val dest = targetDir.resolve(rel)
+                Files.createDirectories(dest.parent)
+                Files.copy(file, dest, StandardCopyOption.REPLACE_EXISTING)
+                return FileVisitResult.CONTINUE
+            }
+        })
     }
 
     internal fun normalizeExplodedBuildDirectory(

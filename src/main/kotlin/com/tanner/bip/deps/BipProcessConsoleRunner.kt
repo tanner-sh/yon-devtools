@@ -48,10 +48,17 @@ object BipProcessConsoleRunner {
         val handler = OSProcessHandler(commandLine)
         ProcessTerminatedListener.attach(handler)
 
+        val finishedNotified = java.util.concurrent.atomic.AtomicBoolean(false)
+        val notifyFinishedOnce: (Int) -> Unit = { code ->
+            if (onFinished != null && finishedNotified.compareAndSet(false, true)) {
+                onFinished.invoke(code)
+            }
+        }
+
         if (onFinished != null) {
             handler.addProcessListener(object : ProcessListener {
                 override fun processTerminated(event: ProcessEvent) {
-                    onFinished.invoke(event.exitCode)
+                    notifyFinishedOnce(event.exitCode)
                 }
             })
         }
@@ -61,6 +68,7 @@ object BipProcessConsoleRunner {
                 if (!handler.isProcessTerminated) {
                     handler.destroyProcess()
                 }
+                notifyFinishedOnce(-1)
                 return@invokeLater
             }
             val executor: Executor = DefaultRunExecutor.getRunExecutorInstance()
