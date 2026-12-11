@@ -167,6 +167,7 @@ class ScriptExportDlg(event: AnActionEvent) : DialogWrapper(event.project) {
                 ).export(exportPath, heavyNodeCode, lightNodeCode, mdName, mdModule, indicator)
             },
             onSuccess = {
+                dataSourceComponent.rememberPasswordIfFallback(settings)
                 UapNotifications.notifyFileExported(
                     project,
                     "SQL 脚本导出完成",

@@ -230,6 +230,7 @@ class DataDictionaryExportDlg private constructor(
                 }
             },
             onSuccess = { tables ->
+                dataSourceComponent.rememberPasswordIfFallback(settings)
                 val rows = tables.mapIndexed { idx, info ->
                     arrayOf<Any?>(idx + 1, true, info.tableName, info.comment)
                 }

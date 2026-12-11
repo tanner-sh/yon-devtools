@@ -173,8 +173,8 @@ public class UapNativeUiComponentsTest extends BasePlatformTestCase {
         assertFalse(MyChooseByNameItemProvider.matches(item, "nonexistent"));
     }
 
-    public void testDataSourceMutationsStayInMemoryUntilApplyAndDoNotWriteOnCancel() throws Exception {
-        Path tempHome = Files.createTempDirectory("uap-ds-defer-test");
+    public void testManagerModeIsStrictlyReadOnlyPopulatesOverviewTableAndNeverWritesPropXml() throws Exception {
+        Path tempHome = Files.createTempDirectory("uap-ds-readonly-test");
         Path binDir = Files.createDirectories(tempHome.resolve("ierp/bin"));
         byte[] originalPropBytes = "<root><dataSource><dataSourceName>nc65</dataSourceName></dataSource></root>"
                 .getBytes(StandardCharsets.UTF_8);
@@ -190,7 +190,9 @@ public class UapNativeUiComponentsTest extends BasePlatformTestCase {
             environment.setUapHomePath(tempHome.toString());
             panel.homeField().setText(tempHome.toString());
             UapDataSourceComponent ds = panel.getDataSourceComponent();
-            ds.markDataSourcesLoaded(tempHome.toString(), originalPropBytes);
+
+            assertFalse("Detail host field must be read-only in MANAGER mode", ds.hostField().isEditable());
+            assertNotNull("SysConfig launcher button must be present", ds.getSysConfigBtn());
 
             DriverInfo mysqlDriver = new DriverInfo();
             mysqlDriver.setDriverType("MySQL8");
@@ -209,22 +211,20 @@ public class UapNativeUiComponentsTest extends BasePlatformTestCase {
             prodMeta.setUser("root");
             prodMeta.setPassword("secret");
             DataSourceUtil.fillCombo(ds.databaseBox(), new DataSourceMeta[]{prodMeta}, ds);
+            ds.markDataSourcesLoaded(tempHome.toString(), originalPropBytes);
 
-            // Merely selecting/inspecting a datasource should NOT mark settings dirty
+            assertEquals(1, ds.getOverviewTableModel().getRowCount());
+            assertEquals("nc65", ds.getOverviewTableModel().getValueAt(0, 0));
+
+            // Selecting/inspecting a datasource or saving NC Home must never mark dirty or touch prop.xml
             ds.databaseBox().setSelectedIndex(-1);
             ds.databaseBox().setSelectedIndex(0);
             assertFalse("Inspecting an existing datasource should not mark panel dirty", panel.isModified());
 
-            // Copy, promote to design, mark base, and remove must stay in-memory without touching prop.xml
-            ds.copyDataSourceInMemory("nc65_copy");
-            assertTrue("Copying datasource must mark panel modified", panel.isModified());
-            ds.markSelectedAsBaseInMemory();
-            ds.promoteSelectedToDesignInMemory();
-            assertEquals("design", ds.databaseBox().getSelectedItem());
-            ds.removeDataSourceInMemory("nc65_copy");
-
+            panel.setLibSynced(true);
+            assertEquals(UapDevConfigPanel.SaveOutcome.SAVED, panel.saveAll());
             org.junit.Assert.assertArrayEquals(
-                    "prop.xml on disk must remain untouched before Apply/OK (Cancel safe)",
+                    "prop.xml on disk must remain strictly untouched (all writes delegated to SysConfig)",
                     originalPropBytes,
                     Files.readAllBytes(propFile)
             );

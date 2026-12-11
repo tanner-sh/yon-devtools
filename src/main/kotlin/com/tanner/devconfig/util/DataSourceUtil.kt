@@ -11,7 +11,6 @@ import com.tanner.prop.entity.DataSourceMeta
 import com.tanner.prop.entity.ToolUtils
 import com.tanner.prop.xml.PropXml
 import com.tanner.ui.UapNotifications
-import java.io.File
 import java.nio.file.Files
 import java.nio.file.Path
 import java.text.MessageFormat
@@ -20,7 +19,7 @@ import javax.swing.DefaultComboBoxModel
 import javax.swing.JComboBox
 
 /**
- * 数据源初始化工具类
+ * 数据源只读加载与连接参数解析工具类（所有 prop.xml 修改均交由 NC Home 自带 SysConfig 处理）
  */
 object DataSourceUtil {
 
@@ -35,7 +34,7 @@ object DataSourceUtil {
             val snapshot = loadDataSourceSnapshot(homePath)
             applyDataSourceSnapshot(host, snapshot)
             host.markDataSourcesLoaded(homePath, snapshot.propXml)
-            host.reportDataSourceLoadStatus("已加载 " + snapshot.sourceMetas.size + " 个数据源", false)
+            host.reportDataSourceLoadStatus(formatLoadedSummary(snapshot), false)
         } catch (exception: Exception) {
             host.reportDataSourceLoadStatus("加载数据源配置失败：" + exception.message, true)
         }
@@ -47,19 +46,19 @@ object DataSourceUtil {
         val homePath = host.resolveHomePath()
         if (homePath == null || StringUtil.isEmptyOrSpaces(homePath)) {
             setLoading(host, false)
-            host.reportDataSourceLoadStatus("请选择包含 ierp/bin/prop.xml 的 NC Home 目录", false)
+            host.reportDataSourceLoadStatus("请选择有效的 NC Home 目录", false)
             return
         }
         setLoading(host, true)
         host.reportDataSourceLoadStatus("正在读取数据源配置…", false)
-        ApplicationManager.getApplication().executeOnPooledThread(Runnable {
+        ApplicationManager.getApplication().executeOnPooledThread {
             var snapshot: DataSourceSnapshot? = null
             var failure: Exception? = null
             try {
                 val loaded = loadDataSourceSnapshot(homePath)
                 snapshot = loaded
                 if (host.requirePropXmlFile && loaded.propXml == null) {
-                    throw BusinessException("找不到数据源配置: $homePath/ierp/bin/prop.xml")
+                    throw BusinessException("未找到 $homePath/ierp/bin/prop.xml（可点击“启动 SysConfig 配置”创建）")
                 }
             } catch (exception: Exception) {
                 failure = exception
@@ -84,9 +83,7 @@ object DataSourceUtil {
                         applyDataSourceSnapshot(host, finalSnapshot)
                         if (host.isCurrentDataSourceLoad(loadVersion)) {
                             host.markDataSourcesLoaded(homePath, finalSnapshot.propXml)
-                            host.reportDataSourceLoadStatus(
-                                "已加载 " + finalSnapshot.sourceMetas.size + " 个数据源", false
-                            )
+                            host.reportDataSourceLoadStatus(formatLoadedSummary(finalSnapshot), false)
                         }
                     }
                 } catch (exception: RuntimeException) {
@@ -97,12 +94,29 @@ object DataSourceUtil {
                     }
                 }
             }, ModalityState.any())
-        })
+        }
+    }
+
+    private fun formatLoadedSummary(snapshot: DataSourceSnapshot): String {
+        val undecodedCount = snapshot.sourceMetas.count { !it.isPasswordDecoded }
+        return if (undecodedCount > 0) {
+            "已加载 ${snapshot.sourceMetas.size} 个数据源（其中 $undecodedCount 个密码需在连库时手动确认）"
+        } else {
+            "已加载 ${snapshot.sourceMetas.size} 个数据源"
+        }
     }
 
     private fun loadDataSourceSnapshot(homePath: String): DataSourceSnapshot {
         val propXml = PropXml()
-        val driverInfos: Array<DatabaseDriverInfo>? = propXml.getDriverSet(homePath).database
+        val driverInfos: Array<DatabaseDriverInfo>? = runCatching {
+            propXml.getDriverSet(homePath).database
+        }.getOrElse { err ->
+            val propFile = Path.of(homePath, "ierp", "bin", "prop.xml")
+            if (!Files.exists(propFile)) {
+                throw err
+            }
+            null
+        }
         var sourceMetas: Array<DataSourceMeta> = emptyArray()
         val file = Path.of(homePath, "ierp", "bin", "prop.xml")
         var content: ByteArray? = null
@@ -220,7 +234,6 @@ object DataSourceUtil {
             host.currMeta, driver, host.hostField().text,
             host.portField().text, host.databaseNameField().text
         )
-        // ensureDataSourceLoaded 已校验 NC Home 非空
         val homePath = host.resolveHomePath() ?: throw BusinessException("请先设置 NC Home")
         return ConnectionSettings(
             homePath, driverClass, url,
@@ -231,8 +244,11 @@ object DataSourceUtil {
     @JvmStatic
     @Throws(BusinessException::class)
     fun resolveConnectionUrl(
-        meta: DataSourceMeta?, driver: DriverInfo, host: String,
-        port: String, database: String
+        meta: DataSourceMeta?,
+        driver: DriverInfo,
+        host: String,
+        port: String,
+        database: String
     ): String {
         val original: String? = if (meta != null && meta.driverClassName == driver.driverClass) {
             defaultIfBlank(meta.databaseUrl, null)
@@ -250,9 +266,10 @@ object DataSourceUtil {
             return ToolUtils.getODBCUrl(template, database)
         }
         val originalParts: Array<String?> = ToolUtils.getJDBCInfo(template)
-        if (original != null && host == (originalParts[0] ?: "")
-            && port == (originalParts[1] ?: "")
-            && database == (originalParts[2] ?: "")
+        if (original != null &&
+            host == (originalParts[0] ?: "") &&
+            port == (originalParts[1] ?: "") &&
+            database == (originalParts[2] ?: "")
         ) {
             return original
         }
@@ -264,8 +281,11 @@ object DataSourceUtil {
 
     @JvmRecord
     data class ConnectionSettings(
-        val homePath: String, val driverClass: String, val jdbcUrl: String,
-        val user: String, val password: String
+        val homePath: String,
+        val driverClass: String,
+        val jdbcUrl: String,
+        val user: String,
+        val password: String
     ) {
         override fun toString(): String = "ConnectionSettings[driverClass=$driverClass]"
     }
@@ -307,7 +327,16 @@ object DataSourceUtil {
         fillDBConnUrl(host, meta.databaseUrl)
         host.oidField().text = meta.oidMark ?: "XX"
         host.userField().text = meta.user ?: "sa"
-        host.passwordField().text = meta.password ?: "sa"
+        val effectivePassword = if (meta.isPasswordDecoded) {
+            meta.password ?: ""
+        } else {
+            UapDataSourceCredentialStore.getSavedPassword(
+                host.projectContext,
+                host.resolveHomePath(),
+                meta.dataSourceName
+            )
+        }
+        host.passwordField().text = effectivePassword
         host.baseDataSourceCheckBox()?.isSelected = meta.isBase
         host.developmentDataSourceCheckBox()?.isSelected = meta.isDesign
     }
@@ -337,33 +366,6 @@ object DataSourceUtil {
 
     @JvmStatic
     @Throws(BusinessException::class)
-    fun saveDesignDataSourceMeta(host: DataSourceViewHost) {
-        ensureDataSourceLoaded(host)
-        try {
-            if (host.currMeta != null) {
-                syncCurrDataSourceValue(host)
-            }
-            val nchome = host.resolveHomePath()
-            val filename = "$nchome/ierp/bin/prop.xml"
-            val file = File(filename)
-            if (!file.exists()) {
-                throw BusinessException("找不到数据源配置: $filename")
-            }
-            val dbBox = host.databaseBox()
-            val metas = collectDataSourcesForSave(dbBox, host.getDataSourceMetaMap())
-            val snapshot = host.getLoadedPropXml()
-                ?: throw BusinessException("当前 NC Home 的 prop.xml 尚未成功加载")
-            val updated = PropXml.saveMeta(filename, metas, nchome, snapshot)
-            host.markDataSourcesLoaded(nchome, updated)
-        } catch (e: BusinessException) {
-            throw e
-        } catch (e: Exception) {
-            throw BusinessException("保存数据源配置失败:\n" + e.message)
-        }
-    }
-
-    @JvmStatic
-    @Throws(BusinessException::class)
     fun ensureDataSourceLoaded(host: DataSourceViewHost) {
         if (host.isDataSourceLoading) {
             throw BusinessException("数据源配置正在加载，请稍候")
@@ -377,18 +379,6 @@ object DataSourceUtil {
         }
     }
 
-    @JvmStatic
-    @Throws(BusinessException::class)
-    fun collectDataSourcesForSave(
-        dbBox: JComboBox<String>,
-        sourceMap: Map<String, DataSourceMeta>
-    ): Array<DataSourceMeta> {
-        return Array(dbBox.itemCount) { i ->
-            val item: String? = dbBox.getItemAt(i)
-            sourceMap[item.toString()] ?: throw BusinessException("数据源列表与配置不一致: $item")
-        }
-    }
-
     private fun defaultIfBlank(str: String?, defaultStr: String?): String? =
         if (str == null || StringUtil.isEmptyOrSpaces(str)) defaultStr else str
 
@@ -399,5 +389,4 @@ object DataSourceUtil {
         val pos = str.indexOf(separator)
         return if (pos == -1) str else str.substring(0, pos)
     }
-
 }

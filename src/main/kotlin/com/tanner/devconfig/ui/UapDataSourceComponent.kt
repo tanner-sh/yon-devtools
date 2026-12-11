@@ -1,21 +1,22 @@
 package com.tanner.devconfig.ui
 
+import com.intellij.icons.AllIcons
 import com.intellij.openapi.Disposable
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.ui.ComboBox
-import com.intellij.openapi.ui.InputValidatorEx
-import com.intellij.openapi.ui.MessageDialogBuilder
 import com.intellij.openapi.ui.MessageType
-import com.intellij.openapi.ui.Messages
 import com.intellij.ui.DocumentAdapter
 import com.intellij.ui.JBColor
 import com.intellij.ui.components.JBCheckBox
 import com.intellij.ui.components.JBLabel
 import com.intellij.ui.components.JBPasswordField
+import com.intellij.ui.components.JBScrollPane
 import com.intellij.ui.components.JBTextField
+import com.intellij.ui.dsl.builder.Align
 import com.intellij.ui.dsl.builder.AlignX
 import com.intellij.ui.dsl.builder.RowLayout
 import com.intellij.ui.dsl.builder.panel
+import com.intellij.ui.table.JBTable
 import com.intellij.util.ui.JBUI
 import com.intellij.util.ui.UIUtil
 import com.tanner.base.BusinessException
@@ -26,10 +27,14 @@ import com.tanner.dbdriver.entity.DatabaseDriverInfo
 import com.tanner.dbdriver.entity.DriverInfo
 import com.tanner.devconfig.util.DataSourceUtil
 import com.tanner.devconfig.util.DataSourceUtil.ConnectionSettings
+import com.tanner.devconfig.util.SysConfigLauncher
+import com.tanner.devconfig.util.UapDataSourceCredentialStore
+import com.tanner.devconfig.util.UapPasswordDecoder
 import com.tanner.prop.entity.DataSourceMeta
 import com.tanner.prop.entity.ToolUtils
 import com.tanner.ui.UapBackgroundTasks
 import com.tanner.ui.UapNotifications
+import java.awt.Dimension
 import java.awt.FlowLayout
 import java.awt.event.ItemEvent
 import java.util.LinkedHashMap
@@ -38,16 +43,16 @@ import java.util.concurrent.atomic.AtomicLong
 import javax.swing.JButton
 import javax.swing.JCheckBox
 import javax.swing.JComboBox
-import javax.swing.JComponent
 import javax.swing.JPanel
 import javax.swing.JTextField
+import javax.swing.ListSelectionModel
 import javax.swing.event.DocumentEvent
+import javax.swing.table.DefaultTableModel
 
 /**
- * Self-contained UAP datasource UI + state component.
- *
- * - [Mode.MANAGER]: Full read-write editor with role toggles, copy, delete, and prop.xml persistence.
- * - [Mode.SELECTOR]: Single-row compact selector with connection summary + on-demand collapsible override fields.
+ * Reusable UAP datasource UI component available in two modes:
+ * - [Mode.MANAGER]: Read-only datasource overview table + connection inspector + one-click native `SysConfig` launcher.
+ * - [Mode.SELECTOR]: Single-row compact selector with connection summary + on-demand collapsible in-memory override fields.
  */
 class UapDataSourceComponent @JvmOverloads constructor(
     override val projectContext: Project?,
@@ -86,10 +91,22 @@ class UapDataSourceComponent @JvmOverloads constructor(
     val devChx: JBCheckBox = JBCheckBox("开发库 (design)").apply { isEnabled = false }
 
     val testBtn: JButton = JButton("测试连接")
-    val copyBtn: JButton = JButton("复制…")
-    val delBtn: JButton = JButton("删除")
-    val setDevBtn: JButton = JButton("设为开发库")
-    val setBaseBtn: JButton = JButton("设为基准库")
+    val refreshBtn: JButton = JButton("刷新", AllIcons.Actions.Refresh)
+    val sysConfigBtn: JButton = JButton("启动 SysConfig 配置…", AllIcons.General.ExternalTools)
+
+    val overviewTableModel: DefaultTableModel = object : DefaultTableModel(
+        arrayOf("数据源", "角色", "数据库类型", "连接地址", "用户名", "密码状态"),
+        0
+    ) {
+        override fun isCellEditable(row: Int, column: Int): Boolean = false
+    }
+
+    val overviewTable: JBTable = JBTable(overviewTableModel).apply {
+        selectionModel.selectionMode = ListSelectionModel.SINGLE_SELECTION
+        emptyText.text = "尚未加载数据源（可点击右上角“启动 SysConfig 配置…”维护 prop.xml）"
+        rowHeight = JBUI.scale(24)
+        tableHeader.reorderingAllowed = false
+    }
 
     private val compactSummaryLabel = JBLabel("").apply {
         foreground = UIUtil.getContextHelpForeground()
@@ -102,6 +119,7 @@ class UapDataSourceComponent @JvmOverloads constructor(
     private val loadStatusListeners = mutableListOf<(String?, Boolean) -> Unit>()
 
     private var populatingFields = false
+    private var syncingOverviewSelection = false
     private var currentFieldsModified = false
 
     val component: JPanel
@@ -113,6 +131,11 @@ class UapDataSourceComponent @JvmOverloads constructor(
         oidText.emptyText.text = "两位字母，如 XX"
         userText.emptyText.text = "数据库用户名"
 
+        if (mode == Mode.MANAGER) {
+            configureReadOnlyDetailControls()
+            configureOverviewColumnWidths()
+        }
+
         component = when (mode) {
             Mode.MANAGER -> buildManagerPanel()
             Mode.SELECTOR -> buildCompactSelectorPanel()
@@ -121,29 +144,63 @@ class UapDataSourceComponent @JvmOverloads constructor(
         installInternalListeners()
     }
 
+    private fun configureReadOnlyDetailControls() {
+        listOf(hostText, portText, dbNameText, oidText, userText).forEach { field ->
+            field.isEditable = false
+        }
+        pwdText.isEditable = false
+        pwdText.isEnabled = false
+        dbTypeBox.isEnabled = false
+        driverBox.isEnabled = false
+    }
+
+    private fun configureOverviewColumnWidths() {
+        val columnModel = overviewTable.columnModel
+        if (columnModel.columnCount >= 6) {
+            columnModel.getColumn(0).preferredWidth = JBUI.scale(110)
+            columnModel.getColumn(1).preferredWidth = JBUI.scale(90)
+            columnModel.getColumn(2).preferredWidth = JBUI.scale(110)
+            columnModel.getColumn(3).preferredWidth = JBUI.scale(280)
+            columnModel.getColumn(4).preferredWidth = JBUI.scale(90)
+            columnModel.getColumn(5).preferredWidth = JBUI.scale(100)
+        }
+    }
+
     private fun buildManagerPanel(): JPanel {
         val topActions = JPanel(FlowLayout(FlowLayout.RIGHT, JBUI.scale(6), 0)).apply {
             isOpaque = false
             add(testBtn)
-            add(copyBtn)
-            add(delBtn)
+            add(refreshBtn)
+            add(sysConfigBtn)
         }
-        val roleActions = JPanel(FlowLayout(FlowLayout.RIGHT, JBUI.scale(6), 0)).apply {
-            isOpaque = false
-            add(setDevBtn)
-            add(setBaseBtn)
+        val tableScrollPane = JBScrollPane(overviewTable).apply {
+            preferredSize = Dimension(JBUI.scale(760), JBUI.scale(150))
+            minimumSize = Dimension(JBUI.scale(400), JBUI.scale(120))
+        }
+        val hintLabel = JBLabel("数据源增删改、中间件端口与密码加密统一由 NC Home 自带的 SysConfig 工具维护；关闭 SysConfig 后将自动刷新。").apply {
+            foreground = UIUtil.getContextHelpForeground()
+            font = JBUI.Fonts.smallFont()
         }
 
         return panel {
-            row("数据源：") {
+            row("当前数据源：") {
                 cell(dbBox).align(AlignX.FILL).resizableColumn()
                 cell(topActions)
             }
-            buildConnectionDetailRows(this)
-            row("数据源角色：") {
-                cell(devChx)
-                cell(baseChx)
-                cell(roleActions).align(AlignX.RIGHT).resizableColumn()
+            row {
+                cell(hintLabel)
+            }
+            row {
+                cell(tableScrollPane).align(Align.FILL).resizableColumn()
+            }.resizableRow()
+            collapsibleGroup("连接参数详情（只读预览）") {
+                buildConnectionDetailRows(this)
+                row("数据源角色：") {
+                    cell(devChx)
+                    cell(baseChx)
+                }
+            }.apply {
+                expanded = true
             }
         }
     }
@@ -192,7 +249,7 @@ class UapDataSourceComponent @JvmOverloads constructor(
         dbBox.addItemListener { event ->
             if (event.stateChange == ItemEvent.SELECTED) {
                 val dsName = dbBox.selectedItem as? String
-                if (!isDataSourceLoading && !populatingFields && currentFieldsModified) {
+                if (mode == Mode.SELECTOR && !isDataSourceLoading && !populatingFields && currentFieldsModified) {
                     val previousMeta = currMeta
                     if (previousMeta != null && dsMetaMap[previousMeta.dataSourceName] === previousMeta) {
                         try {
@@ -207,6 +264,7 @@ class UapDataSourceComponent @JvmOverloads constructor(
                     if (!dsName.isNullOrBlank() && dsMetaMap.containsKey(dsName)) {
                         currMeta = dsMetaMap[dsName]
                         DataSourceUtil.fillDataSourceMeta(this)
+                        syncOverviewTableSelection(dsName)
                     }
                     currentFieldsModified = false
                 } finally {
@@ -217,10 +275,39 @@ class UapDataSourceComponent @JvmOverloads constructor(
             }
         }
 
+        dbBox.addPropertyChangeListener("model") {
+            if (mode == Mode.MANAGER) {
+                rebuildOverviewTableRows()
+            }
+        }
+
+        if (mode == Mode.MANAGER) {
+            overviewTable.selectionModel.addListSelectionListener { event ->
+                if (!event.valueIsAdjusting && !syncingOverviewSelection && !isDataSourceLoading) {
+                    val row = overviewTable.selectedRow
+                    if (row in 0 until overviewTableModel.rowCount) {
+                        val dsName = overviewTableModel.getValueAt(row, 0)?.toString()
+                        if (!dsName.isNullOrEmpty() && dbBox.selectedItem != dsName) {
+                            dbBox.selectedItem = dsName
+                        }
+                    }
+                }
+            }
+            refreshBtn.addActionListener { reloadAsync() }
+            sysConfigBtn.addActionListener {
+                SysConfigLauncher.launch(
+                    project = projectContext,
+                    rawHomePath = resolveHomePath(),
+                    parentComponent = component,
+                    onExited = { reloadAsync() }
+                )
+            }
+        }
+
         dbTypeBox.addItemListener { event ->
             if (event.stateChange == ItemEvent.SELECTED) {
                 onSelectedDatabaseTypeChanged()
-                if (!populatingFields && !isDataSourceLoading) {
+                if (mode == Mode.SELECTOR && !populatingFields && !isDataSourceLoading) {
                     currentFieldsModified = true
                     fireMutated()
                 }
@@ -241,34 +328,88 @@ class UapDataSourceComponent @JvmOverloads constructor(
         driverBox.addItemListener { event ->
             if (event.stateChange == ItemEvent.SELECTED) {
                 onSelectedDriverChanged()
-                if (!populatingFields && !isDataSourceLoading) {
+                if (mode == Mode.SELECTOR && !populatingFields && !isDataSourceLoading) {
                     currentFieldsModified = true
                     fireMutated()
                 }
             }
         }
 
-        val docListener = object : DocumentAdapter() {
-            override fun textChanged(e: DocumentEvent) {
-                refreshCompactSummary()
-                fireConnectionChanged()
-                if (!populatingFields && !isDataSourceLoading) {
-                    currentFieldsModified = true
-                    fireMutated()
+        if (mode == Mode.SELECTOR) {
+            val docListener = object : DocumentAdapter() {
+                override fun textChanged(e: DocumentEvent) {
+                    refreshCompactSummary()
+                    fireConnectionChanged()
+                    if (!populatingFields && !isDataSourceLoading) {
+                        currentFieldsModified = true
+                        fireMutated()
+                    }
                 }
             }
-        }
-        listOf(hostText, portText, dbNameText, oidText, userText, pwdText).forEach {
-            it.document.addDocumentListener(docListener)
+            listOf(hostText, portText, dbNameText, oidText, userText, pwdText).forEach {
+                it.document.addDocumentListener(docListener)
+            }
         }
 
         testBtn.addActionListener { runTestConnection() }
+    }
 
-        if (mode == Mode.MANAGER) {
-            copyBtn.addActionListener { runActionWithFeedback(copyBtn) { copyCurrentDataSource() } }
-            delBtn.addActionListener { runActionWithFeedback(delBtn) { deleteCurrentDataSource() } }
-            setDevBtn.addActionListener { runActionWithFeedback(setDevBtn) { promoteToDesignDataSource() } }
-            setBaseBtn.addActionListener { runActionWithFeedback(setBaseBtn) { markAsBaseDataSource() } }
+    private fun rebuildOverviewTableRows() {
+        syncingOverviewSelection = true
+        try {
+            overviewTableModel.rowCount = 0
+            for (meta in dsMetaMap.values) {
+                val roles = buildList {
+                    if (meta.isDesign) add("开发库")
+                    if (meta.isBase) add("基准库")
+                }.joinToString(" / ").ifEmpty { "普通库" }
+
+                val pwdStatus = when {
+                    !meta.isPasswordDecoded -> {
+                        val hasCached = UapDataSourceCredentialStore.getSavedPassword(
+                            projectContext,
+                            resolveHomePath(),
+                            meta.dataSourceName
+                        ).isNotEmpty()
+                        if (hasCached) "IDE 已记住" else "需手动输入"
+                    }
+                    meta.passwordDecodeTier == UapPasswordDecoder.Tier.PLAIN -> "明文"
+                    else -> "已自动解密"
+                }
+
+                overviewTableModel.addRow(
+                    arrayOf<Any?>(
+                        meta.dataSourceName.orEmpty(),
+                        roles,
+                        meta.databaseType.orEmpty(),
+                        meta.databaseUrl.orEmpty(),
+                        meta.user.orEmpty(),
+                        pwdStatus
+                    )
+                )
+            }
+            val selectedName = dbBox.selectedItem as? String
+            if (!selectedName.isNullOrEmpty()) {
+                syncOverviewTableSelection(selectedName)
+            }
+        } finally {
+            syncingOverviewSelection = false
+        }
+    }
+
+    private fun syncOverviewTableSelection(dsName: String) {
+        if (mode != Mode.MANAGER) return
+        syncingOverviewSelection = true
+        try {
+            for (row in 0 until overviewTableModel.rowCount) {
+                if (overviewTableModel.getValueAt(row, 0)?.toString() == dsName) {
+                    overviewTable.setRowSelectionInterval(row, row)
+                    return
+                }
+            }
+            overviewTable.clearSelection()
+        } finally {
+            syncingOverviewSelection = false
         }
     }
 
@@ -289,8 +430,10 @@ class UapDataSourceComponent @JvmOverloads constructor(
         val info = if (!selectedDriver.isNullOrBlank()) driverMap[selectedDriver] else null
         if (info != null) {
             val isJdbc = ToolUtils.isJDBCUrl(info.driverUrl)
-            hostText.isEnabled = isJdbc && !isDataSourceLoading
-            portText.isEnabled = isJdbc && !isDataSourceLoading
+            if (mode == Mode.SELECTOR) {
+                hostText.isEnabled = isJdbc && !isDataSourceLoading
+                portText.isEnabled = isJdbc && !isDataSourceLoading
+            }
             DataSourceUtil.fillDBConnByInfo(this, info.driverUrl)
         }
         refreshCompactSummary()
@@ -302,6 +445,12 @@ class UapDataSourceComponent @JvmOverloads constructor(
         if (isDataSourceLoading) {
             compactSummaryLabel.foreground = UIUtil.getContextHelpForeground()
             compactSummaryLabel.text = "正在读取配置…"
+            return
+        }
+        val meta = currMeta
+        if (meta != null && !meta.isPasswordDecoded && String(pwdText.password).isEmpty()) {
+            compactSummaryLabel.foreground = JBColor.ORANGE
+            compactSummaryLabel.text = "未能自动解密密码，请展开下方参数手动输入"
             return
         }
         val dbType = (dbTypeBox.selectedItem as? String).orEmpty()
@@ -331,19 +480,6 @@ class UapDataSourceComponent @JvmOverloads constructor(
 
     private fun fireMutated() {
         mutationListeners.forEach { it.invoke() }
-    }
-
-    private fun runActionWithFeedback(anchor: JComponent, block: () -> Unit) {
-        try {
-            block()
-        } catch (e: BusinessException) {
-            val msg = e.message ?: "操作失败"
-            if (anchor.isShowing) {
-                UapNotifications.showInlineBalloon(anchor, msg, MessageType.ERROR)
-            } else {
-                UapNotifications.error(projectContext, "数据源操作失败", msg)
-            }
-        }
     }
 
     private fun runTestConnection() {
@@ -383,6 +519,7 @@ class UapDataSourceComponent @JvmOverloads constructor(
             },
             onSuccess = { failureReason ->
                 if (failureReason == null) {
+                    rememberPasswordIfFallback(settings)
                     if (testBtn.isShowing) {
                         UapNotifications.showInlineBalloon(testBtn, "数据源连接测试通过", MessageType.INFO)
                     } else {
@@ -399,181 +536,24 @@ class UapDataSourceComponent @JvmOverloads constructor(
         )
     }
 
-    @Throws(BusinessException::class)
-    private fun copyCurrentDataSource() {
-        DataSourceUtil.ensureDataSourceLoaded(this)
-        val current = currMeta ?: throw BusinessException("请先选择要复制的数据源")
-        var suggestedName = "${current.dataSourceName}_copy"
-        var suffix = 2
-        while (dsMetaMap.containsKey(suggestedName)) {
-            suggestedName = "${current.dataSourceName}_copy${suffix++}"
-        }
-
-        val newName = Messages.showInputDialog(
-            component,
-            "请输入新数据源名称：",
-            "复制数据源",
-            null,
-            suggestedName,
-            object : InputValidatorEx {
-                override fun getErrorText(inputString: String?): String? {
-                    val trimmed = inputString?.trim().orEmpty()
-                    return when {
-                        trimmed.isEmpty() -> "数据源名称不能为空"
-                        !trimmed.matches(Regex("[A-Za-z0-9_.-]+")) -> "仅支持字母、数字、下划线、点或短横线"
-                        dsMetaMap.containsKey(trimmed) -> "数据源名称已存在"
-                        else -> null
-                    }
-                }
-
-                override fun checkInput(inputString: String?): Boolean = getErrorText(inputString) == null
-                override fun canClose(inputString: String?): Boolean = checkInput(inputString)
+    /**
+     * Persists the user-supplied password into [UapDataSourceCredentialStore] (`PasswordSafe`) when
+     * `prop.xml` used an unrecognized custom encryption so subsequent sessions pre-fill seamlessly.
+     */
+    fun rememberPasswordIfFallback(settings: ConnectionSettings) {
+        val meta = currMeta ?: return
+        if (!meta.isPasswordDecoded && settings.password.isNotEmpty()) {
+            UapDataSourceCredentialStore.setSavedPassword(
+                project = projectContext,
+                homePath = settings.homePath,
+                dataSourceName = meta.dataSourceName,
+                password = settings.password
+            )
+            refreshCompactSummary()
+            if (mode == Mode.MANAGER) {
+                rebuildOverviewTableRows()
             }
-        )?.trim().orEmpty()
-
-        if (newName.isEmpty()) return
-        copyDataSourceInMemory(newName)
-        UapNotifications.showInlineBalloon(copyBtn, "已复制数据源：$newName（点击应用后保存）", MessageType.INFO)
-    }
-
-    @Throws(BusinessException::class)
-    fun copyDataSourceInMemory(newName: String) {
-        DataSourceUtil.ensureDataSourceLoaded(this)
-        val current = currMeta ?: throw BusinessException("请先选择要复制的数据源")
-        DataSourceUtil.syncCurrDataSourceValue(this)
-        val newMeta = (current.clone() as DataSourceMeta).apply {
-            isBase = false
-            dataSourceName = newName
         }
-        dsMetaMap[newName] = newMeta
-        populatingFields = true
-        try {
-            dbBox.addItem(newName)
-            dbBox.selectedItem = newName
-            currMeta = newMeta
-            DataSourceUtil.fillDataSourceMeta(this)
-            currentFieldsModified = false
-        } finally {
-            populatingFields = false
-        }
-        refreshCompactSummary()
-        fireConnectionChanged()
-        fireMutated()
-    }
-
-    @Throws(BusinessException::class)
-    private fun deleteCurrentDataSource() {
-        DataSourceUtil.ensureDataSourceLoaded(this)
-        val current = currMeta ?: throw BusinessException("请先选择数据源")
-        val dsName = current.dataSourceName
-        if (dsName == "design") {
-            UapNotifications.showInlineBalloon(delBtn, "开发数据源 (design) 不能删除", MessageType.WARNING)
-            return
-        }
-        val count = dbBox.itemCount
-        if (count <= 1) {
-            UapNotifications.showInlineBalloon(delBtn, "至少需要保留一个数据源，无法删除", MessageType.WARNING)
-            return
-        }
-        val confirmed = MessageDialogBuilder.yesNo(
-            "删除数据源",
-            "确定要移除数据源 \"$dsName\" 吗？点击“应用”或“确定”后将正式写入 prop.xml。"
-        ).yesText("移除").noText("取消").asWarning().ask(component)
-        if (!confirmed) return
-
-        removeDataSourceInMemory(dsName)
-        UapNotifications.showInlineBalloon(delBtn, "已移除数据源：$dsName（点击应用后保存）", MessageType.INFO)
-    }
-
-    @Throws(BusinessException::class)
-    fun removeDataSourceInMemory(dsName: String) {
-        DataSourceUtil.ensureDataSourceLoaded(this)
-        if (dsName == "design") {
-            throw BusinessException("开发数据源 (design) 不能删除")
-        }
-        val count = dbBox.itemCount
-        if (count <= 1) {
-            throw BusinessException("至少需要保留一个数据源")
-        }
-        var nextIndex = dbBox.selectedIndex
-        if (nextIndex == count - 1) {
-            nextIndex -= 1
-        }
-        currentFieldsModified = false
-        dsMetaMap.remove(dsName)
-        dbBox.removeItem(dsName)
-        if (nextIndex >= 0 && nextIndex < dbBox.itemCount) {
-            dbBox.selectedIndex = nextIndex
-        }
-        fireMutated()
-    }
-
-    @Throws(BusinessException::class)
-    private fun promoteToDesignDataSource() {
-        DataSourceUtil.ensureDataSourceLoaded(this)
-        val dsName = dbBox.selectedItem as? String
-        if (dbBox.selectedIndex < 0 || dsName.isNullOrBlank()) return
-        if (dsName == "design") {
-            UapNotifications.showInlineBalloon(setDevBtn, "当前已经是开发数据源 (design)", MessageType.INFO)
-            return
-        }
-        promoteSelectedToDesignInMemory()
-        UapNotifications.showInlineBalloon(setDevBtn, "已将 \"$dsName\" 同步至开发库 design（点击应用后保存）", MessageType.INFO)
-    }
-
-    @Throws(BusinessException::class)
-    fun promoteSelectedToDesignInMemory() {
-        DataSourceUtil.ensureDataSourceLoaded(this)
-        val dsName = dbBox.selectedItem as? String
-        if (dbBox.selectedIndex < 0 || dsName.isNullOrBlank() || dsName == "design") return
-        DataSourceUtil.syncCurrDataSourceValue(this)
-        val source = dsMetaMap[dsName] ?: return
-        val cloned = (source.clone() as DataSourceMeta).apply {
-            dataSourceName = "design"
-            isBase = false
-        }
-        val hadDesign = dsMetaMap.containsKey("design")
-        dsMetaMap["design"] = cloned
-        currentFieldsModified = false
-        populatingFields = true
-        try {
-            if (!hadDesign) {
-                dbBox.insertItemAt("design", 0)
-            }
-            dbBox.selectedItem = "design"
-            currMeta = cloned
-            DataSourceUtil.fillDataSourceMeta(this)
-        } finally {
-            populatingFields = false
-        }
-        refreshCompactSummary()
-        fireConnectionChanged()
-        fireMutated()
-    }
-
-    @Throws(BusinessException::class)
-    private fun markAsBaseDataSource() {
-        DataSourceUtil.ensureDataSourceLoaded(this)
-        val current = currMeta ?: throw BusinessException("请先选择数据源")
-        if (current.isDesign) {
-            UapNotifications.showInlineBalloon(setBaseBtn, "开发数据源 (design) 不能设为基准库", MessageType.WARNING)
-            return
-        }
-        markSelectedAsBaseInMemory()
-        UapNotifications.showInlineBalloon(setBaseBtn, "已将 \"${current.dataSourceName}\" 设为基准库（点击应用后保存）", MessageType.INFO)
-    }
-
-    @Throws(BusinessException::class)
-    fun markSelectedAsBaseInMemory() {
-        DataSourceUtil.ensureDataSourceLoaded(this)
-        val current = currMeta ?: throw BusinessException("请先选择数据源")
-        if (current.isDesign) {
-            throw BusinessException("开发数据源 (design) 不能设为基准库")
-        }
-        dsMetaMap.values.forEach { meta -> meta.isBase = (meta === current) }
-        baseChx.isSelected = true
-        devChx.isSelected = false
-        fireMutated()
     }
 
     // --- Public lifecycle & convenience methods ---
@@ -620,6 +600,9 @@ class UapDataSourceComponent @JvmOverloads constructor(
     override fun beginDataSourceLoad(): Long {
         loadedHome = null
         loadedXmlBytes = null
+        if (mode == Mode.MANAGER) {
+            overviewTableModel.rowCount = 0
+        }
         return loadVersionCounter.incrementAndGet()
     }
 
@@ -633,6 +616,9 @@ class UapDataSourceComponent @JvmOverloads constructor(
         loadedXmlBytes = propXml
         currentFieldsModified = false
         isDataSourceLoading = false
+        if (mode == Mode.MANAGER) {
+            rebuildOverviewTableRows()
+        }
         refreshCompactSummary()
     }
 
@@ -652,11 +638,17 @@ class UapDataSourceComponent @JvmOverloads constructor(
         }
 
     override fun setControlsEnabled(enabled: Boolean) {
-        listOf(
-            dbBox, dbTypeBox, driverBox,
-            hostText, portText, dbNameText, oidText, userText, pwdText,
-            testBtn, copyBtn, delBtn, setDevBtn, setBaseBtn
-        ).forEach { it.isEnabled = enabled }
+        dbBox.isEnabled = enabled
+        testBtn.isEnabled = enabled
+        refreshBtn.isEnabled = enabled
+        // Keep SysConfig launcher always clickable when not mid-load so users can initialize a fresh NC Home
+        sysConfigBtn.isEnabled = enabled
+        if (mode == Mode.SELECTOR) {
+            listOf(
+                dbTypeBox, driverBox,
+                hostText, portText, dbNameText, oidText, userText, pwdText
+            ).forEach { it.isEnabled = enabled }
+        }
     }
 
     override fun reportDataSourceLoadStatus(message: String?, error: Boolean) {

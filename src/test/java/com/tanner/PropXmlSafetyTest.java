@@ -1,12 +1,9 @@
 package com.tanner;
 
-import com.tanner.base.BusinessException;
 import com.tanner.base.XmlUtil;
 import com.tanner.prop.entity.DataSourceMeta;
 import com.tanner.prop.entity.PropInfo;
-import com.tanner.prop.xml.ObjectToXML;
 import com.tanner.prop.xml.PropXml;
-import com.tanner.prop.xml.XMLToObject;
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
@@ -15,12 +12,12 @@ import java.io.File;
 import java.nio.charset.Charset;
 import java.nio.file.Files;
 
-import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertArrayEquals;
+import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
-import static org.junit.Assert.assertNull;
 
 public class PropXmlSafetyTest {
 
@@ -28,61 +25,26 @@ public class PropXmlSafetyTest {
     public TemporaryFolder temporaryFolder = new TemporaryFolder();
 
     @Test
-    public void staleSnapshotCannotOverwriteAConcurrentEdit() throws Exception {
-        File home = temporaryFolder.newFolder();
-        File propFile = new File(home, "prop.xml");
-        writeProp(propFile, home, datasource("design", false));
-        PropXml propXml = new PropXml();
-        byte[] snapshot = Files.readAllBytes(propFile.toPath());
-        DataSourceMeta[] loaded = propXml.getDSMetaWithDesign(snapshot, home.getPath());
-        assertArrayEquals(snapshot, PropXml.saveMeta(propFile.getPath(), loaded, home.getPath(), snapshot));
-        writeProp(propFile, home, datasource("design", false), datasource("added-elsewhere", false));
-        byte[] modified = Files.readAllBytes(propFile.toPath());
-
-        org.junit.Assert.assertThrows(BusinessException.class,
-                () -> PropXml.saveMeta(propFile.getPath(), loaded, home.getPath(), snapshot));
-        assertArrayEquals(modified, Files.readAllBytes(propFile.toPath()));
-    }
-
-    @Test
-    public void savingKeepsUnmodeledXmlInRootAndEditedDatasource() throws Exception {
-        File home = temporaryFolder.newFolder();
-        File propFile = new File(home, "prop.xml");
-        Files.writeString(propFile.toPath(), """
-                <?xml version="1.0" encoding="UTF-8"?>
-                <root vendor="keep">
-                  <!-- retain comment -->
-                  <extension>保留</extension>
-                  <dataSource>
-                    <dataSourceName>design</dataSourceName>
-                    <user>before</user>
-                    <vendorOption>保留</vendorOption>
-                  </dataSource>
-                  <dataSource><dataSourceName>removed</dataSourceName></dataSource>
-                </root>
-                """);
-        PropXml propXml = new PropXml();
-        DataSourceMeta design = propXml.loadPropInfo(propFile).getDataSource(home.getPath())[0];
-        design.setUser("after");
-        propXml.saveMeta(propFile.getPath(), new DataSourceMeta[]{design}, home.getPath());
-
-        var document = XmlUtil.parse(propFile);
-        assertEquals("UTF-8", document.getXmlEncoding());
-        assertEquals("keep", document.getDocumentElement().getAttribute("vendor"));
-        assertEquals("保留", document.getElementsByTagName("extension").item(0).getTextContent());
-        assertEquals("保留", document.getElementsByTagName("vendorOption").item(0).getTextContent());
-        assertEquals("after", document.getElementsByTagName("user").item(0).getTextContent());
-        assertEquals(1, document.getElementsByTagName("dataSource").getLength());
-        assertEquals(0, document.getElementsByTagName("driverClassName").getLength());
-        assertTrue(Files.readString(propFile.toPath()).contains("<!-- retain comment -->"));
-    }
-
-    @Test
-    public void missingDesignUsesCloneAndPreservesOriginalDatasource() throws Exception {
+    public void missingDesignSynthesizesInMemoryCloneWithoutTouchingDisk() throws Exception {
         File home = temporaryFolder.newFolder("home");
         File propFile = new File(home, "ierp/bin/prop.xml");
-        DataSourceMeta original = datasource("business", true);
-        writeProp(propFile, home, original);
+        Files.createDirectories(propFile.getParentFile().toPath());
+        String xml = """
+                <?xml version="1.0" encoding="UTF-8"?>
+                <root>
+                  <isEncode>false</isEncode>
+                  <dataSource>
+                    <dataSourceName>business</dataSourceName>
+                    <databaseType>ORACLE11G</databaseType>
+                    <databaseUrl>jdbc:oracle:thin:@127.0.0.1:1521:orcl</databaseUrl>
+                    <user>nc65</user>
+                    <password>secret</password>
+                    <isBase>true</isBase>
+                  </dataSource>
+                </root>
+                """;
+        byte[] originalBytes = xml.getBytes(Charset.forName("UTF-8"));
+        Files.write(propFile.toPath(), originalBytes);
 
         PropXml propXml = new PropXml();
         DataSourceMeta[] loaded = propXml.getDSMetaWithDesign(propFile.getPath(), home.getPath());
@@ -90,30 +52,70 @@ public class PropXmlSafetyTest {
         assertEquals(2, loaded.length);
         assertEquals("design", loaded[0].getDataSourceName());
         assertFalse(loaded[0].isBase());
+        assertEquals("secret", loaded[0].getPassword());
         assertEquals("business", loaded[1].getDataSourceName());
         assertTrue(loaded[1].isBase());
+        assertArrayEquals(originalBytes, Files.readAllBytes(propFile.toPath()));
     }
 
     @Test
-    public void propSaveUsesDeclaredEncodingAndCanRoundTrip() throws Exception {
-        File home = temporaryFolder.newFolder("中文-home");
+    public void parsesModernBipV81TagsAndGb2312EncodingCleanly() throws Exception {
+        File home = temporaryFolder.newFolder("bip81-home");
         File propFile = new File(home, "ierp/bin/prop.xml");
-        writeProp(propFile, home, datasource("design", false));
+        Files.createDirectories(propFile.getParentFile().toPath());
+        String xml = """
+                <?xml version="1.0" encoding='gb2312'?>
+                <root>
+                  <enableHotDeploy>false</enableHotDeploy>
+                  <domain>
+                    <server>
+                      <name>server</name>
+                      <http>
+                        <address>127.0.0.1</address>
+                        <port>8088</port>
+                      </http>
+                    </server>
+                  </domain>
+                  <isEncode>true</isEncode>
+                  <dataSource>
+                    <dataSourceName>design</dataSourceName>
+                    <oidMark>AA</oidMark>
+                    <databaseUrl>jdbc:oracle:thin:@127.0.0.1:1521/pdb</databaseUrl>
+                    <user>bip_dev</user>
+                    <password>falppamjnpmihich</password>
+                    <driverClassName>oracle.jdbc.OracleDriver</driverClassName>
+                    <databaseType>ORACLE19C</databaseType>
+                    <maxCon>50</maxCon>
+                    <minCon>5</minCon>
+                    <dualFlag>false</dualFlag>
+                    <checkConn>false</checkConn>
+                    <desAllConn>false</desAllConn>
+                    <checkTime>300</checkTime>
+                    <preSql></preSql>
+                    <preStateNum>5</preStateNum>
+                  </dataSource>
+                  <isTraditionalDeploy>true</isTraditionalDeploy>
+                  <securityDataSource>design</securityDataSource>
+                  <filesConfigDataSource>design</filesConfigDataSource>
+                </root>
+                """;
+        Files.write(propFile.toPath(), xml.getBytes(Charset.forName("GB2312")));
 
-        new PropXml().saveMeta(propFile.getPath(),
-                new DataSourceMeta[]{datasource("design", false),
-                        datasource("业务库", true)}, home.getPath());
+        PropInfo info = new PropXml().loadPropInfo(propFile);
+        assertNotNull(info.getDomain());
+        assertNotNull(info.getDomain().getServer());
+        assertEquals(Integer.valueOf(8088), info.getDomain().getServer().getHttp()[0].getPort());
 
-        String raw = new String(Files.readAllBytes(propFile.toPath()),
-                Charset.forName("GB2312"));
-        assertTrue(raw.contains("encoding=\"GB2312\""));
-        DataSourceMeta[] loaded = new PropXml()
-                .loadPropInfo(propFile).getDataSource(home.getPath());
-        assertEquals("业务库", loaded[1].getDataSourceName());
+        DataSourceMeta[] metas = info.getDataSource(home.getPath());
+        assertEquals(1, metas.length);
+        assertEquals("design", metas[0].getDataSourceName());
+        assertEquals("ORACLE19C", metas[0].getDatabaseType());
+        assertEquals("sa", metas[0].getPassword());
+        assertTrue(metas[0].isPasswordDecoded());
     }
 
     @Test
-    public void secureParserRejectsDoctypeAndFloatValuesRoundTrip() throws Exception {
+    public void recoversFromDuplicateXmlDeclarationAndTrailingJunkWhileStillRejectingDoctype() throws Exception {
         File malicious = temporaryFolder.newFile("xxe.xml");
         Files.writeString(malicious.toPath(), """
                 <?xml version="1.0"?>
@@ -124,66 +126,60 @@ public class PropXmlSafetyTest {
             XmlUtil.parse(malicious);
             fail("DOCTYPE must be rejected");
         } catch (Exception expected) {
-            assertTrue(expected.getMessage() != null);
+            assertNotNull(expected.getMessage());
+        }
+        try {
+            new PropXml().loadPropInfo(malicious);
+            fail("PropXml recovery must never bypass DOCTYPE rejection");
+        } catch (Exception expected) {
+            assertNotNull(expected.getMessage());
         }
 
-        File beanFile = temporaryFolder.newFile("float.xml");
-        FloatBean bean = new FloatBean();
-        bean.value = 1.25f;
-        bean.values = new float[]{2.5f, 3.75f};
-        ObjectToXML.saveAsXmlFile(beanFile.getPath(), bean);
-        FloatBean loaded = (FloatBean) XMLToObject.getJavaObjectFromFile(
-                beanFile, FloatBean.class, true);
-        assertEquals(1.25f, loaded.value, 0.001f);
-        assertEquals(3.75f, loaded.values[1], 0.001f);
+        // Real-world damaged prop.xml shape (duplicate prolog + trailing element after </root>)
+        File damaged = temporaryFolder.newFile("damaged-prop.xml");
+        Files.writeString(damaged.toPath(), """
+                <?xml version="1.0" encoding="UTF-8"?>
+                <?xml version="1.0" encoding="gb2312"?>
+                <root ClassType="com.tanner.prop.entity.PropInfo">
+                  <isEncode>false</isEncode>
+                  <dataSource>
+                    <dataSourceName>design</dataSourceName>
+                    <user>recovered_user</user>
+                    <password>plain_pwd</password>
+                  </dataSource>
+                </root>
+                <dataSource>
+                  <dataSourceName>dangling</dataSourceName>
+                </dataSource>
+                """);
+
+        DataSourceMeta[] recovered = new PropXml().getDSMetaWithDesign(damaged.getPath(), temporaryFolder.getRoot().getPath());
+        assertEquals(1, recovered.length);
+        assertEquals("recovered_user", recovered[0].getUser());
+        assertEquals("plain_pwd", recovered[0].getPassword());
     }
 
     @Test
-    public void nullFieldsAreExplicitAndRoundTripAsNull() throws Exception {
-        File beanFile = temporaryFolder.newFile("nullable.xml");
-        NullableBean bean = new NullableBean();
+    public void undecodablePasswordDoesNotAbortPropXmlLoading() throws Exception {
+        File home = temporaryFolder.newFolder("custom-sec-home");
+        byte[] content = """
+                <?xml version="1.0" encoding="UTF-8"?>
+                <root>
+                  <isEncode>true</isEncode>
+                  <dataSource>
+                    <dataSourceName>design</dataSourceName>
+                    <databaseType>MYSQL</databaseType>
+                    <user>root</user>
+                    <password>UNKNOWN_CUSTOM_CIPHER_PAYLOAD</password>
+                  </dataSource>
+                </root>
+                """.getBytes(Charset.forName("UTF-8"));
 
-        ObjectToXML.saveAsXmlFile(beanFile.getPath(), bean);
-
-        String raw = Files.readString(beanFile.toPath(), Charset.forName("GB2312"));
-        assertTrue(raw.contains("<value value=\"null\""));
-        assertTrue(raw.contains("<values arrayValue=\"null\""));
-        NullableBean loaded = (NullableBean) XMLToObject.getJavaObjectFromFile(
-                beanFile, NullableBean.class, true);
-        assertEquals(null, loaded.value);
-        assertNull(loaded.values);
-        assertEquals(null, loaded.nested);
-    }
-
-    private void writeProp(File propFile, File home, DataSourceMeta... metas)
-            throws Exception {
-        PropInfo info = new PropInfo();
-        info.setDataSource(metas, home.getPath());
-        ObjectToXML.saveAsXmlFile(propFile.getPath(), info);
-    }
-
-    private DataSourceMeta datasource(String name, boolean base) {
-        DataSourceMeta meta = new DataSourceMeta();
-        meta.setDataSourceName(name);
-        meta.setBase(base);
-        meta.setPassword("secret");
-        return meta;
-    }
-
-    public static class FloatBean {
-        public float value;
-        public float[] values;
-
-        public FloatBean() {
-        }
-    }
-
-    public static class NullableBean {
-        public String value;
-        public String[] values;
-        public FloatBean nested;
-
-        public NullableBean() {
-        }
+        DataSourceMeta[] metas = new PropXml().getDSMetaWithDesign(content, home.getPath());
+        assertEquals(1, metas.length);
+        assertEquals("design", metas[0].getDataSourceName());
+        assertEquals("root", metas[0].getUser());
+        assertEquals("", metas[0].getPassword());
+        assertFalse(metas[0].isPasswordDecoded());
     }
 }

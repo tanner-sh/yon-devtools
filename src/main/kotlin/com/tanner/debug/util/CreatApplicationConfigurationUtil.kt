@@ -93,11 +93,11 @@ object CreatApplicationConfigurationUtil {
             ipAndPort.address = DEFALUT_IP
             ipAndPort.port = DEFALUT_PORT
             try {
-                val domainInfo: DomainInfo = propXml.loadPropInfo(file).domain
-                var serverInfo: SingleServerInfo? = domainInfo.server
+                val domainInfo: DomainInfo? = propXml.loadPropInfo(file).domain
+                var serverInfo: SingleServerInfo? = domainInfo?.server
                 //如果severInfo拿不到，尝试判断是集群配置，获取主服务配置
                 if (serverInfo == null) {
-                    val clusterInfo: ClusterInfo? = domainInfo.cluster
+                    val clusterInfo: ClusterInfo? = domainInfo?.cluster
                     if (clusterInfo != null) {
                         serverInfo = clusterInfo.mgr
                     }

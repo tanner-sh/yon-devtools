@@ -25,7 +25,6 @@ import com.tanner.base.UapProjectEnvironment
 import com.tanner.base.UapUtil
 import com.tanner.debug.util.CreatApplicationConfigurationUtil
 import com.tanner.devconfig.ui.UapDataSourceComponent
-import com.tanner.devconfig.util.DataSourceUtil
 import com.tanner.devconfig.util.TableModelUtil
 import com.tanner.library.action.LibrariesUtil
 import com.tanner.ui.CheckableTablePanel
@@ -136,7 +135,7 @@ class UapDevConfigPanel(
     init {
         val datasourceTab = JPanel(BorderLayout()).apply {
             border = JBUI.Borders.empty(8, 4, 4, 4)
-            add(dataSourceComponent.component, BorderLayout.NORTH)
+            add(dataSourceComponent.component, BorderLayout.CENTER)
         }
 
         val moduleSplitter = OnePixelSplitter(false, 0.48f).apply {
@@ -391,52 +390,61 @@ class UapDevConfigPanel(
     @Throws(BusinessException::class)
     fun saveCurrentTab() {
         if (tabbedPane.selectedIndex == 0) {
-            DataSourceUtil.ensureDataSourceLoaded(dataSourceComponent)
-            DataSourceUtil.saveDesignDataSourceMeta(dataSourceComponent)
+            saveHomeBindingOnly()
         } else if (tabbedPane.selectedIndex == 1) {
             if (!isModulesInitialized) {
                 throw BusinessException("模块尚未加载完成")
             }
             TableModelUtil.saveModuleConfig(project, mustTablePanel.model, selTablePanel.model)
+            dirtyFlag = isHomePathChanged()
         }
-        dirtyFlag = isHomePathChanged()
     }
 
     @Throws(BusinessException::class)
-    fun saveAll(): SaveOutcome {
+    private fun saveHomeBindingOnly(): SaveOutcome {
         val homePath = homeBrowseField.text.trim()
-        val environment = UapProjectEnvironment.getInstance(project)
         if (homePath.isEmpty()) {
-            val hadSavedHome = if (environment != null && !environment.uapHomePath.isNullOrBlank()) {
-                environment.uapHomePath = ""
-                environment.uapVersion = ""
-                true
-            } else {
-                false
-            }
-            dataSourceComponent.beginDataSourceLoad()
-            suppressModifyTracking = true
-            try {
-                mustTablePanel.clearRows()
-                selTablePanel.clearRows()
-            } finally {
-                suppressModifyTracking = false
-            }
-            invalidateModules()
-            isLibSynced = false
-            dirtyFlag = false
-            return if (hadSavedHome) SaveOutcome.CLEARED_HOME else SaveOutcome.NO_OP
+            return clearHomeBinding()
         }
-
-        DataSourceUtil.ensureDataSourceLoaded(dataSourceComponent)
+        val homeDir = File(homePath)
+        if (!homeDir.isDirectory) {
+            throw BusinessException("NC Home 目录不存在：$homePath")
+        }
         val homeChanged = isHomePathChanged()
-        DataSourceUtil.saveDesignDataSourceMeta(dataSourceComponent)
-
+        val environment = UapProjectEnvironment.getInstance(project)
         if (environment != null) {
             environment.uapHomePath = homePath
             environment.uapVersion = UapUtil.getUapVersion(homePath).orEmpty()
         }
+        promptClasspathSyncIfHomeChanged(homeChanged, homePath)
+        dirtyFlag = false
+        return SaveOutcome.SAVED
+    }
 
+    private fun clearHomeBinding(): SaveOutcome {
+        val environment = UapProjectEnvironment.getInstance(project)
+        val hadSavedHome = if (environment != null && !environment.uapHomePath.isNullOrBlank()) {
+            environment.uapHomePath = ""
+            environment.uapVersion = ""
+            true
+        } else {
+            false
+        }
+        dataSourceComponent.beginDataSourceLoad()
+        suppressModifyTracking = true
+        try {
+            mustTablePanel.clearRows()
+            selTablePanel.clearRows()
+        } finally {
+            suppressModifyTracking = false
+        }
+        invalidateModules()
+        isLibSynced = false
+        dirtyFlag = false
+        return if (hadSavedHome) SaveOutcome.CLEARED_HOME else SaveOutcome.NO_OP
+    }
+
+    private fun promptClasspathSyncIfHomeChanged(homeChanged: Boolean, homePath: String) {
         if (homeChanged && !isLibSynced) {
             val syncLibs = MessageDialogBuilder.yesNo(
                 "同步项目类路径",
@@ -448,6 +456,27 @@ class UapDevConfigPanel(
             }
             CreatApplicationConfigurationUtil.update(project)
         }
+    }
+
+    @Throws(BusinessException::class)
+    fun saveAll(): SaveOutcome {
+        val homePath = homeBrowseField.text.trim()
+        if (homePath.isEmpty()) {
+            return clearHomeBinding()
+        }
+        val homeDir = File(homePath)
+        if (!homeDir.isDirectory) {
+            throw BusinessException("NC Home 目录不存在：$homePath")
+        }
+
+        val homeChanged = isHomePathChanged()
+        val environment = UapProjectEnvironment.getInstance(project)
+        if (environment != null) {
+            environment.uapHomePath = homePath
+            environment.uapVersion = UapUtil.getUapVersion(homePath).orEmpty()
+        }
+
+        promptClasspathSyncIfHomeChanged(homeChanged, homePath)
 
         if (isModulesInitialized) {
             TableModelUtil.saveModuleConfig(project, mustTablePanel.model, selTablePanel.model)
@@ -461,7 +490,7 @@ class UapDevConfigPanel(
         try {
             when (saveAll()) {
                 SaveOutcome.SAVED ->
-                    UapNotifications.info(project, "UAP 配置已保存", "NC Home 与数据源配置已应用")
+                    UapNotifications.info(project, "UAP 配置已保存", "NC Home 与启动模块配置已应用")
                 SaveOutcome.CLEARED_HOME ->
                     UapNotifications.info(project, "UAP 配置已清空", "已解除当前项目的 NC Home 绑定")
                 SaveOutcome.NO_OP -> Unit

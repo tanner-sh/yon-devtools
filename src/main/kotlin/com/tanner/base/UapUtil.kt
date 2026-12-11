@@ -1,8 +1,7 @@
 package com.tanner.base
 
 import com.intellij.openapi.util.text.StringUtil
-import com.tanner.devconfig.util.AESEncode
-import com.tanner.devconfig.util.Encode
+import com.tanner.devconfig.util.UapPasswordDecoder
 import java.io.File
 import java.io.FileInputStream
 import java.io.IOException
@@ -11,8 +10,6 @@ import java.util.Properties
 import java.util.regex.Pattern
 
 object UapUtil {
-
-    private val encode = Encode()
 
     /**
      * 根据home获取home版本
@@ -31,10 +28,9 @@ object UapUtil {
             }
         }
         val properties = Properties()
-        // 读
         try {
             FileInputStream(versionFile).use { fis -> properties.load(fis) }
-        } catch (e: IOException) {
+        } catch (_: IOException) {
             return null
         }
         val rawVersion = properties["version"] as String?
@@ -55,36 +51,9 @@ object UapUtil {
     }
 
     /**
-     * 解密数据源密码
-     *
-     * @param homePath homePath
-     * @param text     text
-     * @return String
+     * 只读解密数据源密码（三层渐进式解密，异常或未知密文返回空串而不中断读取）
      */
     @JvmStatic
-    fun decodeDbPwd(text: String?, homePath: String?): String? {
-        val propFile = File(homePath, "/ierp/bin/key.properties")
-        return if (propFile.exists()) {
-            AESEncode.decrypt(text, homePath)
-        } else {
-            encode.decode(text)
-        }
-    }
-
-    /**
-     * 加密数据源密码
-     *
-     * @param homePath homePath
-     * @param text     text
-     * @return String
-     */
-    @JvmStatic
-    fun encodeDbPwd(text: String?, homePath: String?): String? {
-        val propFile = File(homePath, "/ierp/bin/key.properties")
-        return if (propFile.exists()) {
-            AESEncode.encrypt(text, homePath)
-        } else {
-            encode.encode(text)
-        }
-    }
+    fun decodeDbPwd(text: String?, homePath: String?): String? =
+        UapPasswordDecoder.decodePassword(text, homePath)
 }
