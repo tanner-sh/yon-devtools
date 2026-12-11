@@ -235,9 +235,15 @@ object DataSourceUtil {
             host.portField().text, host.databaseNameField().text
         )
         val homePath = host.resolveHomePath() ?: throw BusinessException("请先设置 NC Home")
+        val currentMeta = host.currMeta
         return ConnectionSettings(
-            homePath, driverClass, url,
-            host.userField().text, host.passwordField().text
+            homePath = homePath,
+            driverClass = driverClass,
+            jdbcUrl = url,
+            user = host.userField().text,
+            password = host.passwordField().text,
+            dataSourceName = currentMeta?.dataSourceName,
+            passwordDecoded = currentMeta?.isPasswordDecoded ?: true
         )
     }
 
@@ -285,8 +291,18 @@ object DataSourceUtil {
         val driverClass: String,
         val jdbcUrl: String,
         val user: String,
-        val password: String
+        val password: String,
+        val dataSourceName: String?,
+        val passwordDecoded: Boolean
     ) {
+        constructor(
+            homePath: String,
+            driverClass: String,
+            jdbcUrl: String,
+            user: String,
+            password: String
+        ) : this(homePath, driverClass, jdbcUrl, user, password, null, true)
+
         override fun toString(): String = "ConnectionSettings[driverClass=$driverClass]"
     }
 

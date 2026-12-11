@@ -24,6 +24,7 @@ object YmsConfigSyncService {
 
     const val IP_NODE_MAPPING_FILE: String = "ip_node_mapping.json"
     const val REMOTE_IP_NODE_MAPPING_SNAPSHOT_FILE: String = ".ip_node_mapping.remote.json"
+    const val IP_NODE_MAPPING_SCOPE_FILE: String = ".ip_node_mapping.scope"
     private val REQUIRED_CORE_CONFIGS = listOf(
         "module_config.json",
         "yms_middleware.json",
@@ -99,6 +100,11 @@ object YmsConfigSyncService {
         val externalItems = RdbgaCodec.parsePlain(state.externalRdbgaEntries)
         val patchedMapping = applyLocalModuleMappings(baseMappingObj, localRdbgaItems + externalItems)
         Files.writeString(mappingFile, PRETTY_GSON.toJson(patchedMapping), StandardCharsets.UTF_8)
+        Files.writeString(
+            configDir.resolve(IP_NODE_MAPPING_SCOPE_FILE),
+            computeIpNodeMappingScope(ymsCloudOrigin, envCode),
+            StandardCharsets.UTF_8
+        )
         written.add(IP_NODE_MAPPING_FILE)
 
         // 2. Pull YMS Console configuration JSONs (gateway route first, then direct confcenter / cookie fallback)
@@ -175,13 +181,19 @@ object YmsConfigSyncService {
         cleanRemoteData: JsonObject
     ) {
         Files.createDirectories(configDir)
+        val scope = computeIpNodeMappingScope(origin, envCode)
         val envelope = JsonObject().apply {
-            addProperty(SNAPSHOT_SCOPE_KEY, computeIpNodeMappingScope(origin, envCode))
+            addProperty(SNAPSHOT_SCOPE_KEY, scope)
             add(SNAPSHOT_DATA_KEY, cleanRemoteData.deepCopy())
         }
         Files.writeString(
             configDir.resolve(REMOTE_IP_NODE_MAPPING_SNAPSHOT_FILE),
             PRETTY_GSON.toJson(envelope),
+            StandardCharsets.UTF_8
+        )
+        Files.writeString(
+            configDir.resolve(IP_NODE_MAPPING_SCOPE_FILE),
+            scope,
             StandardCharsets.UTF_8
         )
     }
@@ -220,14 +232,28 @@ object YmsConfigSyncService {
                     return null
                 }
             }
-            // If snapshot JSON is corrupt on disk, fall through to ip_node_mapping.json rather than returning an empty {}!
         }
+
+        // When caller enforces an expected (origin, envCode) scope, only fall back to ip_node_mapping.json if its
+        // companion scope marker exists and matches expectedScope — never accept unscoped or cross-environment files!
+        if (expectedScope != null) {
+            val scopeMarker = configDir.resolve(IP_NODE_MAPPING_SCOPE_FILE)
+            val recordedFallbackScope = if (scopeMarker.isRegularFile()) {
+                runCatching { Files.readString(scopeMarker, StandardCharsets.UTF_8).trim() }.getOrNull()
+            } else {
+                null
+            }
+            if (recordedFallbackScope != expectedScope) {
+                return null
+            }
+        }
+
         val mappingFile = configDir.resolve(IP_NODE_MAPPING_FILE)
         if (!mappingFile.isRegularFile()) return null
         val loaded = runCatching {
             JsonParser.parseString(Files.readString(mappingFile, StandardCharsets.UTF_8)).asJsonObject
         }.getOrNull() ?: return null
-        // Legacy fallback when .ip_node_mapping.remote.json did not exist or was unreadable: strip stale entries pointing to localBindIp:localPort
+        // Fallback when .ip_node_mapping.remote.json was absent (unscoped caller) or corrupted (verified same-scope): strip stale localBindIp:localPort entries
         val localEndpoint = if (!localBindIp.isNullOrBlank() && localPort != null) "${localBindIp.trim()}:$localPort" else null
         if (localEndpoint != null) {
             val toRemove = loaded.entrySet()

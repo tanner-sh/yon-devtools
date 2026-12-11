@@ -238,7 +238,7 @@ public class YmsConfigSyncServiceTest {
                 )
         );
 
-        // Corrupt snapshot file on disk falls back to valid ip_node_mapping.json instead of returning empty {}
+        // Corrupt snapshot file on disk falls back to valid ip_node_mapping.json ONLY when companion scope matches expected environment!
         Files.writeString(scopedDir.resolve(".ip_node_mapping.remote.json"), "{corrupted-json", StandardCharsets.UTF_8);
         Files.writeString(
                 scopedDir.resolve("ip_node_mapping.json"),
@@ -249,8 +249,36 @@ public class YmsConfigSyncServiceTest {
                 scopedDir, "192.168.3.8", 62871, "https://env-a.yonyoucloud.com", "dev"
         );
         Assert.assertNotNull(recovered);
-        Assert.assertTrue("Valid ip_node_mapping.json must not be shadowed by empty {} from corrupt snapshot",
+        Assert.assertTrue("Valid ip_node_mapping.json in verified same scope must recover when snapshot JSON is corrupted",
                 recovered.has("valid-route"));
+
+        // Switching environment while snapshot is corrupt or missing MUST NOT reuse old environment's ip_node_mapping.json!
+        Assert.assertNull(
+                "Corrupt snapshot must not allow cross-environment fallback to ip_node_mapping.json!",
+                YmsConfigSyncService.resolveOfflineBaseIpNodeMapping(
+                        scopedDir, "192.168.3.8", 62871, "https://env-b.yonyoucloud.com", "dev"
+                )
+        );
+        Assert.assertNull(
+                "Corrupt snapshot must not allow cross-envCode fallback to ip_node_mapping.json!",
+                YmsConfigSyncService.resolveOfflineBaseIpNodeMapping(
+                        scopedDir, "192.168.3.8", 62871, "https://env-a.yonyoucloud.com", "prod"
+                )
+        );
+
+        // Legacy unscoped directory (only ip_node_mapping.json, no snapshot and no .ip_node_mapping.scope) MUST return null when caller specifies expected scope
+        Path legacyUnscopedDir = Files.createDirectories(temp.newFolder("yms-legacy-unscoped-only").toPath());
+        Files.writeString(
+                legacyUnscopedDir.resolve("ip_node_mapping.json"),
+                "{\"stale-route\":{\"context\":\"/stale\",\"ip_nodes\":[\"10.9.9.9:30080\"]}}",
+                StandardCharsets.UTF_8
+        );
+        Assert.assertNull(
+                "Unscoped legacy ip_node_mapping.json must be rejected when caller requires a specific environment scope!",
+                YmsConfigSyncService.resolveOfflineBaseIpNodeMapping(
+                        legacyUnscopedDir, "192.168.3.8", 62871, "https://env-a.yonyoucloud.com", "dev"
+                )
+        );
 
         // If BOTH snapshot and ip_node_mapping.json are corrupt, return null rather than {}
         Files.writeString(scopedDir.resolve("ip_node_mapping.json"), "{also-corrupted", StandardCharsets.UTF_8);

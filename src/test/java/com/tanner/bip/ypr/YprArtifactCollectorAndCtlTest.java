@@ -574,5 +574,29 @@ public class YprArtifactCollectorAndCtlTest {
                 "Newly built WAR with bootstrap filename must survive strict patch pruning under package/<moduleName>/!",
                 Files.isRegularFile(stagedMismatched)
         );
+
+        // 4. Same-name archive rebuild failure/cancellation in staging output MUST NEVER corrupt existing archive in sourceDisc/output!
+        Path existingSourceArchive = Files.writeString(
+                Files.createDirectories(sourceDisc.resolve("output")).resolve("demo-26080101.tar.gz"),
+                "intact-previous-archive-bytes",
+                StandardCharsets.UTF_8
+        );
+        Path productStaging = YprArtifactCollector.createIsolatedStagingDisc(ws, sourceDisc, cfg, "sk");
+        assertFalse("PRODUCT_DISC staging output/ must start empty without hard-linked archives",
+                Files.exists(productStaging.resolve("output/demo-26080101.tar.gz")));
+
+        Path patchStaging = YprArtifactCollector.createIsolatedStagingDisc(ws, sourceDisc, cfg, "sk", "26080101");
+        Path stagedBaselineCopy = patchStaging.resolve("output/demo-26080101.tar.gz");
+        assertTrue("QP_PATCH staging receives an independent copy of matching baseline archive",
+                Files.isRegularFile(stagedBaselineCopy));
+        // Simulate ypr-ctl opening output/demo-26080101.tar.gz with O_TRUNC and failing mid-stream
+        try (var truncatingOut = Files.newOutputStream(stagedBaselineCopy)) {
+            truncatingOut.write("corrupt-partial".getBytes(StandardCharsets.UTF_8));
+        }
+        assertEquals(
+                "In-place truncation in staging output/ must never corrupt sourceDisc/output/ archive!",
+                "intact-previous-archive-bytes",
+                Files.readString(existingSourceArchive, StandardCharsets.UTF_8)
+        );
     }
 }

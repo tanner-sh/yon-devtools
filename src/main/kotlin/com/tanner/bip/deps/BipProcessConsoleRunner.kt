@@ -1,7 +1,5 @@
 package com.tanner.bip.deps
 
-import com.intellij.execution.DefaultExecutionResult
-import com.intellij.execution.ExecutionManager
 import com.intellij.execution.Executor
 import com.intellij.execution.configurations.GeneralCommandLine
 import com.intellij.execution.executors.DefaultRunExecutor
@@ -28,6 +26,7 @@ import com.intellij.openapi.project.Project
 import com.tanner.base.BusinessException
 import java.awt.BorderLayout
 import java.nio.charset.StandardCharsets
+import java.util.concurrent.atomic.AtomicBoolean
 import javax.swing.JPanel
 
 /**
@@ -37,38 +36,78 @@ import javax.swing.JPanel
  */
 object BipProcessConsoleRunner {
 
+    /**
+     * [OSProcessHandler] subclass that distinguishes user-initiated termination (`Stop` action, tab close
+     * termination, or project disposal calling [destroyProcess] / [detachProcess]) from natural non-zero exits.
+     */
+    class TrackedOSProcessHandler(commandLine: GeneralCommandLine) : OSProcessHandler(commandLine) {
+        private val stoppedByUserFlag = AtomicBoolean(false)
+
+        val isStoppedByUser: Boolean
+            get() = stoppedByUserFlag.get()
+
+        fun markStoppedByUser() {
+            stoppedByUserFlag.set(true)
+        }
+
+        override fun destroyProcessImpl() {
+            stoppedByUserFlag.set(true)
+            super.destroyProcessImpl()
+        }
+
+        override fun detachProcessImpl() {
+            stoppedByUserFlag.set(true)
+            super.detachProcessImpl()
+        }
+    }
+
     @JvmStatic
     fun runInRunToolWindow(
         project: Project,
         tabTitle: String,
         commandLine: GeneralCommandLine,
         onFinished: ((exitCode: Int) -> Unit)? = null
-    ): OSProcessHandler {
+    ): TrackedOSProcessHandler =
+        runInRunToolWindowWithOutcome(
+            project = project,
+            tabTitle = tabTitle,
+            commandLine = commandLine,
+            onTerminated = if (onFinished != null) { code, _ -> onFinished(code) } else null
+        )
+
+    @JvmStatic
+    fun runInRunToolWindowWithOutcome(
+        project: Project,
+        tabTitle: String,
+        commandLine: GeneralCommandLine,
+        onTerminated: ((exitCode: Int, stoppedByUser: Boolean) -> Unit)? = null
+    ): TrackedOSProcessHandler {
         commandLine.charset = StandardCharsets.UTF_8
-        val handler = OSProcessHandler(commandLine)
+        val handler = TrackedOSProcessHandler(commandLine)
         ProcessTerminatedListener.attach(handler)
 
-        val finishedNotified = java.util.concurrent.atomic.AtomicBoolean(false)
-        val notifyFinishedOnce: (Int) -> Unit = { code ->
-            if (onFinished != null && finishedNotified.compareAndSet(false, true)) {
-                onFinished.invoke(code)
+        val finishedNotified = AtomicBoolean(false)
+        val notifyFinishedOnce: (Int, Boolean) -> Unit = { code, stopped ->
+            if (onTerminated != null && finishedNotified.compareAndSet(false, true)) {
+                onTerminated.invoke(code, stopped)
             }
         }
 
-        if (onFinished != null) {
+        if (onTerminated != null) {
             handler.addProcessListener(object : ProcessListener {
                 override fun processTerminated(event: ProcessEvent) {
-                    notifyFinishedOnce(event.exitCode)
+                    notifyFinishedOnce(event.exitCode, handler.isStoppedByUser)
                 }
             })
         }
 
         ApplicationManager.getApplication().invokeLater {
             if (project.isDisposed) {
+                handler.markStoppedByUser()
                 if (!handler.isProcessTerminated) {
                     handler.destroyProcess()
                 }
-                notifyFinishedOnce(-1)
+                notifyFinishedOnce(-1, true)
                 return@invokeLater
             }
             val executor: Executor = DefaultRunExecutor.getRunExecutorInstance()
@@ -83,6 +122,7 @@ object BipProcessConsoleRunner {
                     e.presentation.isEnabled = !handler.isProcessTerminated && !handler.isProcessTerminating
                 }
                 override fun actionPerformed(e: AnActionEvent) {
+                    handler.markStoppedByUser()
                     handler.destroyProcess()
                 }
             }

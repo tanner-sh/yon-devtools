@@ -276,6 +276,20 @@ class UapDataSourceComponent @JvmOverloads constructor(
         }
 
         dbBox.addPropertyChangeListener("model") {
+            if (!isDataSourceLoading && currMeta == null) {
+                val dsName = dbBox.selectedItem as? String
+                if (!dsName.isNullOrBlank() && dsMetaMap.containsKey(dsName)) {
+                    populatingFields = true
+                    try {
+                        currMeta = dsMetaMap[dsName]
+                        DataSourceUtil.fillDataSourceMeta(this)
+                    } finally {
+                        populatingFields = false
+                    }
+                    refreshCompactSummary()
+                    fireConnectionChanged()
+                }
+            }
             if (mode == Mode.MANAGER) {
                 rebuildOverviewTableRows()
             }
@@ -541,12 +555,12 @@ class UapDataSourceComponent @JvmOverloads constructor(
      * `prop.xml` used an unrecognized custom encryption so subsequent sessions pre-fill seamlessly.
      */
     fun rememberPasswordIfFallback(settings: ConnectionSettings) {
-        val meta = currMeta ?: return
-        if (!meta.isPasswordDecoded && settings.password.isNotEmpty()) {
+        val dsName = settings.dataSourceName?.trim().orEmpty()
+        if (!settings.passwordDecoded && dsName.isNotEmpty() && settings.password.isNotEmpty()) {
             UapDataSourceCredentialStore.setSavedPassword(
                 project = projectContext,
                 homePath = settings.homePath,
-                dataSourceName = meta.dataSourceName,
+                dataSourceName = dsName,
                 password = settings.password
             )
             refreshCompactSummary()

@@ -31,6 +31,7 @@ object YmsHomeDeployService {
         "yms_middleware.json",
         "ip_node_mapping.json",
         ".ip_node_mapping.remote.json",
+        ".ip_node_mapping.scope",
         "module_config.json",
         "logback.xml",
         "logback-spring.xml"
@@ -242,83 +243,91 @@ object YmsHomeDeployService {
             return
         }
         val configDir = realTarget.resolve("config")
-        val hasYonbipCoreConfig = configDir.resolve("yonbip_config.json").isRegularFile() ||
-            (configDir.resolve("yms_middleware.json").isRegularFile() &&
-                (configDir.resolve("ip_node_mapping.json").isRegularFile() ||
-                    configDir.resolve(".ip_node_mapping.remote.json").isRegularFile()))
-        val deployedYmsModules = scanDeployedModules(realTarget)
-        val hasBootstrapMarkers = realTarget.resolve(YMS_BOOTSTRAP_JAR).isRegularFile() ||
-            realTarget.resolve(LIBRARY_PROJECTS_LIST_FILE).isRegularFile() ||
+        val configContained = isStrictlyContainedDirectory(realTarget, configDir)
+        val hasYonbipCoreConfig = configContained && (
+            isStrictlyContainedRegularFile(realTarget, configDir.resolve("yonbip_config.json")) ||
+                (isStrictlyContainedRegularFile(realTarget, configDir.resolve("yms_middleware.json")) &&
+                    (isStrictlyContainedRegularFile(realTarget, configDir.resolve("ip_node_mapping.json")) ||
+                        isStrictlyContainedRegularFile(realTarget, configDir.resolve(".ip_node_mapping.remote.json"))))
+            )
+        val deployedYmsModules = if (isStrictlyContainedDirectory(realTarget, realTarget.resolve("modules"))) {
+            scanDeployedModules(realTarget)
+        } else {
+            emptyList()
+        }
+        val hasBootstrapMarkers = isStrictlyContainedRegularFile(realTarget, realTarget.resolve(YMS_BOOTSTRAP_JAR)) ||
+            isStrictlyContainedRegularFile(realTarget, realTarget.resolve(LIBRARY_PROJECTS_LIST_FILE)) ||
             deployedYmsModules.isNotEmpty()
         val hasStrongYmsMarkers = hasBootstrapMarkers || hasYonbipCoreConfig
         val isDedicatedYmsHomeDir = realTarget.fileName?.toString() == "yms-home" && (
             hasStrongYmsMarkers ||
-                YMS_STRONG_CONFIG_FILES.any { configDir.resolve(it).isRegularFile() } ||
-                realTarget.resolve("cacerts").isRegularFile() ||
-                realTarget.resolve("workarea").isDirectory() ||
-                realTarget.resolve("external/lib").isDirectory()
+                (configContained && YMS_STRONG_CONFIG_FILES.any { isStrictlyContainedRegularFile(realTarget, configDir.resolve(it)) }) ||
+                isStrictlyContainedRegularFile(realTarget, realTarget.resolve("cacerts")) ||
+                isStrictlyContainedDirectory(realTarget, realTarget.resolve("workarea")) ||
+                isStrictlyContainedDirectory(realTarget, realTarget.resolve("external/lib"))
             )
         if (!hasStrongYmsMarkers && !isDedicatedYmsHomeDir) {
             throw BusinessException("目标目录未检测到可靠的 YMS Home 特征文件 (如 yms.jar / .libraryProjects.list / yonbip_config.json / iuap-yms-module)，为防止误删数据已中止清理: $realTarget")
         }
 
-        // Verify ownership per artifact rather than deleting generic deployment folders like bin/ or lib/
-        Files.deleteIfExists(realTarget.resolve(YMS_BOOTSTRAP_JAR))
-        Files.deleteIfExists(realTarget.resolve(LIBRARY_PROJECTS_LIST_FILE))
+        // Verify ownership & full ancestor containment per artifact so intermediate symlinks/junctions (e.g. external -> /shared) never escape realTarget
+        deleteFileIfStrictlyContained(realTarget, realTarget.resolve(YMS_BOOTSTRAP_JAR))
+        deleteFileIfStrictlyContained(realTarget, realTarget.resolve(LIBRARY_PROJECTS_LIST_FILE))
         if (hasBootstrapMarkers || isDedicatedYmsHomeDir) {
-            Files.deleteIfExists(realTarget.resolve("cacerts"))
+            deleteFileIfStrictlyContained(realTarget, realTarget.resolve("cacerts"))
             val workareaDir = realTarget.resolve("workarea")
-            if (Files.isDirectory(workareaDir, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
-                deleteRecursively(workareaDir)
+            if (isStrictlyContainedDirectory(realTarget, workareaDir)) {
+                deleteRecursivelyContained(realTarget, workareaDir)
             }
             val externalLibDir = realTarget.resolve("external/lib")
-            if (Files.isDirectory(externalLibDir, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
-                deleteRecursively(externalLibDir)
-                deleteDirectoryIfEmpty(realTarget.resolve("external"))
+            if (isStrictlyContainedDirectory(realTarget, externalLibDir)) {
+                deleteRecursivelyContained(realTarget, externalLibDir)
+                deleteDirectoryIfEmptyAndContained(realTarget, realTarget.resolve("external"))
             }
         }
-        cleanOwnedYmsModulesDir(realTarget.resolve("modules"), hasBootstrapMarkers || isDedicatedYmsHomeDir)
-        cleanOwnedYmsConfigDir(configDir, hasBootstrapMarkers || isDedicatedYmsHomeDir)
-        cleanOwnedYmsLogsDir(realTarget.resolve("logs"), hasBootstrapMarkers || isDedicatedYmsHomeDir)
+        cleanOwnedYmsModulesDir(realTarget, realTarget.resolve("modules"), hasBootstrapMarkers || isDedicatedYmsHomeDir)
+        cleanOwnedYmsConfigDir(realTarget, configDir, hasBootstrapMarkers || isDedicatedYmsHomeDir)
+        cleanOwnedYmsLogsDir(realTarget, realTarget.resolve("logs"), hasBootstrapMarkers || isDedicatedYmsHomeDir)
     }
 
-    private fun cleanOwnedYmsModulesDir(modulesDir: Path, fullContainerConfirmed: Boolean) {
-        if (!Files.isDirectory(modulesDir, java.nio.file.LinkOption.NOFOLLOW_LINKS)) return
+    private fun cleanOwnedYmsModulesDir(realRoot: Path, modulesDir: Path, fullContainerConfirmed: Boolean) {
+        if (!isStrictlyContainedDirectory(realRoot, modulesDir)) return
         Files.list(modulesDir).use { topDirs ->
             for (topDir in topDirs.toList()) {
-                if (!Files.isDirectory(topDir, java.nio.file.LinkOption.NOFOLLOW_LINKS)) continue
+                if (!isStrictlyContainedDirectory(realRoot, topDir)) continue
                 val hasYmsSubModule = Files.list(topDir).use { subDirs ->
                     subDirs.anyMatch { sub ->
-                        Files.isRegularFile(sub.resolve("WEB-INF/classes/iuap-yms-module/module.xml"))
+                        isStrictlyContainedDirectory(realRoot, sub) &&
+                            isStrictlyContainedRegularFile(realRoot, sub.resolve("WEB-INF/classes/iuap-yms-module/module.xml"))
                     }
                 }
                 if (hasYmsSubModule || fullContainerConfirmed) {
-                    deleteRecursively(topDir)
+                    deleteRecursivelyContained(realRoot, topDir)
                 }
             }
         }
-        deleteDirectoryIfEmpty(modulesDir)
+        deleteDirectoryIfEmptyAndContained(realRoot, modulesDir)
     }
 
-    private fun cleanOwnedYmsConfigDir(configDir: Path, fullContainerConfirmed: Boolean) {
-        if (!Files.isDirectory(configDir, java.nio.file.LinkOption.NOFOLLOW_LINKS)) return
+    private fun cleanOwnedYmsConfigDir(realRoot: Path, configDir: Path, fullContainerConfirmed: Boolean) {
+        if (!isStrictlyContainedDirectory(realRoot, configDir)) return
         Files.list(configDir).use { files ->
             for (file in files.toList()) {
-                if (!Files.isRegularFile(file, java.nio.file.LinkOption.NOFOLLOW_LINKS)) continue
+                if (!isStrictlyContainedRegularFile(realRoot, file)) continue
                 val name = file.fileName?.toString().orEmpty()
                 if (name in YMS_OWNED_CONFIG_FILES || (fullContainerConfirmed && name.endsWith(".json"))) {
                     Files.deleteIfExists(file)
                 }
             }
         }
-        deleteDirectoryIfEmpty(configDir)
+        deleteDirectoryIfEmptyAndContained(realRoot, configDir)
     }
 
-    private fun cleanOwnedYmsLogsDir(logsDir: Path, fullContainerConfirmed: Boolean) {
-        if (!Files.isDirectory(logsDir, java.nio.file.LinkOption.NOFOLLOW_LINKS)) return
+    private fun cleanOwnedYmsLogsDir(realRoot: Path, logsDir: Path, fullContainerConfirmed: Boolean) {
+        if (!isStrictlyContainedDirectory(realRoot, logsDir)) return
         Files.list(logsDir).use { files ->
             for (file in files.toList()) {
-                if (!Files.isRegularFile(file, java.nio.file.LinkOption.NOFOLLOW_LINKS)) continue
+                if (!isStrictlyContainedRegularFile(realRoot, file)) continue
                 val name = file.fileName?.toString().orEmpty()
                 if (name.startsWith("yms") || name.startsWith("remote-service-trace") ||
                     (fullContainerConfirmed && (name.endsWith(".log") || name.contains(".log.")))
@@ -327,15 +336,92 @@ object YmsHomeDeployService {
                 }
             }
         }
-        deleteDirectoryIfEmpty(logsDir)
+        deleteDirectoryIfEmptyAndContained(realRoot, logsDir)
     }
 
-    private fun deleteDirectoryIfEmpty(dir: Path) {
-        if (!Files.isDirectory(dir, java.nio.file.LinkOption.NOFOLLOW_LINKS)) return
+    private fun deleteFileIfStrictlyContained(realRoot: Path, file: Path) {
+        if (isStrictlyContainedRegularFile(realRoot, file)) {
+            Files.deleteIfExists(file)
+        }
+    }
+
+    private fun deleteDirectoryIfEmptyAndContained(realRoot: Path, dir: Path) {
+        if (!isStrictlyContainedDirectory(realRoot, dir)) return
         val isEmpty = Files.list(dir).use { !it.findAny().isPresent }
         if (isEmpty) {
             Files.deleteIfExists(dir)
         }
+    }
+
+    /**
+     * Verifies that every path component from [realRoot] down to [candidate] exists without following symlinks,
+     * is not a symlink, and resolves (`toRealPath()`) strictly beneath [realRoot] (blocking intermediate symlinks and Windows junctions).
+     */
+    internal fun isStrictlyContainedDirectory(realRoot: Path, candidate: Path): Boolean {
+        if (!verifyAllSegmentsNonSymlinkInsideRoot(realRoot, candidate)) return false
+        if (!Files.isDirectory(candidate, java.nio.file.LinkOption.NOFOLLOW_LINKS)) return false
+        val realCandidate = runCatching { candidate.toRealPath() }.getOrNull() ?: return false
+        return realCandidate != realRoot && realCandidate.startsWith(realRoot)
+    }
+
+    internal fun isStrictlyContainedRegularFile(realRoot: Path, candidate: Path): Boolean {
+        if (!verifyAllSegmentsNonSymlinkInsideRoot(realRoot, candidate)) return false
+        if (!Files.isRegularFile(candidate, java.nio.file.LinkOption.NOFOLLOW_LINKS)) return false
+        val realCandidate = runCatching { candidate.toRealPath() }.getOrNull() ?: return false
+        return realCandidate != realRoot && realCandidate.startsWith(realRoot)
+    }
+
+    private fun verifyAllSegmentsNonSymlinkInsideRoot(realRoot: Path, candidate: Path): Boolean {
+        val normRoot = realRoot.toAbsolutePath().normalize()
+        val normCandidate = candidate.toAbsolutePath().normalize()
+        if (normCandidate == normRoot || !normCandidate.startsWith(normRoot)) {
+            return false
+        }
+        var current = normRoot
+        for (segment in normRoot.relativize(normCandidate)) {
+            current = current.resolve(segment)
+            if (!Files.exists(current, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+                return false
+            }
+            if (Files.isSymbolicLink(current)) {
+                return false
+            }
+        }
+        return true
+    }
+
+    private fun deleteRecursivelyContained(realRoot: Path, target: Path) {
+        if (!isStrictlyContainedDirectory(realRoot, target)) return
+        Files.walkFileTree(target, object : java.nio.file.SimpleFileVisitor<Path>() {
+            override fun preVisitDirectory(dir: Path, attrs: java.nio.file.attribute.BasicFileAttributes): java.nio.file.FileVisitResult {
+                if (Files.isSymbolicLink(dir) || attrs.isOther) {
+                    // Remove only the nested symlink/junction entry itself inside realRoot; never traverse into its target
+                    if (dir.toAbsolutePath().normalize().startsWith(realRoot)) {
+                        Files.deleteIfExists(dir)
+                    }
+                    return java.nio.file.FileVisitResult.SKIP_SUBTREE
+                }
+                val realDir = runCatching { dir.toRealPath() }.getOrNull()
+                if (realDir == null || realDir == realRoot || !realDir.startsWith(realRoot)) {
+                    return java.nio.file.FileVisitResult.SKIP_SUBTREE
+                }
+                return java.nio.file.FileVisitResult.CONTINUE
+            }
+
+            override fun visitFile(file: Path, attrs: java.nio.file.attribute.BasicFileAttributes): java.nio.file.FileVisitResult {
+                if (file.toAbsolutePath().normalize().startsWith(realRoot)) {
+                    Files.deleteIfExists(file)
+                }
+                return java.nio.file.FileVisitResult.CONTINUE
+            }
+
+            override fun postVisitDirectory(dir: Path, exc: java.io.IOException?): java.nio.file.FileVisitResult {
+                if (isStrictlyContainedDirectory(realRoot, dir)) {
+                    Files.deleteIfExists(dir)
+                }
+                return java.nio.file.FileVisitResult.CONTINUE
+            }
+        })
     }
 
     internal fun deleteRecursively(target: Path) {
@@ -344,17 +430,8 @@ object YmsHomeDeployService {
             Files.deleteIfExists(target)
             return
         }
-        Files.walkFileTree(target, object : java.nio.file.SimpleFileVisitor<Path>() {
-            override fun visitFile(file: Path, attrs: java.nio.file.attribute.BasicFileAttributes): java.nio.file.FileVisitResult {
-                Files.deleteIfExists(file)
-                return java.nio.file.FileVisitResult.CONTINUE
-            }
-
-            override fun postVisitDirectory(dir: Path, exc: java.io.IOException?): java.nio.file.FileVisitResult {
-                Files.deleteIfExists(dir)
-                return java.nio.file.FileVisitResult.CONTINUE
-            }
-        })
+        val realRoot = runCatching { target.toRealPath().parent }.getOrNull() ?: return
+        deleteRecursivelyContained(realRoot, target)
     }
 
     private fun tailOutput(text: String, maxChars: Int = 800): String {

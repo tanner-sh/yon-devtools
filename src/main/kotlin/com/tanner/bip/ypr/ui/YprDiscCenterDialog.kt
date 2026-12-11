@@ -502,7 +502,8 @@ class YprDiscCenterDialog(private val project: Project) : DialogWrapper(project,
                         workspaceRoot = workspaceRoot,
                         sourceDiscDirectory = discDir,
                         runtimeConfig = runtimeConfigSnapshot,
-                        runtimeAccessSecret = runtimeSecret
+                        runtimeAccessSecret = runtimeSecret,
+                        baselineProductSerialNum = if (mode == YprCtlMavenResolver.YprBuildMode.QP_PATCH) serialNum else ""
                     )
                     stagingDiscRef = stagingDiscDir
 

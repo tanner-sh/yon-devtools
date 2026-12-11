@@ -84,9 +84,11 @@ object YprArtifactCollector {
 
     /**
      * Creates an isolated per-build staging copy of [sourceDiscDirectory] under `<workspaceRoot>/.yon-devtools/ypr-staging/`
-     * (using fast hard-links with copy fallback for existing `package/`, `scripts/`, `products/`, and `output/` baseline
-     * artifacts) and writes runtime `product.yaml` / `application.properties` (with [runtimeAccessSecret] injected only
-     * inside the ephemeral staging directory, never in [sourceDiscDirectory]).
+     * (using fast hard-links with copy fallback for existing `package/`, `scripts/`, `products/`, and `setup/` inputs).
+     *
+     * `stagingDir/output/` is kept empty by default (never hard-linking previous `.tar.gz` outputs, which `iuap-ypr-ctl`
+     * could otherwise truncate in-place on a same-name rebuild failure/cancellation). When [baselineProductSerialNum] is
+     * specified for `QP_PATCH`, matching top-level baseline product `.tar.gz` files are independently copied (never hard-linked).
      */
     @JvmStatic
     @JvmOverloads
@@ -94,7 +96,8 @@ object YprArtifactCollector {
         workspaceRoot: Path,
         sourceDiscDirectory: Path,
         runtimeConfig: YprProductYamlModel.YprProductConfig,
-        runtimeAccessSecret: String = ""
+        runtimeAccessSecret: String = "",
+        baselineProductSerialNum: String = ""
     ): Path {
         val normSource = sourceDiscDirectory.toAbsolutePath().normalize()
         val discName = normSource.fileName?.toString().orEmpty().ifBlank { "disc" }
@@ -104,19 +107,36 @@ object YprArtifactCollector {
         val stagingDir = stagingParent.resolve(runTag).toAbsolutePath().normalize()
         Files.createDirectories(stagingDir)
 
-        for (sub in listOf("package", "scripts", "products", "output", "setup")) {
+        for (sub in listOf("package", "scripts", "products", "setup")) {
             val srcSub = normSource.resolve(sub)
             val dstSub = stagingDir.resolve(sub)
             if (srcSub.isDirectory()) {
-                val onlyArchivesFilter: ((Path) -> Boolean)? = if (sub == "output") {
-                    // Only link baseline .tar.gz archives in output/, skipping any legacy exploded folders
-                    { file -> file.fileName.toString().endsWith(".tar.gz") }
-                } else {
-                    null
-                }
-                linkOrCopyDirectoryTree(srcSub, dstSub, onlyArchivesFilter)
+                linkOrCopyDirectoryTree(srcSub, dstSub, null)
             } else {
                 Files.createDirectories(dstSub)
+            }
+        }
+
+        val dstOutput = stagingDir.resolve("output")
+        Files.createDirectories(dstOutput)
+        val normalizedBaselineSerial = YprProductYamlModel.normalizeBaselineSerialNum(
+            baselineProductSerialNum,
+            runtimeConfig.showVersion
+        )
+        val srcOutput = normSource.resolve("output")
+        if (normalizedBaselineSerial.isNotEmpty() && srcOutput.isDirectory()) {
+            Files.list(srcOutput).use { entries ->
+                entries.filter {
+                    it.isRegularFile() &&
+                        it.fileName.toString().endsWith(".tar.gz") &&
+                        it.fileName.toString().contains(normalizedBaselineSerial)
+                }.forEach { baselineTar ->
+                    Files.copy(
+                        baselineTar,
+                        dstOutput.resolve(baselineTar.fileName),
+                        StandardCopyOption.REPLACE_EXISTING
+                    )
+                }
             }
         }
 

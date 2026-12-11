@@ -235,6 +235,75 @@ public class UapNativeUiComponentsTest extends BasePlatformTestCase {
         }
     }
 
+    public void testAsyncFallbackPasswordRememberBindsToCapturedDataSourceEvenAfterSelectionSwitches() throws Exception {
+        Path tempHome = Files.createTempDirectory("uap-ds-async-pwd-test");
+        UapDataSourceComponent selector = new UapDataSourceComponent(
+                getProject(),
+                UapDataSourceComponent.Mode.SELECTOR,
+                tempHome::toString
+        );
+        try {
+            selector.markDataSourcesLoaded(tempHome.toString(), null);
+            DriverInfo mysqlDriver = new DriverInfo();
+            mysqlDriver.setDriverType("MySQL8");
+            mysqlDriver.setDriverClass("com.mysql.cj.jdbc.Driver");
+            mysqlDriver.setDriverUrl("jdbc:mysql://127.0.0.1:3306/ncc");
+            DatabaseDriverInfo dbType = new DatabaseDriverInfo();
+            dbType.setDatabaseType("MYSQL");
+            dbType.setDatabase(new DriverInfo[]{mysqlDriver});
+            DataSourceUtil.fillCombo(selector.databaseTypeBox(), new DatabaseDriverInfo[]{dbType}, selector);
+
+            DataSourceMeta dsA = new DataSourceMeta();
+            dsA.setDataSourceName("ds_alpha");
+            dsA.setDatabaseType("MYSQL");
+            dsA.setDriverClassName("com.mysql.cj.jdbc.Driver");
+            dsA.setDatabaseUrl("jdbc:mysql://127.0.0.1:3306/alpha");
+            dsA.setUser("user_a");
+            dsA.setPassword("");
+            dsA.setPasswordDecoded(false);
+
+            DataSourceMeta dsB = new DataSourceMeta();
+            dsB.setDataSourceName("ds_beta");
+            dsB.setDatabaseType("MYSQL");
+            dsB.setDriverClassName("com.mysql.cj.jdbc.Driver");
+            dsB.setDatabaseUrl("jdbc:mysql://127.0.0.1:3306/beta");
+            dsB.setUser("user_b");
+            dsB.setPassword("");
+            dsB.setPasswordDecoded(false);
+
+            DataSourceUtil.fillCombo(selector.databaseBox(), new DataSourceMeta[]{dsA, dsB}, selector);
+            selector.databaseBox().setSelectedItem("ds_alpha");
+            selector.passwordField().setText("secret-for-alpha");
+
+            // Capture ConnectionSettings while ds_alpha is selected, then switch UI to ds_beta before async callback fires
+            DataSourceUtil.ConnectionSettings capturedForAlpha = selector.currentConnectionSettings();
+            selector.databaseBox().setSelectedItem("ds_beta");
+            assertEquals("ds_beta", selector.getCurrMeta().getDataSourceName());
+
+            selector.rememberPasswordIfFallback(capturedForAlpha);
+
+            assertEquals(
+                    "Password must be saved under ds_alpha (captured at task start), not current currMeta",
+                    "secret-for-alpha",
+                    com.tanner.devconfig.util.UapDataSourceCredentialStore.getSavedPassword(
+                            getProject(), tempHome.toString(), "ds_alpha")
+            );
+            assertEquals(
+                    "ds_beta password slot must remain untouched",
+                    "",
+                    com.tanner.devconfig.util.UapDataSourceCredentialStore.getSavedPassword(
+                            getProject(), tempHome.toString(), "ds_beta")
+            );
+        } finally {
+            com.tanner.devconfig.util.UapDataSourceCredentialStore.setSavedPassword(
+                    getProject(), tempHome.toString(), "ds_alpha", null);
+            com.tanner.devconfig.util.UapDataSourceCredentialStore.setSavedPassword(
+                    getProject(), tempHome.toString(), "ds_beta", null);
+            Disposer.dispose(selector);
+            com.intellij.openapi.util.io.FileUtil.delete(tempHome.toFile());
+        }
+    }
+
     public void testClearingNcHomePersistsEmptyPathInsteadOfFakeSave() throws Exception {
         UapProjectEnvironment environment = UapProjectEnvironment.getInstance(getProject());
         String previousHome = environment.getUapHomePath();

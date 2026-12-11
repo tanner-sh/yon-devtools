@@ -269,4 +269,43 @@ public class BipFrontendDepsServiceTest {
                 );
         Assert.assertEquals("0", relaxedCmd.getEnvironment().get("NODE_TLS_REJECT_UNAUTHORIZED"));
     }
+
+    @Test
+    public void userStoppedNpmProcessSuppressesFallbackRegistryRetry() throws Exception {
+        String primary = "https://registry.yonyoucloud.com/";
+        String fallback = "https://bip-intranet.example.com/artifactory/api/npm/ynpm-all/";
+
+        Assert.assertTrue(
+                "Natural non-zero exit must trigger fallback registry retry",
+                BipFrontendDepsService.shouldRetryWithFallbackRegistry(1, false, primary, fallback, false)
+        );
+        Assert.assertFalse(
+                "User-stopped process must NEVER trigger a second fallback npm install!",
+                BipFrontendDepsService.shouldRetryWithFallbackRegistry(143, true, primary, fallback, false)
+        );
+        Assert.assertFalse(
+                "Successful exit must not retry",
+                BipFrontendDepsService.shouldRetryWithFallbackRegistry(0, false, primary, fallback, false)
+        );
+
+        boolean isWin = com.intellij.openapi.util.SystemInfo.isWindows;
+        com.intellij.execution.configurations.GeneralCommandLine naturalFailCmd = isWin
+                ? new com.intellij.execution.configurations.GeneralCommandLine("cmd.exe", "/c", "exit 2")
+                : new com.intellij.execution.configurations.GeneralCommandLine("sh", "-c", "exit 2");
+        BipProcessConsoleRunner.TrackedOSProcessHandler naturalHandler =
+                new BipProcessConsoleRunner.TrackedOSProcessHandler(naturalFailCmd);
+        naturalHandler.startNotify();
+        Assert.assertTrue(naturalHandler.waitFor(5000));
+        Assert.assertFalse("Natural non-zero exit must keep isStoppedByUser=false", naturalHandler.isStoppedByUser());
+
+        com.intellij.execution.configurations.GeneralCommandLine longCmd = isWin
+                ? new com.intellij.execution.configurations.GeneralCommandLine("ping", "-n", "15", "127.0.0.1")
+                : new com.intellij.execution.configurations.GeneralCommandLine("sleep", "15");
+        BipProcessConsoleRunner.TrackedOSProcessHandler stoppedHandler =
+                new BipProcessConsoleRunner.TrackedOSProcessHandler(longCmd);
+        stoppedHandler.startNotify();
+        stoppedHandler.destroyProcess();
+        Assert.assertTrue(stoppedHandler.waitFor(5000));
+        Assert.assertTrue("destroyProcess() must mark isStoppedByUser=true", stoppedHandler.isStoppedByUser());
+    }
 }

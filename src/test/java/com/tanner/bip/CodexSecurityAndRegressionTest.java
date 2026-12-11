@@ -378,6 +378,35 @@ public class CodexSecurityAndRegressionTest {
         assertFalse(Files.exists(mixedYmsDir.resolve("config/yonbip_config.json")));
         assertTrue("Non-YMS config/custom-app.yml must survive", Files.isRegularFile(customYml));
         assertTrue("bin/helper.sh must never be deleted by YMS cleanup", Files.isRegularFile(customBin));
+
+        // 5. Intermediate symlink ancestor (`external -> sharedExternal`, `modules -> sharedModules`) MUST NEVER
+        //    be traversed to delete external `lib/` or external module directories!
+        Path sharedExternal = tempFolder.newFolder("shared-outside-external").toPath();
+        Path sharedJar = Files.writeString(
+                Files.createDirectories(sharedExternal.resolve("lib")).resolve("precious-shared.jar"),
+                "shared-bytes",
+                StandardCharsets.UTF_8
+        );
+        Path sharedModules = tempFolder.newFolder("shared-outside-modules").toPath();
+        Path sharedModXml = Files.writeString(
+                Files.createDirectories(sharedModules.resolve("mod-a/1.0/WEB-INF/classes/iuap-yms-module")).resolve("module.xml"),
+                "<module name=\"mod-a\" context=\"/a\"/>",
+                StandardCharsets.UTF_8
+        );
+        Path symlinkedYmsHome = tempFolder.newFolder("yms-with-symlink-ancestors").toPath();
+        Files.writeString(symlinkedYmsHome.resolve("yms.jar"), "bootstrap", StandardCharsets.UTF_8);
+        try {
+            Files.createSymbolicLink(symlinkedYmsHome.resolve("external"), sharedExternal);
+            Files.createSymbolicLink(symlinkedYmsHome.resolve("modules"), sharedModules);
+        } catch (UnsupportedOperationException | java.nio.file.FileSystemException symlinkUnsupported) {
+            return;
+        }
+        YmsHomeDeployService.INSTANCE.cleanYmsHomeDirectory(symlinkedYmsHome, projectRoot, tempFolder.getRoot().toPath().getParent());
+        assertFalse(Files.exists(symlinkedYmsHome.resolve("yms.jar")));
+        assertTrue("External shared lib/precious-shared.jar behind symlinked `external` parent must survive!",
+                Files.isRegularFile(sharedJar));
+        assertTrue("External shared module behind symlinked `modules` parent must survive!",
+                Files.isRegularFile(sharedModXml));
     }
 
     private static void writeLangJar(Path jarFile, String entryName, String content) throws Exception {
