@@ -140,6 +140,8 @@ class BipConfigPanel(private val project: Project) : Disposable {
     private var disposed = false
     private var suppressModifyTracking = false
     private var dirty = false
+    private var loadedManualCookieOrigin: String = ""
+    private var manualCookieEditedByUser: Boolean = false
 
     init {
         component = panel {
@@ -244,6 +246,20 @@ class BipConfigPanel(private val project: Project) : Disposable {
             }
         }
         allTextComponents().forEach { it.document.addDocumentListener(adapter) }
+        manualCookieField.document.addDocumentListener(object : DocumentAdapter() {
+            override fun textChanged(e: DocumentEvent) {
+                if (!suppressModifyTracking) {
+                    manualCookieEditedByUser = true
+                }
+            }
+        })
+        workbenchUrlField.document.addDocumentListener(object : DocumentAdapter() {
+            override fun textChanged(e: DocumentEvent) {
+                if (!suppressModifyTracking) {
+                    refreshAutoCookieStatus()
+                }
+            }
+        })
         npmSkipSslCheck.addActionListener {
             if (!suppressModifyTracking) {
                 dirty = true
@@ -402,14 +418,44 @@ class BipConfigPanel(private val project: Project) : Disposable {
             mavenRepoUserField.text.trim(),
             String(mavenRepoPassField.password)
         )
-        BipCredentialStore.setManualSessionCookie(
-            project,
-            String(manualCookieField.password).trim(),
-            settings.workbenchUrl
+        applyManualCookieRespectingOriginChange(
+            previousOrigin = previousOrigin,
+            newOrigin = newOrigin,
+            rawWorkbenchUrl = settings.workbenchUrl
         )
         refreshAutoCookieStatus()
 
         dirty = false
+    }
+
+    /**
+     * Prevents an unmodified manual session cookie loaded from [previousOrigin] from being silently re-bound
+     * to [newOrigin] when the user only changes `workbenchUrl` and clicks Apply.
+     */
+    private fun applyManualCookieRespectingOriginChange(
+        previousOrigin: String,
+        newOrigin: String,
+        rawWorkbenchUrl: String
+    ) {
+        val originChanged = loadedManualCookieOrigin != newOrigin ||
+            (previousOrigin.isNotEmpty() && previousOrigin != newOrigin)
+        if (manualCookieEditedByUser) {
+            BipCredentialStore.setManualSessionCookie(
+                project,
+                String(manualCookieField.password).trim(),
+                rawWorkbenchUrl
+            )
+        } else if (originChanged) {
+            // Do NOT overwrite or re-bind the old origin's cookie onto newOrigin; reload newOrigin's own manual cookie (usually blank)
+            suppressModifyTracking = true
+            try {
+                manualCookieField.text = BipCredentialStore.getManualSessionCookie(project, newOrigin)
+            } finally {
+                suppressModifyTracking = false
+            }
+        }
+        loadedManualCookieOrigin = newOrigin
+        manualCookieEditedByUser = false
     }
 
     private fun BipProjectSettings.State.bindPatternSafeAssign(pattern: String) {
@@ -452,6 +498,8 @@ class BipConfigPanel(private val project: Project) : Disposable {
             yprCtlVersionField.text = s.yprCtlVersion.ifBlank { BipProjectSettings.DEFAULT_YPR_CTL_VERSION }
             yprCtlCustomJarField.text = s.yprCtlCustomJarPath
             val currentOrigin = settings.effectiveWorkbenchOrigin(project)
+            loadedManualCookieOrigin = BipEndpointResolver.normalizeOrigin(currentOrigin).lowercase()
+            manualCookieEditedByUser = false
             manualCookieField.text = BipCredentialStore.getManualSessionCookie(project, currentOrigin)
             refreshAutoCookieStatus()
             dirty = false

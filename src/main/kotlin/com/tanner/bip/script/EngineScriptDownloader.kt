@@ -226,7 +226,12 @@ object EngineScriptDownloader {
         )
         var backupDir: Path? = null
         try {
-            val count = extractZipSafely(zipBytes, tempExtractDir, projectCode)
+            val count = extractZipSafely(
+                zipBytes = zipBytes,
+                targetDirectory = tempExtractDir,
+                projectCode = projectCode,
+                logicalTargetDirectory = normalizedTarget
+            )
             if (cleanExistingTarget) {
                 if (normalizedTarget.exists()) {
                     val candidateBackup = stagingParent.resolve(
@@ -411,11 +416,13 @@ object EngineScriptDownloader {
     fun extractZipSafely(
         zipBytes: ByteArray,
         targetDirectory: Path,
-        projectCode: String? = null
+        projectCode: String? = null,
+        logicalTargetDirectory: Path? = null
     ): Int {
         val normalizedTarget = targetDirectory.toAbsolutePath().normalize()
+        val effectiveLogicalTarget = (logicalTargetDirectory ?: targetDirectory).toAbsolutePath().normalize()
         Files.createDirectories(normalizedTarget)
-        val wrapperPrefixToStrip = detectRedundantWrapperPrefix(zipBytes, normalizedTarget, projectCode)
+        val wrapperPrefixToStrip = detectRedundantWrapperPrefix(zipBytes, effectiveLogicalTarget, projectCode)
         var extractedFiles = 0
 
         ZipInputStream(ByteArrayInputStream(zipBytes), StandardCharsets.UTF_8).use { zis ->

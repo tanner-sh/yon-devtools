@@ -37,11 +37,89 @@ object BipCredentialStore {
     @JvmStatic
     fun setAccessSecret(project: Project, accessKey: String, accessSecret: String) {
         val attr = attributes(project, "accessSecret")
-        if (accessSecret.isBlank()) {
+        val cleanAk = accessKey.trim()
+        val cleanSk = accessSecret.trim()
+        if (cleanSk.isEmpty()) {
             PasswordSafe.instance.set(attr, null)
+            if (cleanAk.isNotEmpty()) {
+                PasswordSafe.instance.set(attributes(project, "accessSecret.key.$cleanAk"), null)
+            }
         } else {
-            PasswordSafe.instance.set(attr, Credentials(accessKey.ifBlank { "ak" }, accessSecret))
+            PasswordSafe.instance.set(attr, Credentials(cleanAk.ifEmpty { "ak" }, cleanSk))
+            if (cleanAk.isNotEmpty()) {
+                PasswordSafe.instance.set(attributes(project, "accessSecret.key.$cleanAk"), Credentials(cleanAk, cleanSk))
+            }
         }
+    }
+
+    /**
+     * Persists an `(accessKey, accessSecret)` pair keyed by [accessKey] so individual YPR discs using a distinct AK/SK
+     * do not collide with or get mismatched against the project-level default AK/SK.
+     * Verifies PasswordSafe read-back before returning `true` so callers only scrub disk files after storage succeeds.
+     */
+    @JvmStatic
+    fun setAccessSecretForKey(project: Project, accessKey: String, accessSecret: String): Boolean {
+        val cleanAk = accessKey.trim()
+        val cleanSk = accessSecret.trim()
+        return try {
+            if (cleanAk.isNotEmpty()) {
+                val keyedAttr = attributes(project, "accessSecret.key.$cleanAk")
+                if (cleanSk.isEmpty()) {
+                    PasswordSafe.instance.set(keyedAttr, null)
+                } else {
+                    PasswordSafe.instance.set(keyedAttr, Credentials(cleanAk, cleanSk))
+                    if (PasswordSafe.instance.getPassword(keyedAttr).orEmpty().trim() != cleanSk) {
+                        return false
+                    }
+                }
+            }
+            val projectAk = runCatching {
+                BipProjectSettings.getInstance(project).state.accessKey.trim()
+            }.getOrDefault("")
+            val existingDefaultSk = PasswordSafe.instance.getPassword(attributes(project, "accessSecret")).orEmpty().trim()
+            if (cleanAk.isEmpty() || projectAk == cleanAk || (projectAk.isEmpty() && existingDefaultSk.isEmpty())) {
+                val defaultAttr = attributes(project, "accessSecret")
+                if (cleanSk.isEmpty()) {
+                    PasswordSafe.instance.set(defaultAttr, null)
+                } else {
+                    PasswordSafe.instance.set(defaultAttr, Credentials(cleanAk.ifEmpty { "ak" }, cleanSk))
+                    if (PasswordSafe.instance.getPassword(defaultAttr).orEmpty().trim() != cleanSk) {
+                        return false
+                    }
+                }
+            }
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    @JvmStatic
+    @JvmOverloads
+    fun getAccessSecretForKey(project: Project, accessKey: String? = null): String {
+        val cleanAk = accessKey?.trim().orEmpty()
+        if (cleanAk.isEmpty()) {
+            return getAccessSecret(project)
+        }
+        val keyed = PasswordSafe.instance.getPassword(attributes(project, "accessSecret.key.$cleanAk")).orEmpty().trim()
+        if (keyed.isNotEmpty()) {
+            return keyed
+        }
+        val defaultCreds = PasswordSafe.instance.get(attributes(project, "accessSecret"))
+        val defaultSk = defaultCreds?.getPasswordAsString().orEmpty().trim()
+        val defaultUserAk = defaultCreds?.userName.orEmpty().trim()
+        val projectAk = runCatching {
+            BipProjectSettings.getInstance(project).state.accessKey.trim()
+        }.getOrDefault("")
+        if (defaultSk.isNotEmpty() && (defaultUserAk == cleanAk || projectAk == cleanAk)) {
+            return defaultSk
+        }
+        val vsConfig = BipProjectSettings.readVsCodeYdsConfig(project)
+        if (vsConfig != null && vsConfig.accessKey.trim() == cleanAk && vsConfig.accessSecret.isNotBlank()) {
+            setAccessSecretForKey(project, cleanAk, vsConfig.accessSecret)
+            return vsConfig.accessSecret.trim()
+        }
+        return if (projectAk.isEmpty()) defaultSk else ""
     }
 
     @JvmStatic

@@ -238,6 +238,25 @@ public class EngineScriptDownloaderTest {
                 "SELECT 'updated';",
                 Files.readString(ws.resolve("demo-scripts/scripts/db/new.sql"), StandardCharsets.UTF_8)
         );
+
+        // Custom *-scripts target directory name distinct from projectCode still strips matching outer wrapper on atomic extract!
+        byte[] customNamedScriptsZip = createZip(
+                "custom-team-scripts/module.xml", "<module name=\"custom-team-scripts\"><service_type>sql</service_type></module>",
+                "custom-team-scripts/scripts/db/DBDescribe.xml", "<service/>"
+        );
+        Path customTarget = ws.resolve("custom-team-scripts");
+        int customCount = EngineScriptDownloader.extractAndReplaceTargetSafely(
+                customNamedScriptsZip,
+                customTarget,
+                ws,
+                "totally-different-pkg",
+                true
+        );
+        assertEquals(2, customCount);
+        assertTrue("Outer custom-team-scripts/ wrapper must be stripped using logical target name",
+                Files.isRegularFile(customTarget.resolve("module.xml")));
+        assertTrue(Files.isRegularFile(customTarget.resolve("scripts/db/DBDescribe.xml")));
+        assertFalse(Files.exists(customTarget.resolve("custom-team-scripts")));
     }
 
     private byte[] createZip(String... pathAndContentPairs) throws Exception {

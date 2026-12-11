@@ -455,6 +455,18 @@ public class YprArtifactCollectorAndCtlTest {
             assertFalse(Files.exists(stagingDisc.resolve("package/extra-unselected-scripts")));
 
             // Syncing selected staged artifacts back to sourceDisc keeps unselected WAR/ZIP/addon intact!
+            // FIRST verify that packaging a frontend ZIP inside stagingDisc does NOT prematurely overwrite a hard-linked sourceDisc ZIP!
+            Path feBuildDir = Files.createDirectories(ws.resolve("fe-rebuild/dist"));
+            Files.writeString(ws.resolve("fe-rebuild/package.json"), "{\"name\":\"mod-fe\"}", StandardCharsets.UTF_8);
+            Files.writeString(feBuildDir.resolve("index.html"), "<html>v2</html>", StandardCharsets.UTF_8);
+            Path rebuiltStagingDisc = YprArtifactCollector.createIsolatedStagingDisc(ws, sourceDisc, cfg, "ephemeral-runtime-sk");
+            YprArtifactCollector.packageFrontendBuildOutput(feBuildDir.getParent(), "mod-fe", rebuiltStagingDisc);
+            assertEquals(
+                    "Hard-linked original FE zip in sourceDisc MUST remain untouched before explicit sync!",
+                    "fe-zip-v1",
+                    Files.readString(existingFeZip, StandardCharsets.UTF_8)
+            );
+
             Files.writeString(stagingDisc.resolve("package/mod-be/mod-be-module.war"), "war-v2", StandardCharsets.UTF_8);
             YprArtifactCollector.syncSelectedStagedArtifactsToSourceDisc(stagingDisc, sourceDisc, List.of("mod-be"), true);
             assertEquals("war-v2", Files.readString(existingBeWar, StandardCharsets.UTF_8));

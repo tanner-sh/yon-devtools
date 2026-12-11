@@ -1,6 +1,7 @@
 package com.tanner.bip.ypr
 
 import com.google.gson.GsonBuilder
+import com.tanner.base.BusinessException
 import com.tanner.bip.client.BipEndpointResolver
 import org.w3c.dom.Document
 import org.w3c.dom.Element
@@ -114,16 +115,22 @@ object YprDiscArchiveNormalizer {
                 if (topChildren.size == 1 && topChildren[0].isDirectory()) topChildren[0] else tmp
             }
 
-            val canonicalPkgName = normalizeExplodedBuildDirectory(
-                buildDir = workingBuildDir,
-                rawPackageName = rawPkgName,
-                discDirectory = discDirectory,
-                productConfig = productConfig
+            val canonicalPkgName = requireSafeArchiveSegment(
+                normalizeExplodedBuildDirectory(
+                    buildDir = workingBuildDir,
+                    rawPackageName = rawPkgName,
+                    discDirectory = discDirectory,
+                    productConfig = productConfig
+                ),
+                "出盘归档包名"
             )
 
-            val targetArchive = parentDir.resolve("$canonicalPkgName.tar.gz")
-            val tmpOutArchive = parentDir.resolve(
-                ".$canonicalPkgName.${java.util.UUID.randomUUID().toString().take(8)}.tar.gz.tmp"
+            val normParentDir = parentDir.toAbsolutePath().normalize()
+            val targetArchive = resolveChildWithin(normParentDir, "$canonicalPkgName.tar.gz", "输出归档路径")
+            val tmpOutArchive = resolveChildWithin(
+                normParentDir,
+                ".$canonicalPkgName.${java.util.UUID.randomUUID().toString().take(8)}.tar.gz.tmp",
+                "临时归档路径"
             )
             try {
                 writeDirectoryToTarGz(workingBuildDir, canonicalPkgName, tmpOutArchive)
@@ -145,13 +152,37 @@ object YprDiscArchiveNormalizer {
     }
 
     @JvmStatic
+    @Throws(BusinessException::class)
     fun computeCanonicalProductPackageName(
         productCode: String,
         showVersion: String,
         serialNum: String
     ): String {
-        val delimiter = if (YprProductYamlModel.isAfter2605(showVersion)) "." else "_"
-        return "${productCode}_${showVersion}${delimiter}${serialNum}"
+        val safeCode = requireSafeArchiveSegment(productCode, "产品编码 (productCode)")
+        val safeShowVer = requireSafeArchiveSegment(showVersion, "展示版本 (showVersion)")
+        val safeSerial = requireSafeArchiveSegment(serialNum, "序列号 (serialNum)")
+        val delimiter = if (YprProductYamlModel.isAfter2605(safeShowVer)) "." else "_"
+        return requireSafeArchiveSegment("${safeCode}_${safeShowVer}${delimiter}${safeSerial}", "出盘归档包名")
+    }
+
+    @JvmStatic
+    @Throws(BusinessException::class)
+    fun requireSafeArchiveSegment(raw: String?, fieldLabel: String): String {
+        val trimmed = raw?.trim().orEmpty()
+        if (!BipSqlModuleScanner.isValidSinglePathSegment(trimmed)) {
+            throw BusinessException("非法的 $fieldLabel（禁止为空或包含路径分隔符 / '..'）: '$raw'")
+        }
+        return trimmed
+    }
+
+    private fun resolveChildWithin(parentDir: Path, childFileName: String, fieldLabel: String): Path {
+        requireSafeArchiveSegment(childFileName, fieldLabel)
+        val normParent = parentDir.toAbsolutePath().normalize()
+        val resolved = normParent.resolve(childFileName).normalize()
+        if (resolved.parent != normParent) {
+            throw BusinessException("$fieldLabel 越界，已拒绝操作预期目录外路径: $resolved")
+        }
+        return resolved
     }
 
     internal fun normalizeExplodedBuildDirectory(
@@ -273,6 +304,7 @@ object YprDiscArchiveNormalizer {
 
     private fun relocateProductInnerVersionIfNeeded(productYprXml: Path, expectedInnerVersion: String): String {
         // Path layout: Product/<code>/<innerVer>/<serialNum>/<code>_<innerVer>_<serialNum>/ypr.xml
+        requireSafeArchiveSegment(expectedInnerVersion, "产品内码版本")
         val pkgDir = productYprXml.parent ?: return expectedInnerVersion
         val serialDir = pkgDir.parent ?: return expectedInnerVersion
         val verDir = serialDir.parent ?: return expectedInnerVersion
@@ -292,9 +324,10 @@ object YprDiscArchiveNormalizer {
         }
 
         if (newPkgName != oldPkgName) {
-            Files.move(pkgDir, serialDir.resolve(newPkgName), StandardCopyOption.REPLACE_EXISTING)
+            val safeNewPkgDir = resolveChildWithin(serialDir, newPkgName, "产品内码包目录")
+            Files.move(pkgDir, safeNewPkgDir, StandardCopyOption.REPLACE_EXISTING)
         }
-        val targetVerDir = codeDir.resolve(expectedInnerVersion)
+        val targetVerDir = resolveChildWithin(codeDir, expectedInnerVersion, "产品内码版本目录")
         if (!targetVerDir.exists()) {
             Files.move(verDir, targetVerDir, StandardCopyOption.REPLACE_EXISTING)
         }
@@ -317,36 +350,38 @@ object YprDiscArchiveNormalizer {
         val doc = parseXml(appXmlPath)
         val root = doc.documentElement ?: return null
 
-        val code = childText(root, "code").ifBlank {
+        val rawCode = childText(root, "code").ifBlank {
             appInnerDir.parent?.parent?.parent?.fileName?.toString().orEmpty()
         }
-        if (code.isEmpty()) return null
+        if (rawCode.isEmpty()) return null
+        val code = requireSafeArchiveSegment(rawCode, "Application 编码 (ypr.xml <code>)")
         val depItem = productConfig.dependencies.firstOrNull { it.code == code }
         val name = childText(root, "name").ifBlank { depItem?.name?.ifBlank { code } ?: code }
 
-        val moduleXmlPath = resourcesDir.resolve("module/module.xml")
+        val normResourcesDir = resourcesDir.toAbsolutePath().normalize()
+        val moduleXmlPath = normResourcesDir.resolve("module/module.xml")
         var archetype = childText(root, "archetype")
         val isSqlByModuleXml = moduleXmlPath.isRegularFile() && runCatching {
             Files.readString(moduleXmlPath, StandardCharsets.UTF_8).contains("<service_type>sql</service_type>")
         }.getOrDefault(false)
 
         if (archetype.isBlank()) {
-            archetype = inferArchetype(code, moduleXmlPath, resourcesDir)
+            archetype = inferArchetype(code, moduleXmlPath, normResourcesDir)
         }
         val isSqlApp = archetype.equals("sql", ignoreCase = true) || isSqlByModuleXml
         if (isSqlApp) {
             archetype = "sql"
             // Official v2 SQL applications contain ONLY `resources/db/` and `resources/conf/yms.json`
-            deleteRecursivelyQuietly(resourcesDir.resolve(code))
-            deleteRecursivelyQuietly(resourcesDir.resolve("module"))
+            deleteRecursivelyQuietly(resolveChildWithin(normResourcesDir, code, "SQL 应用资源占位目录"))
+            deleteRecursivelyQuietly(resolveChildWithin(normResourcesDir, "module", "SQL 应用模块目录"))
         }
 
         // Flatten accidentally nested `resources/db/<code>/db/...` -> `resources/db/...`
-        flattenNestedDbDirectoryIfNeeded(resourcesDir.resolve("db"), code)
+        flattenNestedDbDirectoryIfNeeded(normResourcesDir.resolve("db"), code)
 
         // Inject `resources/conf/yms.json` (`[{"treeVo": ...}]`) if prefetched for matching environment scope and not already present
-        val targetConfYms = resourcesDir.resolve("conf/yms.json")
-        val cachedAppYms = ymsAppsCacheDir.resolve("$code.json")
+        val targetConfYms = normResourcesDir.resolve("conf/yms.json")
+        val cachedAppYms = resolveChildWithin(ymsAppsCacheDir, "$code.json", "YMS 应用缓存文件")
         val scopeCompatible = YprArtifactCollector.isYmsAppsCacheScopeCompatible(
             ymsAppsCacheDir,
             productConfig.ymsConfig.ymsConsoleUrl,
@@ -615,7 +650,8 @@ object YprDiscArchiveNormalizer {
             ymsEnv = ymsEnv,
             productConfig = productConfig
         )
-        Files.writeString(indexDir.resolve("$canonicalPackageName.json"), indexJson, StandardCharsets.UTF_8)
+        val safeIndexFile = resolveChildWithin(indexDir, "$canonicalPackageName.json", "Product .index 文件")
+        Files.writeString(safeIndexFile, indexJson, StandardCharsets.UTF_8)
     }
 
     @Suppress("UNCHECKED_CAST")

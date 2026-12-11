@@ -161,6 +161,34 @@ public class YprDiscArchiveNormalizerTest {
                 "i-fi-fi-qsjk_c.V3.R6_2407_20261211160000",
                 YprDiscArchiveNormalizer.computeCanonicalProductPackageName("i-fi-fi-qsjk", "c.V3.R6_2407", "20261211160000")
         );
+
+        // 4. Archive normalizer path boundary validation rejects traversal in productCode / serialNum / Application ypr.xml <code>
+        org.junit.Assert.assertThrows(
+                com.tanner.base.BusinessException.class,
+                () -> YprDiscArchiveNormalizer.computeCanonicalProductPackageName("../escape", "c.5.0.2507", "20261211")
+        );
+        org.junit.Assert.assertThrows(
+                com.tanner.base.BusinessException.class,
+                () -> YprDiscArchiveNormalizer.requireSafeArchiveSegment("../../outside", "Application 编码")
+        );
+
+        Path discEvil = createDiscWithConfig("c-evil", "测试", "c.5.0.2508", false);
+        Path outsideVictim = Files.createDirectories(discEvil.resolve("victim-keep"));
+        Path victimFile = Files.writeString(outsideVictim.resolve("keep.txt"), "alive", StandardCharsets.UTF_8);
+        Path rawEvilTar = createSimulatedV1ProductBuild(discEvil, "c-evil", "c.5.0.2508", "10405002508", "20261211170000");
+        Path evilAppXml = discEvil.resolve(
+                "output/Product/c-evil_c.5.0.2508_20261211170000/Application/i-fi-fi-qsjk-scripts/e35b7bf8/20261211-0-20261211140000-local/i-fi-fi-qsjk-scripts_e35b7bf8_20261211-0-20261211140000-local/ypr.xml"
+        );
+        Files.writeString(
+                evilAppXml,
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?><ypr><type>Application</type><code>../../../../../../victim-keep</code><archetype>sql</archetype></ypr>",
+                StandardCharsets.UTF_8
+        );
+        org.junit.Assert.assertThrows(
+                com.tanner.base.BusinessException.class,
+                () -> YprDiscArchiveNormalizer.normalizeArchive(rawEvilTar, discEvil)
+        );
+        assertTrue("Outside directory must survive tampered Application ypr.xml <code>", Files.isRegularFile(victimFile));
     }
 
     private Path createDiscWithConfig(String code, String name, String showVersion, boolean needMultilang) throws Exception {

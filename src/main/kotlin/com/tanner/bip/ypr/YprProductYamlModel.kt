@@ -952,25 +952,143 @@ object YprProductYamlModel {
         return yamlPath
     }
 
+    private val SECRET_PROPERTY_KEYS = setOf(
+        "ymsConfig.ymsConsoleAccessSecret",
+        "yms.console.accessSecret",
+        "ymsConsoleAccessSecret"
+    )
+    private val ACCESS_KEY_PROPERTY_KEYS = listOf(
+        "ymsConfig.ymsConsoleAccessKey",
+        "yms.console.accessKey",
+        "ymsConsoleAccessKey"
+    )
+
     /**
-     * If an existing `disks/<discName>/product.yaml` (or `application.properties`) on disk contains a plaintext
-     * `ymsConsoleAccessSecret`, extracts `(accessKey, accessSecret)` and rewrites the file without the secret.
+     * Scans `product.yaml`, `application.properties`, and legacy `product.properties` inside [discDir] independently.
+     * For every file containing a non-blank plaintext `AccessSecret`, invokes [secretPersister] `(accessKey, accessSecret)`
+     * first (when provided) and scrubs the plaintext secret from that file ONLY after [secretPersister] succeeds (`true`).
      */
     @JvmStatic
-    fun extractAndScrubPlaintextSecret(discDir: Path): Pair<String, String>? {
-        if (!discDir.isDirectory()) return null
+    @JvmOverloads
+    fun migrateAndScrubAllPlaintextSecrets(
+        discDir: Path,
+        secretPersister: ((String, String) -> Boolean)? = null
+    ): List<Pair<String, String>> {
+        if (!discDir.isDirectory()) return emptyList()
+        val extracted = ArrayList<Pair<String, String>>()
+
         val yamlPath = discDir.resolve(PRODUCT_YAML_FILE_NAME)
-        val appPropsPath = discDir.resolve(LEGACY_APP_PROPERTIES_FILE_NAME)
-        if (!yamlPath.isRegularFile() && !appPropsPath.isRegularFile()) return null
+        var fallbackYamlAk = ""
+        if (yamlPath.isRegularFile()) {
+            val yamlCfg = runCatching { fromYaml(Files.readString(yamlPath, StandardCharsets.UTF_8)) }.getOrNull()
+            if (yamlCfg != null) {
+                fallbackYamlAk = yamlCfg.ymsConfig.ymsConsoleAccessKey.trim()
+                val yamlSk = yamlCfg.ymsConfig.ymsConsoleAccessSecret.trim()
+                if (yamlSk.isNotEmpty()) {
+                    val persistedOk = secretPersister?.invoke(fallbackYamlAk, yamlSk) ?: true
+                    if (persistedOk) {
+                        yamlCfg.ymsConfig.ymsConsoleAccessSecret = ""
+                        Files.writeString(yamlPath, toYaml(yamlCfg, includeSecrets = false), StandardCharsets.UTF_8)
+                        extracted.add(fallbackYamlAk to yamlSk)
+                    }
+                }
+            }
+        }
 
-        val loaded = runCatching { loadDiscConfig(discDir) }.getOrNull() ?: return null
-        val plainSecret = loaded.ymsConfig.ymsConsoleAccessSecret.trim()
-        if (plainSecret.isEmpty()) return null
+        for (propsFileName in listOf(LEGACY_APP_PROPERTIES_FILE_NAME, LEGACY_PROPERTIES_FILE_NAME)) {
+            val propsPath = discDir.resolve(propsFileName)
+            if (!propsPath.isRegularFile()) continue
+            val rawText = runCatching { Files.readString(propsPath, StandardCharsets.UTF_8) }.getOrNull() ?: continue
+            val props = Properties()
+            if (runCatching { props.load(StringReader(rawText)) }.isFailure) continue
 
-        val plainKey = loaded.ymsConfig.ymsConsoleAccessKey.trim()
-        loaded.ymsConfig.ymsConsoleAccessSecret = ""
-        saveDiscConfig(discDir, loaded, includeSecrets = false)
-        return plainKey to plainSecret
+            val foundSecrets = SECRET_PROPERTY_KEYS
+                .mapNotNull { key -> props.getProperty(key)?.trim()?.takeIf { it.isNotEmpty() } }
+                .distinct()
+            if (foundSecrets.isEmpty()) continue
+
+            val propAk = ACCESS_KEY_PROPERTY_KEYS
+                .firstNotNullOfOrNull { key -> props.getProperty(key)?.trim()?.takeIf { it.isNotEmpty() } }
+                .orEmpty()
+                .ifEmpty { fallbackYamlAk }
+
+            var allPersisted = true
+            for (sk in foundSecrets) {
+                val ok = secretPersister?.invoke(propAk, sk) ?: true
+                if (ok) {
+                    extracted.add(propAk to sk)
+                } else {
+                    allPersisted = false
+                }
+            }
+            if (allPersisted) {
+                Files.writeString(propsPath, scrubSecretLinesFromPropertiesText(rawText), StandardCharsets.UTF_8)
+            }
+        }
+
+        return extracted.distinct()
+    }
+
+    @JvmStatic
+    fun extractAndScrubPlaintextSecret(discDir: Path): Pair<String, String>? =
+        migrateAndScrubAllPlaintextSecrets(discDir, null).firstOrNull()
+
+    internal fun scrubSecretLinesFromPropertiesText(rawText: String): String {
+        val lineBreak = if (rawText.contains("\r\n")) "\r\n" else "\n"
+        val lines = rawText.split(Regex("\r?\n"))
+        val scrubbed = ArrayList<String>(lines.size)
+        var skipContinuation = false
+        for (line in lines) {
+            if (skipContinuation) {
+                skipContinuation = isUnescapedTrailingBackslash(line)
+                continue
+            }
+            val trimmed = line.trimStart()
+            if (trimmed.startsWith("#") || trimmed.startsWith("!")) {
+                scrubbed.add(line)
+                continue
+            }
+            val sepIdx = findPropertiesKeySeparatorIndex(trimmed)
+            if (sepIdx > 0) {
+                val rawKey = trimmed.substring(0, sepIdx).trim()
+                if (rawKey in SECRET_PROPERTY_KEYS) {
+                    val indentLen = line.length - trimmed.length
+                    val indent = line.substring(0, indentLen)
+                    skipContinuation = isUnescapedTrailingBackslash(line)
+                    scrubbed.add("$indent$rawKey=")
+                    continue
+                }
+            }
+            scrubbed.add(line)
+        }
+        return scrubbed.joinToString(lineBreak)
+    }
+
+    private fun isUnescapedTrailingBackslash(line: String): Boolean {
+        var count = 0
+        for (i in line.length - 1 downTo 0) {
+            if (line[i] == '\\') count++ else break
+        }
+        return count % 2 == 1
+    }
+
+    private fun findPropertiesKeySeparatorIndex(trimmedLine: String): Int {
+        var escaped = false
+        for (i in trimmedLine.indices) {
+            val ch = trimmedLine[i]
+            if (escaped) {
+                escaped = false
+                continue
+            }
+            if (ch == '\\') {
+                escaped = true
+                continue
+            }
+            if (ch == '=' || ch == ':' || ch.isWhitespace()) {
+                return i
+            }
+        }
+        return -1
     }
 
     @JvmStatic

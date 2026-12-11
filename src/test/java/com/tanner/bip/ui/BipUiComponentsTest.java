@@ -133,6 +133,43 @@ public class BipUiComponentsTest extends BasePlatformTestCase {
                     com.tanner.base.BusinessException.class,
                     () -> com.tanner.bip.client.BipHttpClient.resolveCookieOrThrow(getProject(), "https://wb-new.example.com")
             );
+
+            // Editing ONLY workbenchUrl in BipConfigPanel without touching manualCookieField must NOT re-bind old cookie to new URL!
+            settings.getState().setWorkbenchUrl("https://wb-one.example.com");
+            com.tanner.bip.config.BipCredentialStore.setManualSessionCookie(
+                    getProject(), "tok_bound_to_one", "https://wb-one.example.com"
+            );
+            com.tanner.bip.config.BipConfigPanel panel = new com.tanner.bip.config.BipConfigPanel(getProject());
+            try {
+                assertEquals("tok_bound_to_one", new String(panel.getManualCookieField().getPassword()));
+                panel.getWorkbenchUrlField().setText("https://wb-two.example.com");
+                panel.apply();
+                assertEquals(
+                        "Unmodified manual cookie field must clear instead of re-binding to wb-two",
+                        "",
+                        new String(panel.getManualCookieField().getPassword())
+                );
+                org.junit.Assert.assertThrows(
+                        com.tanner.base.BusinessException.class,
+                        () -> com.tanner.bip.client.BipHttpClient.resolveCookieOrThrow(getProject(), "https://wb-two.example.com")
+                );
+                assertEquals(
+                        "Original binding to wb-one remains intact",
+                        "tok_bound_to_one",
+                        com.tanner.bip.config.BipCredentialStore.getManualSessionCookie(getProject(), "https://wb-one.example.com")
+                );
+            } finally {
+                panel.dispose();
+            }
+
+            // Key-scoped AK/SK storage keeps per-disc distinct AK/SK pairs isolated from project default AK/SK
+            settings.getState().setAccessKey("ak-project-default");
+            com.tanner.bip.config.BipCredentialStore.setAccessSecret(getProject(), "ak-project-default", "sk-project-default");
+            assertTrue(com.tanner.bip.config.BipCredentialStore.setAccessSecretForKey(getProject(), "ak-disc-independent", "sk-disc-independent"));
+            assertEquals("sk-project-default", com.tanner.bip.config.BipCredentialStore.getAccessSecretForKey(getProject(), "ak-project-default"));
+            assertEquals("sk-disc-independent", com.tanner.bip.config.BipCredentialStore.getAccessSecretForKey(getProject(), "ak-disc-independent"));
+            assertEquals("", com.tanner.bip.config.BipCredentialStore.getAccessSecretForKey(getProject(), "ak-unknown-other"));
+            settings.getState().setAccessKey("");
             settings.getState().setWorkbenchUrl("");
         } finally {
             com.tanner.bip.config.BipCredentialStore.setAutoSessionCookie(getProject(), "");

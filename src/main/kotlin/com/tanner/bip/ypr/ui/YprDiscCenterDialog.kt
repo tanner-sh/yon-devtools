@@ -424,36 +424,59 @@ class YprDiscCenterDialog(private val project: Project) : DialogWrapper(project,
             return
         }
 
-        val scriptSourceDir = scriptSourceDirField.text.trim().takeIf { it.isNotEmpty() }?.let { Paths.get(it) }
-        BipProjectSettings.getInstance(project).state.yprScriptSourceDir = scriptSourceDirField.text.trim()
-        val selectedUnits = collectSelectedUnits()
-        val selectedCodes = selectedUnits.map { it.code }
-        val allKnownCodes = (units.map { it.code } + loadedConfig.dependencies.map { it.code }).toSet()
-        val mode = buildModeCombo.selectedItem as? YprCtlMavenResolver.YprBuildMode
-            ?: YprCtlMavenResolver.YprBuildMode.PRODUCT_DISC
-        val strictPatchPrune = mode != YprCtlMavenResolver.YprBuildMode.PRODUCT_DISC
-        val shouldRebuild = rebuildArtifactsCheck.isSelected
-        val serialNum = baselineSerialField.text.trim()
-        val baselineVer = baselineVersionField.text.trim()
-        val yprRepo = yprRepoDirField.text.trim().takeIf { it.isNotEmpty() }?.let { Paths.get(it) }
-        val usage = (patchUsageCombo.selectedItem as? String).orEmpty().ifBlank { "EMERGENCY" }
-        val showVer = showVersionField.text.trim()
-
-        val yamlPath = saveFormToDiscYaml(discDir)
-        val stdXmlPath = ensureDiscStandardXml(discDir)
-        LocalFileSystem.getInstance().refreshAndFindFileByNioFile(yamlPath)
-        LocalFileSystem.getInstance().refreshAndFindFileByNioFile(stdXmlPath)
-        val prodCode = productCodeField.text.trim()
-        val prodName = productNameField.text.trim()
-        val runtimeConfigSnapshot = loadedConfig.deepCopy()
-        val runtimeSecret = BipCredentialStore.getAccessSecret(project).trim()
-
-        super.doOKAction()
-
         var stagingDiscRef: Path? = null
         val cleanupBuildWorkspace = {
             stagingDiscRef?.let { YonDevToolsPaths.deleteRecursivelyQuietly(it) }
             YprArtifactCollector.releaseDiscBuildLock(discDir)
+        }
+
+        val scriptSourceDir: Path?
+        val selectedUnits: List<PackagableUnit>
+        val selectedCodes: List<String>
+        val allKnownCodes: Set<String>
+        val mode: YprCtlMavenResolver.YprBuildMode
+        val strictPatchPrune: Boolean
+        val shouldRebuild: Boolean
+        val serialNum: String
+        val baselineVer: String
+        val yprRepo: Path?
+        val usage: String
+        val showVer: String
+        val prodCode: String
+        val prodName: String
+        val runtimeConfigSnapshot: YprProductYamlModel.YprProductConfig
+        val runtimeSecret: String
+        try {
+            scriptSourceDir = scriptSourceDirField.text.trim().takeIf { it.isNotEmpty() }?.let { Paths.get(it) }
+            BipProjectSettings.getInstance(project).state.yprScriptSourceDir = scriptSourceDirField.text.trim()
+            selectedUnits = collectSelectedUnits()
+            selectedCodes = selectedUnits.map { it.code }
+            allKnownCodes = (units.map { it.code } + loadedConfig.dependencies.map { it.code }).toSet()
+            mode = buildModeCombo.selectedItem as? YprCtlMavenResolver.YprBuildMode
+                ?: YprCtlMavenResolver.YprBuildMode.PRODUCT_DISC
+            strictPatchPrune = mode != YprCtlMavenResolver.YprBuildMode.PRODUCT_DISC
+            shouldRebuild = rebuildArtifactsCheck.isSelected
+            serialNum = baselineSerialField.text.trim()
+            baselineVer = baselineVersionField.text.trim()
+            yprRepo = yprRepoDirField.text.trim().takeIf { it.isNotEmpty() }?.let { Paths.get(it) }
+            usage = (patchUsageCombo.selectedItem as? String).orEmpty().ifBlank { "EMERGENCY" }
+            showVer = showVersionField.text.trim()
+
+            val yamlPath = saveFormToDiscYaml(discDir)
+            val stdXmlPath = ensureDiscStandardXml(discDir)
+            LocalFileSystem.getInstance().refreshAndFindFileByNioFile(yamlPath)
+            LocalFileSystem.getInstance().refreshAndFindFileByNioFile(stdXmlPath)
+            prodCode = productCodeField.text.trim()
+            prodName = productNameField.text.trim()
+            runtimeConfigSnapshot = loadedConfig.deepCopy()
+            runtimeSecret = BipCredentialStore.getAccessSecretForKey(
+                project,
+                runtimeConfigSnapshot.ymsConfig.ymsConsoleAccessKey
+            ).trim()
+            super.doOKAction()
+        } catch (t: Throwable) {
+            cleanupBuildWorkspace()
+            throw t
         }
 
         UapBackgroundTasks.run(
@@ -678,11 +701,10 @@ class YprDiscCenterDialog(private val project: Project) : DialogWrapper(project,
         val discName = selectedDiscName()
         if (discName.isEmpty()) return
         selectedDiscPath()?.takeIf { it.isDirectory() }?.let { existingDiscDir ->
-            YprProductYamlModel.extractAndScrubPlaintextSecret(existingDiscDir)?.let { (legacyAk, legacySk) ->
-                if (BipCredentialStore.getAccessSecret(project).isBlank()) {
-                    val effectiveAk = legacyAk.ifBlank { BipProjectSettings.getInstance(project).state.accessKey }
-                    BipCredentialStore.setAccessSecret(project, effectiveAk, legacySk)
-                }
+            val projectDefaultAk = BipProjectSettings.getInstance(project).state.accessKey.trim()
+            YprProductYamlModel.migrateAndScrubAllPlaintextSecrets(existingDiscDir) { legacyAk, legacySk ->
+                val effectiveAk = legacyAk.ifBlank { projectDefaultAk }
+                BipCredentialStore.setAccessSecretForKey(project, effectiveAk, legacySk)
             }
         }
         val cfg = try {

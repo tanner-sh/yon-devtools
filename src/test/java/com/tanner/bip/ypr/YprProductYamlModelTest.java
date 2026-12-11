@@ -398,5 +398,42 @@ public class YprProductYamlModelTest {
         assertEquals("top-secret-sk-value", scrubbed.getSecond());
         assertFalse(Files.readString(discDir.resolve("product.yaml"), StandardCharsets.UTF_8).contains("top-secret-sk-value"));
         assertNull("Second scrub returns null once secret is cleared", YprProductYamlModel.extractAndScrubPlaintextSecret(discDir));
+
+        // Co-existing application.properties and product.properties with residual plaintext secrets are ALSO scrubbed
+        // (even when product.yaml already has an empty secret!), and ONLY after secretPersister succeeds!
+        Files.writeString(
+                discDir.resolve("application.properties"),
+                "# comment preserved\nyms.console.accessKey=ak-app-props\nyms.console.accessSecret=sk-in-app-props\nproductCode=c-ext-demo\n",
+                StandardCharsets.UTF_8
+        );
+        Files.writeString(
+                discDir.resolve("product.properties"),
+                "ymsConsoleAccessKey=ak-legacy-props\nymsConsoleAccessSecret=sk-in-legacy-props\n",
+                StandardCharsets.UTF_8
+        );
+
+        // If PasswordSafe persister fails (`false`), files MUST keep their secret rather than losing credentials
+        List<kotlin.Pair<String, String>> failedAttempt = YprProductYamlModel.migrateAndScrubAllPlaintextSecrets(
+                discDir,
+                (ak, sk) -> false
+        );
+        assertTrue(failedAttempt.isEmpty());
+        assertTrue(Files.readString(discDir.resolve("application.properties"), StandardCharsets.UTF_8).contains("sk-in-app-props"));
+        assertTrue(Files.readString(discDir.resolve("product.properties"), StandardCharsets.UTF_8).contains("sk-in-legacy-props"));
+
+        // When persister succeeds (`true`), both co-existing .properties files are scrubbed cleanly
+        List<kotlin.Pair<String, String>> migratedPairs = YprProductYamlModel.migrateAndScrubAllPlaintextSecrets(
+                discDir,
+                (ak, sk) -> true
+        );
+        assertEquals(2, migratedPairs.size());
+        assertTrue(migratedPairs.contains(new kotlin.Pair<>("ak-app-props", "sk-in-app-props")));
+        assertTrue(migratedPairs.contains(new kotlin.Pair<>("ak-legacy-props", "sk-in-legacy-props")));
+        String scrubbedAppProps = Files.readString(discDir.resolve("application.properties"), StandardCharsets.UTF_8);
+        String scrubbedLegacyProps = Files.readString(discDir.resolve("product.properties"), StandardCharsets.UTF_8);
+        assertFalse(scrubbedAppProps.contains("sk-in-app-props"));
+        assertTrue(scrubbedAppProps.contains("# comment preserved"));
+        assertTrue(scrubbedAppProps.contains("productCode=c-ext-demo"));
+        assertFalse(scrubbedLegacyProps.contains("sk-in-legacy-props"));
     }
 }

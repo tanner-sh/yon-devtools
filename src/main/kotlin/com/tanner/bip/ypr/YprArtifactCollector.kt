@@ -225,6 +225,35 @@ object YprArtifactCollector {
         })
     }
 
+    /**
+     * Atomically writes UTF-8 text to [targetFile] via a sibling temp file + `Files.move(..., REPLACE_EXISTING)`
+     * so hard-linked files inherited from `sourceDiscDirectory` are unlinked rather than truncated in-place!
+     */
+    private fun writeStringAtomicallyUnlinking(targetFile: Path, content: String) {
+        val normTarget = targetFile.toAbsolutePath().normalize()
+        val parent = normTarget.parent ?: throw BusinessException("无效的文件写入路径: $targetFile")
+        Files.createDirectories(parent)
+        val tmp = parent.resolve(".${normTarget.fileName}.${UUID.randomUUID().toString().take(8)}.tmp")
+        try {
+            Files.writeString(tmp, content, StandardCharsets.UTF_8)
+            Files.move(tmp, normTarget, StandardCopyOption.REPLACE_EXISTING)
+        } finally {
+            Files.deleteIfExists(tmp)
+        }
+    }
+
+    private fun copyFileAtomicallyUnlinking(sourceFile: Path, targetFile: Path) {
+        val normTarget = targetFile.toAbsolutePath().normalize()
+        val parent = normTarget.parent ?: throw BusinessException("无效的文件复制路径: $targetFile")
+        Files.createDirectories(parent)
+        val tmp = parent.resolve(".${normTarget.fileName}.${UUID.randomUUID().toString().take(8)}.tmp")
+        try {
+            Files.copy(sourceFile, tmp, StandardCopyOption.REPLACE_EXISTING)
+            Files.move(tmp, normTarget, StandardCopyOption.REPLACE_EXISTING)
+        } finally {
+            Files.deleteIfExists(tmp)
+        }
+    }
     private fun copyDirectoryTree(sourceDir: Path, targetDir: Path) {
         Files.walkFileTree(sourceDir, object : SimpleFileVisitor<Path>() {
             override fun preVisitDirectory(dir: Path, attrs: BasicFileAttributes): FileVisitResult {
@@ -237,8 +266,7 @@ object YprArtifactCollector {
                 if (file.fileName?.toString() == ".DS_Store") return FileVisitResult.CONTINUE
                 val rel = sourceDir.relativize(file)
                 val dest = targetDir.resolve(rel)
-                Files.createDirectories(dest.parent)
-                Files.copy(file, dest, StandardCopyOption.REPLACE_EXISTING)
+                copyFileAtomicallyUnlinking(file, dest)
                 return FileVisitResult.CONTINUE
             }
         })
@@ -573,7 +601,7 @@ object YprArtifactCollector {
         val ak = discCfg?.ymsConfig?.ymsConsoleAccessKey?.trim()?.takeIf { it.isNotEmpty() }
             ?: settings.state.accessKey.trim()
         val sk = discCfg?.ymsConfig?.ymsConsoleAccessSecret?.trim()?.takeIf { it.isNotEmpty() }
-            ?: BipCredentialStore.getAccessSecret(project).trim()
+            ?: BipCredentialStore.getAccessSecretForKey(project, ak).trim()
 
         val appsDir = discDirectory.resolve(LOCAL_YMS_APPS_DIR_REL)
         val expectedScope = computeYmsCacheScope(origin, envCode, tenantId)
@@ -594,7 +622,7 @@ object YprArtifactCollector {
             val reqJson = buildGenerateYmsJsonRequestBody(listOf(appCode), envCode, onlyModule = true)
             val treeArrayJson = fetchSingleAppYmsTreeJson(project, candidates, origin, reqJson, ak, sk)
             if (!treeArrayJson.isNullOrBlank()) {
-                Files.writeString(targetJsonFile, treeArrayJson, StandardCharsets.UTF_8)
+                writeStringAtomicallyUnlinking(targetJsonFile, treeArrayJson)
                 anyAvailable = true
             } else if (targetJsonFile.isRegularFile()) {
                 reusedCachedApps.add(appCode)
@@ -624,7 +652,7 @@ object YprArtifactCollector {
             addProperty("env", envCode.trim().ifEmpty { "dev" })
             addProperty("tenantId", tenantId.trim())
         }
-        Files.writeString(appsDir.resolve(YMS_CACHE_META_FILE_NAME), COMPACT_GSON.toJson(meta), StandardCharsets.UTF_8)
+        writeStringAtomicallyUnlinking(appsDir.resolve(YMS_CACHE_META_FILE_NAME), COMPACT_GSON.toJson(meta))
     }
 
     @JvmStatic
@@ -870,7 +898,7 @@ object YprArtifactCollector {
         val targetDir = resolveSafePackageModuleDir(discDirectory, moduleCode)
         Files.createDirectories(targetDir)
         val targetWar = targetDir.resolve(fileName)
-        Files.copy(warFile, targetWar, StandardCopyOption.REPLACE_EXISTING)
+        copyFileAtomicallyUnlinking(warFile, targetWar)
         return targetWar
     }
 
@@ -894,6 +922,7 @@ object YprArtifactCollector {
         val targetAppDir = resolveSafePackageModuleDir(discDirectory, cleanCode)
         Files.createDirectories(targetAppDir)
         val zipPath = targetAppDir.resolve("$cleanCode.zip")
+        val tmpZipPath = targetAppDir.resolve(".$cleanCode.${UUID.randomUUID().toString().take(8)}.zip.tmp")
 
         val isYonyouBuildProduct = outputBuildDir.fileName?.toString() == "yonyoucloud-buildproduct"
         val effectiveDomain = domainKey.trim().ifEmpty {
@@ -903,7 +932,8 @@ object YprArtifactCollector {
         val isMdfProject = isYonyouBuildProduct || inferFrontendNginxMode(feDirectory, cleanCode) == "mdf"
         val moduleXmlBytes = resolveFrontendModuleXmlBytes(feDirectory, outputBuildDir, cleanCode, effectiveDomain)
 
-        ZipOutputStream(Files.newOutputStream(zipPath), StandardCharsets.UTF_8).use { zos ->
+        try {
+            ZipOutputStream(Files.newOutputStream(tmpZipPath), StandardCharsets.UTF_8).use { zos ->
             val addedEntries = HashSet<String>()
 
             fun ensureZipDir(dirPath: String) {
@@ -1016,6 +1046,10 @@ object YprArtifactCollector {
                 ensureZipDir("$effectiveDomain/version")
                 putBytesEntry("$effectiveDomain/version/private_version.json", versionJsonBytes)
             }
+            }
+            Files.move(tmpZipPath, zipPath, StandardCopyOption.REPLACE_EXISTING)
+        } finally {
+            Files.deleteIfExists(tmpZipPath)
         }
         return zipPath
     }
@@ -1075,8 +1109,7 @@ object YprArtifactCollector {
                 }
                 val rel = sourceDbDir.relativize(file)
                 val dest = targetScriptsDir.resolve(rel)
-                Files.createDirectories(dest.parent)
-                Files.copy(file, dest, StandardCopyOption.REPLACE_EXISTING)
+                copyFileAtomicallyUnlinking(file, dest)
                 copied++
                 return FileVisitResult.CONTINUE
             }
