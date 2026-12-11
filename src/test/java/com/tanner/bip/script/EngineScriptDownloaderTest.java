@@ -2,6 +2,7 @@ package com.tanner.bip.script;
 
 import com.tanner.base.BusinessException;
 import com.tanner.bip.client.BipHttpClient;
+import com.tanner.bip.ypr.BipSqlModuleScanner;
 import com.tanner.bip.ypr.YprArtifactCollector;
 import org.junit.Rule;
 import org.junit.Test;
@@ -111,7 +112,7 @@ public class EngineScriptDownloaderTest {
     }
 
     @Test
-    public void detectsExpiredHtmlLoginRedirectsAndResolvesYoncodeScriptsDir() throws Exception {
+    public void detectsExpiredHtmlLoginRedirectsAndAlignsOfficialYoncodeSqlModuleLayout() throws Exception {
         BipHttpClient.BinaryResponse htmlLoginResp = new BipHttpClient.BinaryResponse(
                 200,
                 "text/html;charset=UTF-8",
@@ -124,24 +125,69 @@ public class EngineScriptDownloaderTest {
             assertTrue(ex.getMessage().contains("yht_access_token"));
         }
 
-        // Fallback project code uses workspace folder name when yonbuilder.json is absent;
-        // existing <pkgCode>-scripts folder downloaded via official YonCode is recognized for YPR staging.
-        Path ws = tempFolder.newFolder("c-fi-demo").toPath();
-        assertEquals("c-fi-demo", EngineScriptDownloader.resolveDefaultProjectCode(ws));
-
+        Path ws = tempFolder.newFolder("qsjk_bipv5").toPath();
         Files.writeString(
                 Files.createDirectories(ws.resolve("i-fi-fi-qsjk-be")).resolve("yonbuilder.json"),
                 "{\"pkgCode\":\"i-fi-fi-qsjk\"}",
                 StandardCharsets.UTF_8
         );
-        Path yoncodeScripts = Files.createDirectories(ws.resolve("i-fi-fi-qsjk-scripts/db/mysql"));
-        Files.writeString(yoncodeScripts.resolve("init.sql"), "SELECT 1;", StandardCharsets.UTF_8);
 
-        assertEquals(ws.resolve("i-fi-fi-qsjk-scripts"), EngineScriptDownloader.resolveWorkspaceScriptsDir(ws));
+        // Legacy saved `<ws>/scripts` auto-upgrades to official `<ws>/i-fi-fi-qsjk-scripts`
+        assertEquals(
+                ws.resolve("i-fi-fi-qsjk-scripts"),
+                EngineScriptDownloader.resolveInitialEngineOutputDir(ws, "i-fi-fi-qsjk", ws.resolve("scripts").toString())
+        );
 
-        Path discDir = Files.createDirectories(ws.resolve("disks/qsjk"));
-        YprArtifactCollector.stageWorkspaceAndExternalScripts(ws, discDir, null);
-        assertTrue(Files.isRegularFile(discDir.resolve("scripts/db/mysql/init.sql")));
+        // Real-world `db.zip` structure from `/iuap-apcom-migration/project/git_upload/yds/download`
+        byte[] realPlatformEngineZip = createZip(
+                "i-fi-fi-qsjk-scripts/module.xml",
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?><module description=\"清算\" name=\"i-fi-fi-qsjk-scripts\"><service_type>sql</service_type></module>",
+                "i-fi-fi-qsjk-scripts/scripts/db/DBDescribe.xml",
+                "<service><serviceName>i-fi-fi-qsjk</serviceName></service>",
+                "i-fi-fi-qsjk-scripts/scripts/db/patch/rdb/V5_R0_2507/001.sql",
+                "CREATE TABLE t_qsjk(id INT);",
+                "i-fi-fi-qsjk-scripts/ybd-i-fi-fi-qsjk_20261211/resources/db/patch/rdb/V5_R0_2507/001.sql",
+                "CREATE TABLE t_qsjk(id INT);"
+        );
+
+        Path targetModuleDir = EngineScriptDownloader.defaultEngineScriptModuleDir(ws, "i-fi-fi-qsjk");
+        assertEquals(ws.resolve("i-fi-fi-qsjk-scripts"), targetModuleDir);
+
+        // Pre-populate a stale snapshot folder and verify cleanEngineScriptDirectorySafely purges it safely
+        Files.createDirectories(targetModuleDir.resolve("ybd-old-snapshot"));
+        Files.writeString(targetModuleDir.resolve("ybd-old-snapshot/stale.txt"), "old", StandardCharsets.UTF_8);
+        EngineScriptDownloader.cleanEngineScriptDirectorySafely(targetModuleDir, ws);
+        assertFalse(Files.exists(targetModuleDir));
+
+        // Refuses to clean workspace root or source code directories
+        try {
+            EngineScriptDownloader.cleanEngineScriptDirectorySafely(ws, ws);
+            fail("Must refuse cleaning workspace root");
+        } catch (BusinessException expected) {
+            // expected
+        }
+
+        EngineScriptDownloader.extractZipSafely(realPlatformEngineZip, targetModuleDir, "i-fi-fi-qsjk");
+        assertTrue(Files.isRegularFile(targetModuleDir.resolve("module.xml")));
+        assertTrue(Files.isRegularFile(targetModuleDir.resolve("scripts/db/DBDescribe.xml")));
+        assertTrue(Files.isRegularFile(targetModuleDir.resolve("scripts/db/patch/rdb/V5_R0_2507/001.sql")));
+
+        // Verify YPR SQL module scanner + official `package/<module>/{module.xml, db/<module>/...}` staging
+        java.util.List<BipSqlModuleScanner.SqlScriptModule> sqlMods = BipSqlModuleScanner.scanWorkspace(ws);
+        assertEquals(1, sqlMods.size());
+        assertEquals("i-fi-fi-qsjk-scripts", sqlMods.get(0).getModuleCode());
+
+        Path discDir = Files.createDirectories(ws.resolve("disks/qsjk_bipv5"));
+        YprArtifactCollector.stageSqlScriptModules(sqlMods, discDir);
+        assertTrue(Files.isRegularFile(discDir.resolve("package/i-fi-fi-qsjk-scripts/module.xml")));
+        assertTrue(Files.isRegularFile(
+                discDir.resolve("package/i-fi-fi-qsjk-scripts/db/i-fi-fi-qsjk-scripts/db/DBDescribe.xml")
+        ));
+        assertTrue(Files.isRegularFile(
+                discDir.resolve("package/i-fi-fi-qsjk-scripts/db/i-fi-fi-qsjk-scripts/db/patch/rdb/V5_R0_2507/001.sql")
+        ));
+        assertFalse("Snapshot ybd-* folder must not be copied into YPR disc package/",
+                Files.exists(discDir.resolve("package/i-fi-fi-qsjk-scripts/ybd-i-fi-fi-qsjk_20261211")));
     }
 
     private byte[] createZip(String... pathAndContentPairs) throws Exception {

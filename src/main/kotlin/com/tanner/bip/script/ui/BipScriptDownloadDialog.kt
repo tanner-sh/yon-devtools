@@ -6,6 +6,7 @@ import com.intellij.openapi.ui.ComboBox
 import com.intellij.openapi.ui.DialogWrapper
 import com.intellij.openapi.ui.Messages
 import com.intellij.openapi.ui.ValidationInfo
+import com.intellij.ui.DocumentAdapter
 import com.intellij.ui.components.JBScrollPane
 import com.intellij.ui.components.JBTabbedPane
 import com.intellij.ui.components.JBTextArea
@@ -27,6 +28,7 @@ import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.Paths
 import javax.swing.JComponent
+import javax.swing.event.DocumentEvent
 import kotlin.io.path.exists
 import kotlin.io.path.isDirectory
 
@@ -36,18 +38,23 @@ class BipScriptDownloadDialog(private val project: Project) : DialogWrapper(proj
     private val bipSettings = BipProjectSettings.getInstance(project)
     private val tabbedPane = JBTabbedPane()
 
-    // Tab 1: Engine Scripts (YPR directory layout -> defaults to <project>/scripts or existing <pkgCode>-scripts)
+    // Tab 1: Engine Scripts (Official YonCode layout -> defaults to <project>/<pkgCode>-scripts)
     private val detectedPkgCode = EngineScriptDownloader.detectProjectCode(workspaceRoot).orEmpty()
+    private var lastAutoEngineDir: String =
+        EngineScriptDownloader.defaultEngineScriptModuleDir(workspaceRoot, detectedPkgCode).toString()
     private val enginePkgCodeField = JBTextField(detectedPkgCode).apply {
         emptyText.text = "例如 yonbip-fi-demo（自动识别自 yonbuilder.json）"
     }
     private val engineOutDirField = UapUiComponents.createDirectoryBrowseField(
         project = project,
-        chooserTitle = "选择引擎脚本解压根目录（可直接作为制盘 scripts 源目录）",
-        emptyText = "默认解压到 <工程根目录>/scripts"
+        chooserTitle = "选择引擎脚本模块解压目录（官方标准为 <工程根目录>/<pkgCode>-scripts）",
+        emptyText = "默认解压到 <工程根目录>/<pkgCode>-scripts"
     ).apply {
-        val saved = bipSettings.state.lastEngineScriptDir.trim()
-        text = if (saved.isNotEmpty()) saved else EngineScriptDownloader.resolveWorkspaceScriptsDir(workspaceRoot).toString()
+        text = EngineScriptDownloader.resolveInitialEngineOutputDir(
+            workspaceRoot,
+            detectedPkgCode,
+            bipSettings.state.lastEngineScriptDir
+        ).toString()
     }
 
     // Tab 2: UIMeta Mongo Zip (standalone zip -> defaults to ~/Desktop)
@@ -104,6 +111,20 @@ class BipScriptDownloadDialog(private val project: Project) : DialogWrapper(proj
     init {
         title = "YonBIP 旗舰版 — 平台脚本与元数据下载抽取中心"
         setOKButtonText("下载 / 导出")
+        enginePkgCodeField.document.addDocumentListener(object : DocumentAdapter() {
+            override fun textChanged(e: DocumentEvent) {
+                val currentOut = engineOutDirField.text.trim()
+                val legacyScripts = YonDevToolsPaths.defaultScriptsDir(workspaceRoot).toString()
+                if (currentOut.isEmpty() || currentOut == lastAutoEngineDir || currentOut == legacyScripts) {
+                    val nextAuto = EngineScriptDownloader.defaultEngineScriptModuleDir(
+                        workspaceRoot,
+                        enginePkgCodeField.text
+                    ).toString()
+                    lastAutoEngineDir = nextAuto
+                    engineOutDirField.text = nextAuto
+                }
+            }
+        })
         init()
     }
 
@@ -124,7 +145,7 @@ class BipScriptDownloadDialog(private val project: Project) : DialogWrapper(proj
             }
             row("解压目标目录：") {
                 cell(engineOutDirField).align(AlignX.FILL)
-                    .comment("解压后保持 YPR 标准一级目录（如 db/、0270_iuap_metadata/），可直接用于制盘脚本源目录")
+                    .comment("对齐官方 YonCode 默认解压至 <工程根目录>/<pkgCode>-scripts（含 module.xml 与 scripts/db/），制盘中心自动作为 SQL 制品模块识别归集")
             }
         }
     }
@@ -237,12 +258,13 @@ class BipScriptDownloadDialog(private val project: Project) : DialogWrapper(proj
     private fun runEngineDownload() {
         val pkgCode = enginePkgCodeField.text.trim()
         val targetDir = Paths.get(engineOutDirField.text.trim())
-        if (isNonEmptyDirectory(targetDir)) {
+        val alreadyExists = isNonEmptyDirectory(targetDir)
+        if (alreadyExists) {
             val confirm = Messages.showYesNoDialog(
                 project,
-                "目标目录已存在文件：\n$targetDir\n继续解压将覆盖同名脚本文件，是否继续？",
-                "确认覆盖已有脚本目录",
-                "覆盖解压",
+                "脚本模块目录已存在：\n$targetDir\n此操作将删除原目录中的旧快照并重新下载解压，本地未备份的脚本修改将丢失，是否继续？",
+                "确认重新下载引擎脚本模块",
+                "删除并重新下载",
                 "取消",
                 Messages.getQuestionIcon()
             )
@@ -254,7 +276,7 @@ class BipScriptDownloadDialog(private val project: Project) : DialogWrapper(proj
             project = project,
             title = "正在下载并解压 YonBuilder 应用引擎脚本 ($pkgCode)…",
             backgroundWork = {
-                EngineScriptDownloader.downloadAndExtract(project, pkgCode, targetDir)
+                EngineScriptDownloader.downloadAndExtract(project, pkgCode, targetDir, cleanExistingTarget = alreadyExists)
             },
             onSuccess = { count ->
                 UapNotifications.info(project, "引擎脚本下载完成", "共解压 $count 个脚本文件至 $targetDir")

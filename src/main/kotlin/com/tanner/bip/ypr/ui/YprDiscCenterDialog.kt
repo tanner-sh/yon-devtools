@@ -26,6 +26,7 @@ import com.tanner.bip.deps.BipMavenSettingsService
 import com.tanner.bip.deps.BipProcessConsoleRunner
 import com.tanner.bip.script.EngineScriptDownloader
 import com.tanner.bip.yms.YmsWorkspaceScanner
+import com.tanner.bip.ypr.BipSqlModuleScanner
 import com.tanner.bip.ypr.YprArtifactCollector
 import com.tanner.bip.ypr.YprCtlMavenResolver
 import com.tanner.bip.ypr.YprProductYamlModel
@@ -54,7 +55,8 @@ class YprDiscCenterDialog(private val project: Project) : DialogWrapper(project,
         val kindLabel: String,
         val relativeDir: String,
         val backendModule: YmsWorkspaceScanner.YmsMicroserviceProject? = null,
-        val frontendProject: BipFrontendProjectScanner.FeProjectInfo? = null
+        val frontendProject: BipFrontendProjectScanner.FeProjectInfo? = null,
+        val sqlModule: BipSqlModuleScanner.SqlScriptModule? = null
     )
 
     private val workspaceRoot: Path = Paths.get(project.basePath ?: ".")
@@ -188,10 +190,11 @@ class YprDiscCenterDialog(private val project: Project) : DialogWrapper(project,
 
     private fun initDefaultScriptSourceDir() {
         val saved = BipProjectSettings.getInstance(project).state.yprScriptSourceDir.trim()
-        val defaultWorkspaceScripts = EngineScriptDownloader.resolveWorkspaceScriptsDir(workspaceRoot)
+        val rawMetadataScriptsDir = YonDevToolsPaths.defaultScriptsDir(workspaceRoot)
         scriptSourceDirField.text = when {
             saved.isNotEmpty() && runCatching { Paths.get(saved).isDirectory() }.getOrDefault(false) -> saved
-            defaultWorkspaceScripts.isDirectory() -> defaultWorkspaceScripts.toString()
+            rawMetadataScriptsDir.isDirectory() && !BipSqlModuleScanner.isSqlScriptModuleDirectory(rawMetadataScriptsDir) ->
+                rawMetadataScriptsDir.toString()
             else -> ""
         }
     }
@@ -437,6 +440,7 @@ class YprDiscCenterDialog(private val project: Project) : DialogWrapper(project,
             title = "正在准备旗舰版 YPR 制品归集与制盘引擎…",
             backgroundWork = { indicator ->
                 val settingsXml = BipMavenSettingsService.ensureAndBindProjectMavenSettings(project, overwriteExisting = false)
+                val sqlList = selectedUnits.mapNotNull { it.sqlModule }
                 if (shouldRebuild && selectedUnits.isNotEmpty()) {
                     val beList = selectedUnits.mapNotNull { it.backendModule }
                     val feList = selectedUnits.mapNotNull { it.frontendProject }
@@ -447,9 +451,13 @@ class YprDiscCenterDialog(private val project: Project) : DialogWrapper(project,
                         frontendProjects = feList,
                         workspaceRoot = workspaceRoot,
                         indicator = indicator,
-                        scriptSourceDirectory = scriptSourceDir
+                        scriptSourceDirectory = scriptSourceDir,
+                        sqlModules = sqlList
                     )
                 } else {
+                    if (sqlList.isNotEmpty()) {
+                        YprArtifactCollector.stageSqlScriptModules(sqlList, discDir)
+                    }
                     if (scriptSourceDir != null) {
                         YprArtifactCollector.syncExternalScriptSourceToDisc(scriptSourceDir, discDir, workspaceRoot)
                     }
@@ -553,7 +561,16 @@ class YprDiscCenterDialog(private val project: Project) : DialogWrapper(project,
     private fun loadSelectedDiscIntoForm() {
         val discName = selectedDiscName()
         if (discName.isEmpty()) return
-        val cfg = YprProductYamlModel.previewDiscConfig(workspaceRoot, discName) {
+        val cfg = try {
+            YprProductYamlModel.previewDiscConfig(workspaceRoot, discName) {
+                createDefaultProductConfig(discName)
+            }
+        } catch (e: Exception) {
+            UapNotifications.warn(
+                project,
+                "解析 product.yaml 异常，已回退默认配置 ($discName)",
+                e.message ?: e.javaClass.simpleName
+            )
             createDefaultProductConfig(discName)
         }
         loadedConfig = cfg
@@ -633,9 +650,10 @@ class YprDiscCenterDialog(private val project: Project) : DialogWrapper(project,
     private fun ensureDiscStandardXml(discDir: Path): Path {
         val selectedUnits = collectSelectedUnits()
         val backendCodes = selectedUnits.filter { it.backendModule != null }.map { it.code }
+        val nonSqlNonFeFallback = loadedConfig.dependencies.map { it.code }
+            .filter { code -> !code.endsWith("-scripts") && !code.endsWith("-fe") && !code.startsWith("ynf-") }
         val targetCodes = backendCodes
-            .ifEmpty { selectedUnits.map { it.code } }
-            .ifEmpty { loadedConfig.dependencies.map { it.code } }
+            .ifEmpty { nonSqlNonFeFallback }
             .ifEmpty { listOf(productCodeField.text.trim().ifBlank { discDir.fileName.toString() }) }
         return YprProductYamlModel.ensureStandardDeploymentXml(discDir, targetCodes, showVersionField.text.trim())
     }
@@ -649,6 +667,7 @@ class YprDiscCenterDialog(private val project: Project) : DialogWrapper(project,
             backgroundWork = {
                 val beScan = YmsWorkspaceScanner.scan(workspaceRoot)
                 val feList = BipFrontendProjectScanner.scanWorkspace(workspaceRoot)
+                val sqlList = BipSqlModuleScanner.scanWorkspace(workspaceRoot)
                 val result = mutableListOf<PackagableUnit>()
                 for (be in beScan.microservices) {
                     val rel = runCatching { workspaceRoot.relativize(be.moduleDir).toString() }
@@ -672,6 +691,18 @@ class YprDiscCenterDialog(private val project: Project) : DialogWrapper(project,
                             kindLabel = "前端 [${fe.framework.name}] (ZIP)",
                             relativeDir = rel.ifEmpty { "." },
                             frontendProject = fe
+                        )
+                    )
+                }
+                for (sqlMod in sqlList) {
+                    val rel = runCatching { workspaceRoot.relativize(sqlMod.moduleDir).toString() }
+                        .getOrDefault(sqlMod.moduleDir.fileName.toString())
+                    result.add(
+                        PackagableUnit(
+                            code = sqlMod.moduleCode,
+                            kindLabel = "引擎脚本模块 (SQL)",
+                            relativeDir = rel.ifEmpty { "." },
+                            sqlModule = sqlMod
                         )
                     )
                 }

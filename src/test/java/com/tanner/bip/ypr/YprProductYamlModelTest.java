@@ -201,4 +201,57 @@ public class YprProductYamlModelTest {
         assertEquals("c-lazy-demo", preview.getCode());
         assertFalse("previewDiscConfig must not create disks/ on disk", Files.exists(ws.resolve("disks")));
     }
+
+    @Test
+    public void parsesMultiLineFlowSequencesInYoncodeGeneratedProductYaml() {
+        String emptyFlowDepsYaml = """
+                code: i-fi-fi-qsjk
+                name: i-fi-fi-qsjk
+                description: 描述信息
+                showVersion: i.R6_2407
+                productLineCode: i
+                productLine: 行业产品
+                domainCloud: ''
+                domainCloudName: ''
+                domain: udm-domain
+                domainName: 客开领域
+                address: /
+                needMultilang: false
+                ymsConfig:
+                  ymsConsoleUrl: http://10.16.53.50/confcenter/
+                  ymsConsoleEnv: dev
+                  ymsConsoleAccessKey: ak-demo
+                  ymsConsoleAccessSecret: sk-demo
+                  ymsConsoleTenantId: ''
+                  authenticationMethod: AKAS
+                dependencies: [
+                  ]
+                """;
+        YprProductYamlModel.YprProductConfig parsedEmpty = YprProductYamlModel.fromYaml(emptyFlowDepsYaml);
+        assertEquals("i-fi-fi-qsjk", parsedEmpty.getCode());
+        assertEquals("i.R6_2407", parsedEmpty.getShowVersion());
+        assertEquals("http://10.16.53.50/confcenter/", parsedEmpty.getYmsConfig().getYmsConsoleUrl());
+        assertTrue(parsedEmpty.getDependencies().isEmpty());
+
+        String multiLineFlowItemsYaml = """
+                code: i-fi-fi-qsjk
+                name: 清算接口
+                showVersion: i.5.0.2507
+                dependencies: [
+                  {
+                    code: i-fi-fi-qsjk,
+                    name: "清算后端 [WAR]",
+                    installFlag: true
+                  },
+                  { code: i-fi-fi-qsjk-scripts, name: 清算脚本, installFlag: false }
+                ]
+                """;
+        YprProductYamlModel.YprProductConfig parsedItems = YprProductYamlModel.fromYaml(multiLineFlowItemsYaml);
+        assertEquals(2, parsedItems.getDependencies().size());
+        assertEquals("i-fi-fi-qsjk", parsedItems.getDependencies().get(0).getCode());
+        assertEquals("清算后端 [WAR]", parsedItems.getDependencies().get(0).getName());
+        assertTrue(parsedItems.getDependencies().get(0).getInstallFlag());
+        assertEquals("i-fi-fi-qsjk-scripts", parsedItems.getDependencies().get(1).getCode());
+        assertFalse(parsedItems.getDependencies().get(1).getInstallFlag());
+    }
 }

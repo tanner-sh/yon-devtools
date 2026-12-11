@@ -13,6 +13,7 @@ import java.net.URLEncoder
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.nio.file.Path
+import java.nio.file.Paths
 import java.nio.file.StandardCopyOption
 import java.util.zip.ZipInputStream
 import kotlin.io.path.exists
@@ -62,15 +63,52 @@ object EngineScriptDownloader {
     }
 
     /**
-     * Resolves the active scripts directory in [workspaceRoot], recognizing both `<workspace>/scripts`
-     * and official YonCode's `<workspace>/<pkgCode>-scripts` layout.
+     * Official YonCode places the downloaded YonBuilder engine script module at `<workspace>/<pkgCode>-scripts`
+     * (parallel to `<pkgCode>-be` and `<pkgCode>-fe`), containing `module.xml` (`service_type=sql`) and `scripts/db/`.
+     */
+    @JvmStatic
+    fun defaultEngineScriptModuleDir(workspaceRoot: Path, projectCode: String?): Path {
+        val cleanCode = projectCode?.trim().orEmpty()
+        if (cleanCode.isNotEmpty()) {
+            return workspaceRoot.resolve("$cleanCode-scripts")
+        }
+        val detected = detectProjectCode(workspaceRoot)
+        if (!detected.isNullOrBlank()) {
+            return workspaceRoot.resolve("$detected-scripts")
+        }
+        return YonDevToolsPaths.defaultScriptsDir(workspaceRoot)
+    }
+
+    /**
+     * Resolves the initial output directory for Tab 1 (YonBuilder Engine Scripts), automatically upgrading
+     * legacy `<workspace>/scripts` saved paths to official YonCode's `<workspace>/<pkgCode>-scripts`.
+     */
+    @JvmStatic
+    fun resolveInitialEngineOutputDir(
+        workspaceRoot: Path,
+        detectedPkgCode: String?,
+        savedDir: String?
+    ): Path {
+        val officialDefault = defaultEngineScriptModuleDir(workspaceRoot, detectedPkgCode)
+        val trimmedSaved = savedDir?.trim().orEmpty()
+        if (trimmedSaved.isEmpty()) {
+            return officialDefault
+        }
+        val parsedSaved = runCatching { Paths.get(trimmedSaved).toAbsolutePath().normalize() }.getOrNull()
+            ?: return officialDefault
+        val legacyGenericScripts = YonDevToolsPaths.defaultScriptsDir(workspaceRoot).toAbsolutePath().normalize()
+        if (!detectedPkgCode.isNullOrBlank() && parsedSaved == legacyGenericScripts) {
+            return officialDefault
+        }
+        return Paths.get(trimmedSaved)
+    }
+
+    /**
+     * Resolves the active scripts directory in [workspaceRoot], preferring official YonCode's
+     * `<workspace>/<pkgCode>-scripts` layout when present, or `<workspace>/scripts` otherwise.
      */
     @JvmStatic
     fun resolveWorkspaceScriptsDir(workspaceRoot: Path): Path {
-        val standardDir = YonDevToolsPaths.defaultScriptsDir(workspaceRoot)
-        if (standardDir.isDirectory()) {
-            return standardDir
-        }
         val pkgCode = detectProjectCode(workspaceRoot)
         if (!pkgCode.isNullOrBlank()) {
             val yoncodeScriptsDir = workspaceRoot.resolve("$pkgCode-scripts")
@@ -91,7 +129,7 @@ object EngineScriptDownloader {
                 return existingDashScripts
             }
         }
-        return standardDir
+        return YonDevToolsPaths.defaultScriptsDir(workspaceRoot)
     }
 
     @JvmStatic
@@ -122,11 +160,13 @@ object EngineScriptDownloader {
     }
 
     @JvmStatic
+    @JvmOverloads
     @Throws(BusinessException::class)
     fun downloadAndExtract(
         project: Project,
         projectCode: String,
-        targetDirectory: Path
+        targetDirectory: Path,
+        cleanExistingTarget: Boolean = false
     ): Int {
         val settings = BipProjectSettings.getInstance(project)
         settings.hydrateFromVsCodeIfMissing(project)
@@ -145,9 +185,34 @@ object EngineScriptDownloader {
             extraHeaders = mapOf("Content-Type" to "application/zip")
         )
         validateZipResponseOrThrow(response)
+        if (cleanExistingTarget) {
+            cleanEngineScriptDirectorySafely(targetDirectory, YonDevToolsPaths.projectRoot(project))
+        }
         val count = extractZipSafely(response.body, targetDirectory, projectCode)
         LocalFileSystem.getInstance().refreshAndFindFileByNioFile(targetDirectory)?.refresh(true, true)
         return count
+    }
+
+    @JvmStatic
+    @Throws(BusinessException::class)
+    fun cleanEngineScriptDirectorySafely(targetDirectory: Path, workspaceRoot: Path?) {
+        if (!targetDirectory.exists()) return
+        val realOrNormTarget = runCatching { targetDirectory.toRealPath() }
+            .getOrElse { targetDirectory.toAbsolutePath().normalize() }
+        if (workspaceRoot != null) {
+            val realOrNormRoot = runCatching { workspaceRoot.toRealPath() }
+                .getOrElse { workspaceRoot.toAbsolutePath().normalize() }
+            if (realOrNormTarget == realOrNormRoot || realOrNormRoot.startsWith(realOrNormTarget)) {
+                throw BusinessException("拒绝清理工程根目录或其上级目录: $targetDirectory")
+            }
+        }
+        if (realOrNormTarget.resolve(".git").exists() ||
+            realOrNormTarget.resolve("pom.xml").exists() ||
+            realOrNormTarget.resolve("package.json").exists()
+        ) {
+            throw BusinessException("目标目录包含源码工程标识 (.git / pom.xml / package.json)，已中止自动清理: $targetDirectory")
+        }
+        YonDevToolsPaths.deleteRecursivelyQuietly(realOrNormTarget)
     }
 
     @JvmStatic

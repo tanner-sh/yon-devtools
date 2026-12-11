@@ -133,7 +133,7 @@ object SafeYamlCodec {
                     }
                     list.add(map)
                 } else {
-                    list.add(parseScalar(rest, line.lineNo))
+                    list.add(resolveFlowOrScalar(cursor, rest, line.lineNo))
                 }
             }
         }
@@ -170,8 +170,7 @@ object SafeYamlCodec {
         lineNo: Int
     ): Any? {
         if (rawValue.isNotEmpty()) {
-            checkNoUnsafeTag(rawValue, lineNo)
-            return parseScalarOrFlowEmpty(rawValue, lineNo)
+            return resolveFlowOrScalar(cursor, rawValue, lineNo)
         }
         if (cursor.hasNext()) {
             val next = cursor.peek()
@@ -185,6 +184,48 @@ object SafeYamlCodec {
         return ""
     }
 
+    private fun resolveFlowOrScalar(cursor: Cursor, rawValue: String, lineNo: Int): Any? {
+        checkNoUnsafeTag(rawValue, lineNo)
+        val trimmed = rawValue.trim()
+        if (trimmed.startsWith("[") || trimmed.startsWith("{")) {
+            val sb = StringBuilder(trimmed)
+            while (countUnclosedFlowDelimiters(sb) > 0) {
+                if (!cursor.hasNext()) {
+                    throw IllegalArgumentException("第 $lineNo 行流式集合未闭合: $rawValue")
+                }
+                val cont = cursor.next()
+                checkNoUnsafeTag(cont.text, cont.lineNo)
+                sb.append(' ').append(cont.text.trim())
+            }
+            return parseFlowOrScalar(sb.toString(), lineNo)
+        }
+        return parseFlowOrScalar(trimmed, lineNo)
+    }
+
+    private fun countUnclosedFlowDelimiters(text: CharSequence): Int {
+        var inSingle = false
+        var inDouble = false
+        var depth = 0
+        var i = 0
+        while (i < text.length) {
+            val c = text[i]
+            when {
+                c == '\\' && inDouble -> i++
+                c == '\'' && !inDouble -> inSingle = !inSingle
+                c == '"' && !inSingle -> inDouble = !inDouble
+                !inSingle && !inDouble -> {
+                    if (c == '[' || c == '{') depth++
+                    else if (c == ']' || c == '}') depth--
+                }
+            }
+            if (depth < 0) {
+                throw IllegalArgumentException("YAML 流式集合括号不匹配: $text")
+            }
+            i++
+        }
+        return depth
+    }
+
     private fun putUnique(map: MutableMap<String, Any?>, key: String, value: Any?, lineNo: Int) {
         if (map.containsKey(key)) {
             throw IllegalArgumentException("第 $lineNo 行检测到重复的 YAML 键: $key")
@@ -192,28 +233,58 @@ object SafeYamlCodec {
         map[key] = value
     }
 
-    private fun parseScalarOrFlowEmpty(raw: String, lineNo: Int): Any? {
-        if (raw == "[]") return emptyList<Any?>()
-        if (raw == "{}") return LinkedHashMap<String, Any?>()
-        if (raw.startsWith("[") && raw.endsWith("]")) {
-            val inner = raw.substring(1, raw.length - 1).trim()
+    private fun parseFlowOrScalar(raw: String, lineNo: Int): Any? {
+        val trimmed = raw.trim()
+        if (trimmed == "[]") return emptyList<Any?>()
+        if (trimmed == "{}") return LinkedHashMap<String, Any?>()
+        if (trimmed.startsWith("[") && trimmed.endsWith("]") && closesAtEnd(trimmed, '[', ']')) {
+            val inner = trimmed.substring(1, trimmed.length - 1).trim()
             if (inner.isEmpty()) return emptyList<Any?>()
-            return splitFlowItems(inner).map { parseScalar(it.trim(), lineNo) }
+            val items = splitFlowItems(inner).map { it.trim() }.filter { it.isNotEmpty() }
+            return items.map { parseFlowOrScalar(it, lineNo) }
         }
-        if (raw.startsWith("{") && raw.endsWith("}")) {
-            val inner = raw.substring(1, raw.length - 1).trim()
+        if (trimmed.startsWith("{") && trimmed.endsWith("}") && closesAtEnd(trimmed, '{', '}')) {
+            val inner = trimmed.substring(1, trimmed.length - 1).trim()
             if (inner.isEmpty()) return LinkedHashMap<String, Any?>()
             val out = LinkedHashMap<String, Any?>()
-            for (entry in splitFlowItems(inner)) {
+            for (rawEntry in splitFlowItems(inner)) {
+                val entry = rawEntry.trim()
+                if (entry.isEmpty()) continue
                 val idx = findKeyValueColon(entry)
-                if (idx <= 0) throw IllegalArgumentException("第 $lineNo 行内联映射语法错误: $raw")
+                if (idx <= 0) throw IllegalArgumentException("第 $lineNo 行内联映射语法错误: $trimmed")
                 val k = unquoteKey(entry.substring(0, idx).trim(), lineNo)
-                val v = parseScalar(entry.substring(idx + 1).trim(), lineNo)
+                val v = parseFlowOrScalar(entry.substring(idx + 1).trim(), lineNo)
                 putUnique(out, k, v, lineNo)
             }
             return out
         }
-        return parseScalar(raw, lineNo)
+        return parseScalar(trimmed, lineNo)
+    }
+
+    private fun closesAtEnd(text: String, openChar: Char, closeChar: Char): Boolean {
+        var inSingle = false
+        var inDouble = false
+        var depth = 0
+        var i = 0
+        while (i < text.length) {
+            val c = text[i]
+            when {
+                c == '\\' && inDouble -> i++
+                c == '\'' && !inDouble -> inSingle = !inSingle
+                c == '"' && !inSingle -> inDouble = !inDouble
+                !inSingle && !inDouble -> {
+                    if (c == openChar) depth++
+                    else if (c == closeChar) {
+                        depth--
+                        if (depth == 0) {
+                            return i == text.length - 1
+                        }
+                    }
+                }
+            }
+            i++
+        }
+        return false
     }
 
     private fun splitFlowItems(inner: String): List<String> {
@@ -310,6 +381,7 @@ object SafeYamlCodec {
     private fun findKeyValueColon(text: String): Int {
         var inSingle = false
         var inDouble = false
+        var flowDepth = 0
         var i = 0
         while (i < text.length) {
             val c = text[i]
@@ -317,9 +389,15 @@ object SafeYamlCodec {
                 c == '\\' && inDouble -> i++
                 c == '\'' && !inDouble -> inSingle = !inSingle
                 c == '"' && !inSingle -> inDouble = !inDouble
-                c == ':' && !inSingle && !inDouble -> {
-                    if (i + 1 == text.length || text[i + 1] == ' ') {
-                        return i
+                !inSingle && !inDouble -> {
+                    when (c) {
+                        '[', '{' -> flowDepth++
+                        ']', '}' -> if (flowDepth > 0) flowDepth--
+                        ':' -> {
+                            if (flowDepth == 0 && (i + 1 == text.length || text[i + 1] == ' ')) {
+                                return i
+                            }
+                        }
                     }
                 }
             }

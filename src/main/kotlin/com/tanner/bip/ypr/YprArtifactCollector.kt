@@ -4,6 +4,7 @@ import com.intellij.execution.configurations.GeneralCommandLine
 import com.intellij.openapi.progress.ProgressIndicator
 import com.intellij.openapi.project.Project
 import com.tanner.base.BusinessException
+import com.tanner.base.YonDevToolsPaths
 import com.tanner.bip.client.BipEndpointResolver
 import com.tanner.bip.client.BipHttpClient
 import com.tanner.bip.config.BipProjectSettings
@@ -44,7 +45,8 @@ object YprArtifactCollector {
         frontendProjects: List<BipFrontendProjectScanner.FeProjectInfo>,
         workspaceRoot: Path,
         indicator: ProgressIndicator? = null,
-        scriptSourceDirectory: Path? = null
+        scriptSourceDirectory: Path? = null,
+        sqlModules: List<BipSqlModuleScanner.SqlScriptModule> = emptyList()
     ) {
         Files.createDirectories(discDirectory.resolve("package"))
         Files.createDirectories(discDirectory.resolve("scripts"))
@@ -55,8 +57,12 @@ object YprArtifactCollector {
         if (frontendProjects.isNotEmpty()) {
             stageFrontendProjects(project, frontendProjects, discDirectory, indicator)
         }
+        if (sqlModules.isNotEmpty()) {
+            indicator?.text = "正在归集引擎脚本模块 (${sqlModules.size} 项)…"
+            stageSqlScriptModules(sqlModules, discDirectory)
+        }
 
-        // 1. Sync explicit or default workspace script directory (preserving YPR top-level subdirs like db/, 0270_iuap_metadata/)
+        // 1. Sync explicit or default workspace raw script directory (preserving YPR top-level subdirs like 0270_iuap_metadata/)
         stageWorkspaceAndExternalScripts(workspaceRoot, discDirectory, scriptSourceDirectory)
 
         // 2. Sync per-module database scripts if present
@@ -85,6 +91,53 @@ object YprArtifactCollector {
         purgeDsStoreFiles(discDirectory.resolve("scripts"))
     }
 
+    /**
+     * Aligned bit-for-bit with official YonCode (`Xoe` -> `kUe` + `RUe`):
+     * Stages each `<pkgCode>-scripts` (`<service_type>sql</service_type>`) module into:
+     * - `<discDirectory>/package/<moduleCode>/module.xml`
+     * - `<discDirectory>/package/<moduleCode>/db/<moduleCode>/...` (copied from `<moduleDir>/scripts/`)
+     */
+    @JvmStatic
+    fun stageSqlScriptModules(
+        sqlModules: List<BipSqlModuleScanner.SqlScriptModule>,
+        discDirectory: Path
+    ): Int {
+        var totalCopied = 0
+        for (sqlMod in sqlModules) {
+            val code = sqlMod.moduleCode.trim()
+            if (code.isEmpty()) continue
+            val pkgModDir = discDirectory.resolve("package").resolve(code)
+            Files.createDirectories(pkgModDir)
+
+            val targetDbDir = pkgModDir.resolve("db").resolve(code)
+            YonDevToolsPaths.deleteRecursivelyQuietly(targetDbDir)
+            Files.createDirectories(targetDbDir)
+
+            val srcScriptsSubDir = sqlMod.moduleDir.resolve("scripts")
+            totalCopied += when {
+                srcScriptsSubDir.isDirectory() -> syncDatabaseScripts(srcScriptsSubDir, targetDbDir)
+                sqlMod.moduleDir.resolve("db").isDirectory() ->
+                    syncDatabaseScripts(sqlMod.moduleDir.resolve("db"), targetDbDir.resolve("db"))
+                else -> 0
+            }
+
+            val srcModuleXml = sqlMod.moduleDir.resolve("module.xml")
+            val destModuleXml = pkgModDir.resolve("module.xml")
+            if (srcModuleXml.isRegularFile()) {
+                Files.copy(srcModuleXml, destModuleXml, StandardCopyOption.REPLACE_EXISTING)
+            } else {
+                val desc = sqlMod.description.ifBlank { code }
+                val synthetic = """<?xml version="1.0" encoding="UTF-8"?>
+<module name="$code" description="$desc">
+  <service_type>sql</service_type>
+</module>
+"""
+                Files.writeString(destModuleXml, synthetic, StandardCharsets.UTF_8)
+            }
+        }
+        return totalCopied
+    }
+
     @JvmStatic
     @Throws(BusinessException::class)
     fun stageWorkspaceAndExternalScripts(
@@ -95,9 +148,9 @@ object YprArtifactCollector {
         if (scriptSourceDirectory != null) {
             syncExternalScriptSourceToDisc(scriptSourceDirectory, discDirectory, workspaceRoot)
         } else {
-            val defaultWorkspaceScripts = EngineScriptDownloader.resolveWorkspaceScriptsDir(workspaceRoot)
-            if (defaultWorkspaceScripts.isDirectory()) {
-                syncDatabaseScripts(defaultWorkspaceScripts, discDirectory.resolve("scripts"))
+            val rawScriptsDir = workspaceRoot.resolve("scripts")
+            if (rawScriptsDir.isDirectory() && !BipSqlModuleScanner.isSqlScriptModuleDirectory(rawScriptsDir)) {
+                syncDatabaseScripts(rawScriptsDir, discDirectory.resolve("scripts"))
             }
         }
         // Always include workspace root sql/ even when scripts/ is also present or auto-selected
@@ -122,6 +175,10 @@ object YprArtifactCollector {
         }
         if (!normalizedSrc.exists() || !normalizedSrc.isDirectory()) {
             return 0
+        }
+        // If pointed at an official `<pkgCode>-scripts` SQL module, stage it into `package/<moduleCode>/`
+        BipSqlModuleScanner.detectSqlModuleAt(normalizedSrc)?.let { sqlMod ->
+            return stageSqlScriptModules(listOf(sqlMod), discDirectory)
         }
         val targetScriptsDir = discDirectory.resolve("scripts").toAbsolutePath().normalize()
         if (normalizedSrc == targetScriptsDir || targetScriptsDir.startsWith(normalizedSrc)) {
