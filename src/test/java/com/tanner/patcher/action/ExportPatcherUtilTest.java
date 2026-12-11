@@ -139,6 +139,20 @@ public class ExportPatcherUtilTest extends HeavyPlatformTestCase {
             Files.createDirectories(javaFile.getParent());
             Files.writeString(javaFile, "package nc.vo.arap; public class BillVO {}", StandardCharsets.UTF_8);
 
+            Path actionXml = moduleDir.resolve("cmp/src/client/yyconfig/modules/arap/action.xml");
+            Files.createDirectories(actionXml.getParent());
+            Files.writeString(
+                    actionXml,
+                    "<actions><action><name>arap.query</name><clazz>nccloud.web.arap.QueryAction</clazz></action></actions>",
+                    StandardCharsets.UTF_8
+            );
+            Path beansXml = moduleDir.resolve("cmp/src/client/nc/ui/arap/bill_config.xml");
+            Files.createDirectories(beansXml.getParent());
+            Files.writeString(beansXml, "<beans/>", StandardCharsets.UTF_8);
+            Path mapperXml = moduleDir.resolve("src/main/resources/mapper/arap/BillMapper.xml");
+            Files.createDirectories(mapperXml.getParent());
+            Files.writeString(mapperXml, "<mapper namespace=\"nc.mapper.BillMapper\"/>", StandardCharsets.UTF_8);
+
             Path compilerOutDir = Files.createDirectories(outerRoot.resolve("out/production/arap"));
             Path compiledClass = compilerOutDir.resolve("nc/vo/arap/BillVO.class");
             Files.createDirectories(compiledClass.getParent());
@@ -161,11 +175,17 @@ public class ExportPatcherUtilTest extends HeavyPlatformTestCase {
             PsiTestUtil.setCompilerOutputPath(mod, outDirVf.getUrl(), false);
 
             VirtualFile javaVf = LocalFileSystem.getInstance().refreshAndFindFileByNioFile(javaFile);
+            VirtualFile actionXmlVf = LocalFileSystem.getInstance().refreshAndFindFileByNioFile(actionXml);
+            VirtualFile beansXmlVf = LocalFileSystem.getInstance().refreshAndFindFileByNioFile(beansXml);
+            VirtualFile mapperXmlVf = LocalFileSystem.getInstance().refreshAndFindFileByNioFile(mapperXml);
             assertNotNull(javaVf);
+            assertNotNull(actionXmlVf);
+            assertNotNull(beansXmlVf);
+            assertNotNull(mapperXmlVf);
 
             ExportPatcherUtil exporter = new ExportPatcherUtil(
                     getProject(),
-                    new VirtualFile[]{javaVf},
+                    new VirtualFile[]{javaVf, actionXmlVf, beansXmlVf, mapperXmlVf},
                     output.toString(),
                     "srcparent",
                     true,
@@ -190,6 +210,18 @@ public class ExportPatcherUtilTest extends HeavyPlatformTestCase {
                 assertNotNull(
                         "Java source under parent /src/ workspace must be exported when srcFlag=true",
                         zf.getEntry("replacement/modules/arap/classes/nc/vo/arap/BillVO.java")
+                );
+                assertNotNull(
+                        "Auth <actions> XML under parent /src/ workspace must be exported to exact extend path",
+                        zf.getEntry("replacement/hotwebs/nccloud/WEB-INF/extend/yyconfig/modules/arap/action.xml")
+                );
+                assertNotNull(
+                        "Client <beans> XML under parent /src/ workspace must be exported to exact client classes path",
+                        zf.getEntry("replacement/modules/arap/client/classes/nc/ui/arap/bill_config.xml")
+                );
+                assertNotNull(
+                        "<mapper> XML under parent /src/ workspace must be exported to exact mapper path",
+                        zf.getEntry("nccloud/WEB-INF/classes/mapper/arap/BillMapper.xml")
                 );
                 var metaEntry = zf.getEntry("packmetadata.xml");
                 assertNotNull(metaEntry);

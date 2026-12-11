@@ -209,15 +209,15 @@ class ExportPatcherUtil @Throws(BusinessException::class) constructor(
                     ) ?: continue
                     classNameSet.add(exportedClassName)
                 } else if (fileName.endsWith(TYPE_XML)) {//导出xml文件
-                    exportXml(moduleName, ncModuleName, fromFile)
+                    exportXml(module, moduleName, ncModuleName, fromFile)
                 } else if (fileName.endsWith(TYPE_UPM) || fileName.endsWith(TYPE_REST)) {//upm文件
                     exportUpm(moduleName, ncModuleName, fromFile)
                 } else if (fileName.endsWith(TYPE_BMF) || fileName.endsWith(TYPE_BPF)) {//导出元数据文件
-                    exportMetaFile(moduleName, ncModuleName, fromFile)
+                    exportMetaFile(module, moduleName, ncModuleName, fromFile)
                 } else if (fileName.endsWith(TYPE_PROPERTIES)) {//导出多语文件
-                    exportProperties(moduleName, fromFile)
+                    exportProperties(module, moduleName, fromFile)
                 } else if (fileName.endsWith(TYPE_OPENAPI_MD)) {
-                    exportOpenApiMD(moduleName, fromFile)
+                    exportOpenApiMD(module, moduleName, fromFile)
                 }
                 if (allCount > 0) {
                     progressIndicator.fraction = count.toDouble() / allCount
@@ -352,84 +352,131 @@ class ExportPatcherUtil @Throws(BusinessException::class) constructor(
     }
 
     /**
-     * 导出xml文件
-     *
-     * @param moduleName moduleName
-     * @param fromFile   fromFile
-     * @throws Exception Exception
+     * 导出xml文件（使用 IDEA 模块 SourceRoot / ContentRoot 计算相对路径，避免工作区父目录含 `src` 导致错位）
      */
     @Throws(Exception::class)
-    private fun exportXml(moduleName: String, ncModuleName: String?, fromFile: File) {
-        //判断文件类型
+    private fun exportXml(module: Module, moduleName: String, ncModuleName: String?, fromFile: File) {
         if (fromFile.exists()) {
             val doc = FileInputStream(fromFile).use { XmlUtil.parseWithRestrictedDoctype(it) }
             val root = doc.documentElement
 
-            val patchPath = fromFile.path
             var toPath: String? = null
-            var className: String? = null
+            var relativeTarget: String? = null
             if ("actions" == root.tagName || "authorizes" == root.tagName) {//鉴权文件
                 toPath = exportPath + PATH_REPLACEMENT + PATH_HOTWEBS + webServerName + PATH_WEB_INF +
                         PATH_EXTEND
-                className = javaSplit(patchPath, Matcher.quoteReplacement(PATH_SRC))[1].replace(PATH_CLIENT, "")
+                relativeTarget = resolveXmlOrResourceRelativeUnderSrc(module, fromFile, stripPrefixes = listOf("client/"))
             } else if ("beans" == root.tagName) {//nc client ui 配置文件
+                requireNcModuleName(ncModuleName, fromFile)
                 toPath = exportPath + PATH_REPLACEMENT + PATH_MODULES + File.separator + ncModuleName +
                         File.separator + PATH_CLIENT + PATH_CLASSES
-                className = javaSplit(patchPath, Matcher.quoteReplacement(PATH_SRC))[1].replace(PATH_CLIENT, "")
+                relativeTarget = resolveXmlOrResourceRelativeUnderSrc(module, fromFile, stripPrefixes = listOf("client/"))
             } else if ("mapper" == root.tagName) {//mapper文件
                 var path = ""
                 if (webServerName.endsWith("ncchr")) {
                     path = PATH_REPLACEMENT + PATH_HOTWEBS
                 }
                 toPath = exportPath + path + webServerName + PATH_WEB_INF + PATH_CLASSES + PATH_MAPPER
-                className = javaSplit(patchPath, Matcher.quoteReplacement(PATH_SRC))[1].replace(
-                    PATH_MAIN + PATH_RESOURCES + PATH_MAPPER, ""
+                relativeTarget = resolveXmlOrResourceRelativeUnderSrc(
+                    module,
+                    fromFile,
+                    stripPrefixes = listOf("main/resources/mapper/", "resources/mapper/", "mapper/")
                 )
             }
-            //输出补丁
-            if (StringUtil.isNotEmpty(toPath)) {
-                outPatcher(moduleName, fromFile.path, toPath + className)
+            if (StringUtil.isNotEmpty(toPath) && !relativeTarget.isNullOrEmpty()) {
+                outPatcher(moduleName, fromFile.path, toPath + relativeTarget)
             }
         }
     }
 
     /**
+     * Resolves an XML / resource file's relative path inside its IDEA source/resource root or module content root,
+     * returning a leading-[File.separator] relative path after stripping any matching [stripPrefixes].
+     */
+    private fun resolveXmlOrResourceRelativeUnderSrc(
+        module: Module,
+        fromFile: File,
+        stripPrefixes: List<String>
+    ): String {
+        val normFile = fromFile.toPath().toAbsolutePath().normalize()
+        val vf = LocalFileSystem.getInstance().findFileByIoFile(fromFile)
+        val fileIndex = ProjectFileIndex.getInstance(project)
+        val rootManager = ModuleRootManager.getInstance(module)
+        val matchedContentRoot = findEnclosingContentRoot(module, normFile)
+
+        // 1. Prefer IDEA's deepest configured source or resource root (e.g. `comp/src/client` or `src/main/resources`)
+        val sourceRootVf = vf?.let { fileIndex.getSourceRootForFile(it) }
+            ?: rootManager.getSourceRoots(false)
+                .filter { normFile.startsWith(Path.of(it.path).toAbsolutePath().normalize()) }
+                .maxByOrNull { Path.of(it.path).toAbsolutePath().normalize().nameCount }
+
+        var slashRel: String? = null
+        if (sourceRootVf != null && vf != null) {
+            slashRel = VfsUtilCore.getRelativePath(vf, sourceRootVf, '/')?.takeIf { it.isNotBlank() }
+        }
+        // 2. Fallback: parse relative to the enclosing IDEA module content root (immune to `/src/` above workspace)
+        if (slashRel == null && matchedContentRoot != null) {
+            val relFromContent = matchedContentRoot.relativize(normFile).toString().replace('\\', '/')
+            slashRel = extractAfterSrcSegment(relFromContent) ?: relFromContent
+        }
+        val cleanRel = slashRel?.trimStart('/')
+            ?: throw BusinessException("无法识别 XML 文件在模块 [${module.name}] 中的源码或资源根路径: ${fromFile.path}")
+
+        var stripped = cleanRel
+        for (prefix in stripPrefixes) {
+            if (stripped.startsWith(prefix)) {
+                stripped = stripped.removePrefix(prefix)
+                break
+            }
+        }
+        return File.separator + stripped.replace('/', File.separatorChar)
+    }
+
+    private fun findEnclosingContentRoot(module: Module, normalizedFile: Path): Path? =
+        ModuleRootManager.getInstance(module).contentRoots
+            .map { Path.of(it.path).toAbsolutePath().normalize() }
+            .filter { normalizedFile.startsWith(it) }
+            .maxByOrNull { it.nameCount }
+
+    private fun moduleRelativeParentSlashPath(module: Module, fromFile: File): String? {
+        val normParent = fromFile.parentFile?.toPath()?.toAbsolutePath()?.normalize() ?: return null
+        val contentRoot = findEnclosingContentRoot(module, normParent) ?: return null
+        return "/" + contentRoot.relativize(normParent).toString().replace('\\', '/').trimStart('/')
+    }
+
+    /**
      * 导出openapi中的md描述文件
-     *
-     * @param moduleName moduleName
-     * @param fromFile   fromFile
      */
     @Throws(Exception::class)
-    private fun exportOpenApiMD(moduleName: String, fromFile: File) {
-        val fromParentPath: String = fromFile.parent
-        val openApiIndex = fromParentPath.indexOf(PATH_OPENAPI)
+    private fun exportOpenApiMD(module: Module, moduleName: String, fromFile: File) {
+        val relParent = moduleRelativeParentSlashPath(module, fromFile)
+            ?: fromFile.parent.replace('\\', '/')
+        val marker = "/openapi"
+        val openApiIndex = relParent.indexOf(marker)
         if (openApiIndex < 0) {
             throw BusinessException("OpenAPI 文件不在 openapi 目录中: $fromFile")
         }
-        val relativeParent = fromParentPath.substring(openApiIndex + PATH_OPENAPI.length)
+        val relativeParent = relParent.substring(openApiIndex + marker.length)
+            .replace('/', File.separatorChar)
         val toPath = exportPath + PATH_REPLACEMENT + relativeParent + File.separator + fromFile.name
         outPatcher(moduleName, fromFile.path, toPath)
     }
 
     /**
      * 导出元数据文件
-     *
-     * @param moduleName   moduleName
-     * @param ncModuleName ncModuleName
-     * @param fromFile     fromFile
      */
     @Throws(Exception::class)
-    private fun exportMetaFile(moduleName: String, ncModuleName: String?, fromFile: File) {
+    private fun exportMetaFile(module: Module, moduleName: String, ncModuleName: String?, fromFile: File) {
         requireNcModuleName(ncModuleName, fromFile)
         val fileName = fromFile.name
-        val fromParentPath: String = fromFile.parent
+        val relParent = moduleRelativeParentSlashPath(module, fromFile)
+            ?: fromFile.parent.replace('\\', '/')
         var toPath = exportPath + PATH_REPLACEMENT + PATH_MODULES + File.separator + ncModuleName + PATH_METADATA
         var componentPath = ""
-        if (fromParentPath.contains(PATH_METADATA)) {
-            val parts = javaSplit(fromParentPath, Matcher.quoteReplacement(PATH_METADATA))
-            if (parts.size == 2) {
-                componentPath = parts[1]
-            }
+        val marker = "/METADATA"
+        val idx = relParent.indexOf(marker)
+        if (idx >= 0) {
+            componentPath = relParent.substring(idx + marker.length).replace('/', File.separatorChar)
         }
         toPath += componentPath + File.separator + fileName
         outPatcher(moduleName, fromFile.path, toPath)
@@ -437,17 +484,18 @@ class ExportPatcherUtil @Throws(BusinessException::class) constructor(
 
     /**
      * 导出多语文件
-     *
-     * @param fromFile fromFile
      */
     @Throws(Exception::class)
-    private fun exportProperties(moduleName: String, fromFile: File) {
+    private fun exportProperties(module: Module, moduleName: String, fromFile: File) {
         val fileName = fromFile.name
-        val fromParentPath: String = fromFile.parent
+        val relParent = moduleRelativeParentSlashPath(module, fromFile)
+            ?: fromFile.parent.replace('\\', '/')
         var toPath = exportPath + PATH_REPLACEMENT + PATH_RESOURCES
         var componentPath = ""
-        if (fromParentPath.contains(PATH_RESOURCES)) {
-            componentPath = javaSplit(fromParentPath, Matcher.quoteReplacement(PATH_RESOURCES))[1]
+        val marker = "/resources"
+        val idx = relParent.indexOf(marker)
+        if (idx >= 0) {
+            componentPath = relParent.substring(idx + marker.length).replace('/', File.separatorChar)
         }
         toPath += componentPath + File.separator + fileName
         outPatcher(moduleName, fromFile.path, toPath)

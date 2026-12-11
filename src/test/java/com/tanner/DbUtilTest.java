@@ -52,15 +52,30 @@ public class DbUtilTest {
                 new byte[]{0x01, 0x2a}));
         assertEquals("42", DbUtil.getColumnValue(Types.INTEGER, 42));
 
-        // MySQL / OceanBase backslash & control-char escaping prevents data corruption and trailing-\ syntax errors
-        assertEquals("'C:\\\\nchome\\\\'", DbUtil.getColumnValue(Types.VARCHAR, "C:\\nchome\\", true));
-        assertEquals("'line1\\nline2\\r''end\\\\'", DbUtil.getColumnValue(Types.VARCHAR, "line1\nline2\r'end\\", true));
-        assertEquals("'a\\0b\\Zc'", DbUtil.getColumnValue(Types.VARCHAR, "a\0b\u001ac", true));
+        // MySQL / OceanBase sql_mode-independent expression emits zero backslashes so replay is identical
+        // regardless of whether target session has NO_BACKSLASH_ESCAPES enabled or disabled!
+        assertEquals("'O''Reilly'", DbUtil.getColumnValue(Types.VARCHAR, "O'Reilly", true));
+        assertEquals(
+                "CONCAT('C:',CHAR(92 USING ascii),'nchome',CHAR(92 USING ascii))",
+                DbUtil.getColumnValue(Types.VARCHAR, "C:\\nchome\\", true)
+        );
+        assertEquals(
+                "CONCAT('line1',CHAR(10 USING ascii),'line2',CHAR(13 USING ascii),'''end',CHAR(92 USING ascii))",
+                DbUtil.getColumnValue(Types.VARCHAR, "line1\nline2\r'end\\", true)
+        );
+        assertEquals(
+                "CONCAT('a',CHAR(0 USING ascii),'b',CHAR(26 USING ascii),'c')",
+                DbUtil.getColumnValue(Types.VARCHAR, "a\0b\u001ac", true)
+        );
+        org.junit.Assert.assertFalse(
+                "Mode-independent MySQL expression must contain zero literal backslashes",
+                DbUtil.getColumnValue(Types.VARCHAR, "C:\\nchome\\", true).contains("\\")
+        );
         // Oracle / standard SQL mode leaves backslashes literal
         assertEquals("'C:\\nchome\\'", DbUtil.getColumnValue(Types.VARCHAR, "C:\\nchome\\", false));
-        assertTrue(DbUtil.shouldEscapeBackslashForConnection(connectionFor("MySQL")));
-        assertTrue(DbUtil.shouldEscapeBackslashForConnection(connectionFor("OceanBase")));
-        org.junit.Assert.assertFalse(DbUtil.shouldEscapeBackslashForConnection(connectionFor("Oracle")));
+        assertTrue(DbUtil.isMySqlFamilyConnection(connectionFor("MySQL")));
+        assertTrue(DbUtil.isMySqlFamilyConnection(connectionFor("OceanBase")));
+        org.junit.Assert.assertFalse(DbUtil.isMySqlFamilyConnection(connectionFor("Oracle")));
     }
 
     @Test

@@ -80,7 +80,7 @@ object DbUtil {
         indicator: ProgressIndicator? = null
     ): MutableList<String> {
         val exportSqls = ArrayList<String>()
-        val escapeBackslash = shouldEscapeBackslashForConnection(connection)
+        val mysqlDialect = isMySqlFamilyConnection(connection)
         try {
             connection.prepareStatement(querySql).use { preparedStatement ->
                 checkCanceled(indicator)
@@ -104,7 +104,7 @@ object DbUtil {
                             val columnType = resultSetMetaData.getColumnType(i)
                             val columnValue = resultSet.getObject(i)
                             columnNames.append(columnName).append(",")
-                            columnValues.append(getColumnValue(columnType, columnValue, escapeBackslash)).append(",")
+                            columnValues.append(getColumnValue(columnType, columnValue, mysqlDialect)).append(",")
                         }
                         columnNames.deleteCharAt(columnNames.length - 1).append(")")
                         columnValues.deleteCharAt(columnValues.length - 1).append(")")
@@ -131,7 +131,7 @@ object DbUtil {
 
     @JvmStatic
     @JvmOverloads
-    fun getColumnValue(columnType: Int, columnValue: Any?, escapeBackslash: Boolean = false): String {
+    fun getColumnValue(columnType: Int, columnValue: Any?, mysqlModeIndependent: Boolean = false): String {
         if (columnValue == null) {
             return "NULL"
         }
@@ -140,9 +140,9 @@ object DbUtil {
             Types.NVARCHAR, Types.NCHAR, Types.LONGNVARCHAR,
             Types.DATE, Types.TIME, Types.TIMESTAMP,
             Types.TIME_WITH_TIMEZONE, Types.TIMESTAMP_WITH_TIMEZONE ->
-                quoteSqlValue(columnValue.toString(), escapeBackslash)
+                quoteSqlValue(columnValue.toString(), mysqlModeIndependent)
 
-            Types.CLOB, Types.NCLOB -> quoteSqlValue(readTextValue(columnValue), escapeBackslash)
+            Types.CLOB, Types.NCLOB -> quoteSqlValue(readTextValue(columnValue), mysqlModeIndependent)
             Types.BOOLEAN, Types.BIT ->
                 if (columnValue is Boolean) (if (columnValue) "1" else "0")
                 else columnValue.toString()
@@ -196,51 +196,68 @@ object DbUtil {
         )
     }
 
-    @JvmStatic
-    @JvmOverloads
-    fun quoteSqlValue(value: String, escapeBackslash: Boolean = false): String {
-        if (!escapeBackslash) {
-            return "'" + value.replace("'", "''") + "'"
-        }
-        val sb = StringBuilder(value.length + 16)
-        sb.append('\'')
-        for (ch in value) {
-            when (ch) {
-                '\'' -> sb.append("''")
-                '\\' -> sb.append("\\\\")
-                '\u0000' -> sb.append("\\0")
-                '\n' -> sb.append("\\n")
-                '\r' -> sb.append("\\r")
-                '\u001a' -> sb.append("\\Z")
-                else -> sb.append(ch)
-            }
-        }
-        sb.append('\'')
-        return sb.toString()
-    }
-
     /**
-     * Determines whether MySQL / OceanBase backslash literal escaping is active on [connection].
-     * In MySQL (and OceanBase MySQL mode), backslash is an escape character inside string literals unless
-     * `NO_BACKSLASH_ESCAPES` is enabled in `@@sql_mode`. Oracle always uses standard SQL `''`-only literals.
+     * Formats a SQL string literal safely.
+     * - When [mysqlModeIndependent] is `false` (Oracle / standard SQL), emits `'...'` with `'` doubled as `''`.
+     * - When [mysqlModeIndependent] is `true` (MySQL / OceanBase), emits clean `'...'` whenever the value contains no
+     *   backslash or control bytes (`\`, `\0`, `\n`, `\r`, `\u001a`), and emits a `CONCAT(..., CHAR(<code > USING ascii), ...)`
+     *   expression containing zero `\` characters whenever special characters are present—guaranteeing 100% identical
+     *   string values on replay whether the target import session has `NO_BACKSLASH_ESCAPES` enabled or disabled!
      */
     @JvmStatic
-    fun shouldEscapeBackslashForConnection(connection: Connection): Boolean {
+    @JvmOverloads
+    fun quoteSqlValue(value: String, mysqlModeIndependent: Boolean = false): String {
+        if (!mysqlModeIndependent || !requiresMysqlModeIndependentExpression(value)) {
+            return "'" + value.replace("'", "''") + "'"
+        }
+        val parts = ArrayList<String>()
+        val plainBuf = StringBuilder()
+
+        fun flushPlain() {
+            if (plainBuf.isNotEmpty()) {
+                parts.add("'" + plainBuf.toString().replace("'", "''") + "'")
+                plainBuf.setLength(0)
+            }
+        }
+
+        for (ch in value) {
+            when (ch) {
+                '\\' -> {
+                    flushPlain()
+                    parts.add("CHAR(92 USING ascii)")
+                }
+                '\u0000' -> {
+                    flushPlain()
+                    parts.add("CHAR(0 USING ascii)")
+                }
+                '\n' -> {
+                    flushPlain()
+                    parts.add("CHAR(10 USING ascii)")
+                }
+                '\r' -> {
+                    flushPlain()
+                    parts.add("CHAR(13 USING ascii)")
+                }
+                '\u001a' -> {
+                    flushPlain()
+                    parts.add("CHAR(26 USING ascii)")
+                }
+                else -> plainBuf.append(ch)
+            }
+        }
+        flushPlain()
+        return if (parts.size == 1) parts[0] else "CONCAT(" + parts.joinToString(",") + ")"
+    }
+
+    private fun requiresMysqlModeIndependentExpression(value: String): Boolean =
+        value.any { ch -> ch == '\\' || ch == '\u0000' || ch == '\n' || ch == '\r' || ch == '\u001a' }
+
+    @JvmStatic
+    fun isMySqlFamilyConnection(connection: Connection): Boolean {
         val productName = runCatching {
             connection.metaData?.databaseProductName?.lowercase(Locale.getDefault())
         }.getOrNull().orEmpty()
-        if (!productName.contains("mysql") && !productName.contains("oceanbase")) {
-            return false
-        }
-        val sqlMode = runCatching {
-            connection.prepareStatement("SELECT @@SESSION.sql_mode").use { ps ->
-                configureQueryTimeout(ps)
-                ps.executeQuery().use { rs ->
-                    if (rs.next()) rs.getObject(1)?.toString() else null
-                }
-            }
-        }.getOrNull()?.uppercase(Locale.getDefault()) ?: return true
-        return !sqlMode.split(',').any { it.trim() == "NO_BACKSLASH_ESCAPES" }
+        return productName.contains("mysql") || productName.contains("oceanbase")
     }
 
     @JvmStatic
