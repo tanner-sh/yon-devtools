@@ -530,5 +530,46 @@ public class YprProductYamlModelTest {
                 "Original application.properties MUST retain its secret when PasswordSafe store fails!",
                 Files.readString(preExistingDisc.resolve("application.properties"), StandardCharsets.UTF_8).contains("sk-precious-only-copy")
         );
+
+        // Subsequent "Save Config" / "Open YAML" while PasswordSafe STILL fails MUST ALSO preserve the unmigrated secret!
+        YprProductYamlModel.YprProductConfig editedCfg = YprProductYamlModel.loadDiscConfig(preExistingDisc);
+        editedCfg.setDescription("updated-after-failed-migration");
+        YprProductYamlModel.saveDiscConfig(preExistingDisc, editedCfg, false, (ak, sk) -> false);
+        assertTrue(
+                "Saving config after failed migration must NOT wipe unmigrated secret in application.properties!",
+                Files.readString(preExistingDisc.resolve("application.properties"), StandardCharsets.UTF_8).contains("sk-precious-only-copy")
+        );
+        assertEquals("sk-precious-only-copy",
+                YprProductYamlModel.findAnyUnmigratedPlaintextSecret(preExistingDisc, "ak-precious"));
+
+        // Once PasswordSafe succeeds, saving config migrates the secret and scrubs application.properties cleanly
+        java.util.Map<String, String> recoveredStore = new java.util.LinkedHashMap<>();
+        YprProductYamlModel.saveDiscConfig(preExistingDisc, editedCfg, false, (ak, sk) -> {
+            recoveredStore.put(ak, sk);
+            return true;
+        });
+        assertEquals("sk-precious-only-copy", recoveredStore.get("ak-precious"));
+        assertFalse(
+                "Once PasswordSafe succeeds, application.properties is scrubbed cleanly",
+                Files.readString(preExistingDisc.resolve("application.properties"), StandardCharsets.UTF_8).contains("sk-precious-only-copy")
+        );
+
+        // Symlink inside disks/ pointing outside disks/ MUST be excluded from listDiscNames and rejected by resolveSafeDiscDirectory
+        Path symlinkWs = tempFolder.newFolder("ws-symlink-disc").toPath();
+        Path externalVictim = tempFolder.newFolder("external-outside-disks").toPath();
+        Files.createDirectories(symlinkWs.resolve("disks/real-disc"));
+        Path symlinkDisc = symlinkWs.resolve("disks/linked-outside");
+        Files.createSymbolicLink(symlinkDisc, externalVictim);
+
+        assertEquals(List.of("real-disc"), YprProductYamlModel.listDiscNames(symlinkWs));
+        org.junit.Assert.assertThrows(
+                IllegalArgumentException.class,
+                () -> YprProductYamlModel.resolveSafeDiscDirectory(symlinkWs, "linked-outside")
+        );
+        org.junit.Assert.assertThrows(
+                IllegalArgumentException.class,
+                () -> YprProductYamlModel.ensureDiscLayout(symlinkWs, "linked-outside", null)
+        );
+        assertFalse(Files.exists(externalVictim.resolve("product.yaml")));
     }
 }

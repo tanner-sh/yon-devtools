@@ -8,6 +8,7 @@ import java.io.StringReader
 import java.io.StringWriter
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
+import java.nio.file.LinkOption
 import java.nio.file.Path
 import java.nio.file.StandardCopyOption
 import java.util.Properties
@@ -780,12 +781,23 @@ object YprProductYamlModel {
     @JvmStatic
     fun listDiscNames(workspaceRoot: Path): List<String> {
         val disksRoot = workspaceRoot.resolve(DISKS_ROOT_DIR_NAME)
-        if (!disksRoot.exists() || !disksRoot.isDirectory()) {
+        if (!Files.exists(disksRoot, LinkOption.NOFOLLOW_LINKS) ||
+            !Files.isDirectory(disksRoot, LinkOption.NOFOLLOW_LINKS) ||
+            Files.isSymbolicLink(disksRoot)
+        ) {
             return emptyList()
         }
+        val realDisksRoot = runCatching { disksRoot.toRealPath() }.getOrNull() ?: return emptyList()
         return runCatching {
             Files.list(disksRoot).use { stream ->
-                stream.filter { it.isDirectory() && !it.fileName.toString().startsWith(".") }
+                stream.filter { entry ->
+                    val name = entry.fileName?.toString().orEmpty()
+                    !name.startsWith(".") &&
+                        BipSqlModuleScanner.isValidSinglePathSegment(name) &&
+                        !Files.isSymbolicLink(entry) &&
+                        Files.isDirectory(entry, LinkOption.NOFOLLOW_LINKS) &&
+                        runCatching { entry.toRealPath().parent == realDisksRoot }.getOrDefault(false)
+                }
                     .map { it.fileName.toString() }
                     .sorted()
                     .toList()
@@ -808,10 +820,34 @@ object YprProductYamlModel {
         if (!BipSqlModuleScanner.isValidSinglePathSegment(cleanName)) {
             throw IllegalArgumentException("非法的产品盘目录名称（禁止包含路径分隔符或 '..'）: '$discName'")
         }
-        val disksRoot = workspaceRoot.toAbsolutePath().normalize().resolve(DISKS_ROOT_DIR_NAME).normalize()
-        val resolved = disksRoot.resolve(cleanName).normalize()
-        if (resolved.parent != disksRoot) {
+        val normWorkspace = if (Files.exists(workspaceRoot, LinkOption.NOFOLLOW_LINKS)) {
+            workspaceRoot.toRealPath()
+        } else {
+            workspaceRoot.toAbsolutePath().normalize()
+        }
+        val disksRoot = normWorkspace.resolve(DISKS_ROOT_DIR_NAME).normalize()
+        if (Files.exists(disksRoot, LinkOption.NOFOLLOW_LINKS)) {
+            if (Files.isSymbolicLink(disksRoot) || !Files.isDirectory(disksRoot, LinkOption.NOFOLLOW_LINKS)) {
+                throw IllegalArgumentException("非法的 disks 目录（禁止使用符号链接或非目录文件）: '$disksRoot'")
+            }
+        }
+        val realOrNormDisksRoot = if (Files.exists(disksRoot, LinkOption.NOFOLLOW_LINKS)) {
+            disksRoot.toRealPath()
+        } else {
+            disksRoot
+        }
+        val resolved = realOrNormDisksRoot.resolve(cleanName).normalize()
+        if (resolved.parent != realOrNormDisksRoot) {
             throw IllegalArgumentException("产品盘路径越出 disks/ 目录: '$discName'")
+        }
+        if (Files.exists(resolved, LinkOption.NOFOLLOW_LINKS)) {
+            if (Files.isSymbolicLink(resolved) || !Files.isDirectory(resolved, LinkOption.NOFOLLOW_LINKS)) {
+                throw IllegalArgumentException("产品盘目录禁止为符号链接或普通文件: '$discName'")
+            }
+            val realResolved = resolved.toRealPath()
+            if (realResolved.parent != realOrNormDisksRoot) {
+                throw IllegalArgumentException("产品盘真实路径越出 disks/ 目录: '$discName'")
+            }
         }
         return resolved
     }
@@ -987,18 +1023,98 @@ object YprProductYamlModel {
 
     @JvmStatic
     @JvmOverloads
-    fun saveDiscConfig(discDir: Path, config: YprProductConfig, includeSecrets: Boolean = false): Path {
+    fun saveDiscConfig(
+        discDir: Path,
+        config: YprProductConfig,
+        includeSecrets: Boolean = false,
+        secretPersister: ((String, String) -> Boolean)? = null
+    ): Path {
         Files.createDirectories(discDir)
+        if (!includeSecrets && secretPersister != null) {
+            migrateAndScrubAllPlaintextSecrets(discDir, secretPersister)
+        }
         val yamlPath = discDir.resolve(PRODUCT_YAML_FILE_NAME)
-        Files.writeString(yamlPath, toYaml(config, includeSecrets = includeSecrets), StandardCharsets.UTF_8)
+        val unmigratedYamlSecret = if (!includeSecrets && secretPersister != null && yamlPath.isRegularFile()) {
+            runCatching {
+                fromYaml(Files.readString(yamlPath, StandardCharsets.UTF_8)).ymsConfig.ymsConsoleAccessSecret.trim()
+            }.getOrNull().orEmpty()
+        } else {
+            ""
+        }
+        val yamlToRender = if (unmigratedYamlSecret.isNotEmpty()) {
+            val copy = config.deepCopy()
+            copy.ymsConfig.ymsConsoleAccessSecret = unmigratedYamlSecret
+            toYaml(copy, includeSecrets = true)
+        } else {
+            toYaml(config, includeSecrets = includeSecrets)
+        }
+        Files.writeString(yamlPath, yamlToRender, StandardCharsets.UTF_8)
+
         val localYmsJson = discDir.resolve(LOCAL_YMS_JSON_REL).takeIf { it.isRegularFile() }
         val appPropsPath = discDir.resolve(LEGACY_APP_PROPERTIES_FILE_NAME)
-        Files.writeString(
-            appPropsPath,
-            toLegacyApplicationProperties(config, localYmsJson, includeSecrets = includeSecrets),
-            StandardCharsets.UTF_8
-        )
+        val unmigratedAppPropsCreds = if (!includeSecrets && appPropsPath.isRegularFile()) {
+            extractExistingPropertiesCredentialPair(appPropsPath)
+        } else {
+            null
+        }
+        val renderedProps = buildString {
+            append(toLegacyApplicationProperties(config, localYmsJson, includeSecrets = includeSecrets))
+            if (unmigratedAppPropsCreds != null && (localYmsJson == null || config.ymsConfig.ymsConsoleUrl.isBlank())) {
+                val (preservedAk, preservedSk) = unmigratedAppPropsCreds
+                val effectiveAk = config.ymsConfig.ymsConsoleAccessKey.trim().ifEmpty { preservedAk }
+                if (effectiveAk.isNotEmpty()) {
+                    appendLine("yms.console.accessKey=$effectiveAk")
+                }
+                appendLine("yms.console.accessSecret=$preservedSk")
+            }
+        }.let { rawProps ->
+            if (unmigratedAppPropsCreds != null && localYmsJson != null && config.ymsConfig.ymsConsoleUrl.isNotBlank()) {
+                rawProps.replace(
+                    "\nyms.console.accessSecret=\n",
+                    "\nyms.console.accessSecret=${unmigratedAppPropsCreds.second}\n"
+                )
+            } else {
+                rawProps
+            }
+        }
+        Files.writeString(appPropsPath, renderedProps, StandardCharsets.UTF_8)
         return yamlPath
+    }
+
+    @JvmStatic
+    fun findAnyUnmigratedPlaintextSecret(discDir: Path, accessKeyHint: String = ""): String {
+        if (!discDir.isDirectory()) return ""
+        val hint = accessKeyHint.trim()
+        val yamlPath = discDir.resolve(PRODUCT_YAML_FILE_NAME)
+        if (yamlPath.isRegularFile()) {
+            val yamlCfg = runCatching { fromYaml(Files.readString(yamlPath, StandardCharsets.UTF_8)) }.getOrNull()
+            val yamlSk = yamlCfg?.ymsConfig?.ymsConsoleAccessSecret?.trim().orEmpty()
+            val yamlAk = yamlCfg?.ymsConfig?.ymsConsoleAccessKey?.trim().orEmpty()
+            if (yamlSk.isNotEmpty() && (hint.isEmpty() || yamlAk.isEmpty() || yamlAk == hint)) {
+                return yamlSk
+            }
+        }
+        for (fileName in listOf(LEGACY_PROPERTIES_FILE_NAME, LEGACY_APP_PROPERTIES_FILE_NAME)) {
+            val pair = extractExistingPropertiesCredentialPair(discDir.resolve(fileName)) ?: continue
+            if (hint.isEmpty() || pair.first.isEmpty() || pair.first == hint) {
+                return pair.second
+            }
+        }
+        return ""
+    }
+
+    private fun extractExistingPropertiesCredentialPair(propsPath: Path): Pair<String, String>? {
+        if (!propsPath.isRegularFile()) return null
+        val rawText = runCatching { Files.readString(propsPath, StandardCharsets.UTF_8) }.getOrNull() ?: return null
+        val props = Properties()
+        if (runCatching { props.load(StringReader(rawText)) }.isFailure) return null
+        val sk = SECRET_PROPERTY_KEYS
+            .firstNotNullOfOrNull { key -> props.getProperty(key)?.trim()?.takeIf { it.isNotEmpty() } }
+            ?: return null
+        val ak = ACCESS_KEY_PROPERTY_KEYS
+            .firstNotNullOfOrNull { key -> props.getProperty(key)?.trim()?.takeIf { it.isNotEmpty() } }
+            .orEmpty()
+        return ak to sk
     }
 
     private val SECRET_PROPERTY_KEYS = setOf(

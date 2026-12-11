@@ -20,27 +20,20 @@ object YmsHomeDeployService {
 
     const val LIBRARY_PROJECTS_LIST_FILE: String = ".libraryProjects.list"
     const val YMS_BOOTSTRAP_JAR: String = "yms.jar"
-    private val YMS_SPECIFIC_CONFIG_FILES = listOf(
+    private val YMS_STRONG_CONFIG_FILES = listOf(
+        "yonbip_config.json",
+        "yms_middleware.json",
+        "ip_node_mapping.json",
+        ".ip_node_mapping.remote.json"
+    )
+    private val YMS_OWNED_CONFIG_FILES = setOf(
         "yonbip_config.json",
         "yms_middleware.json",
         "ip_node_mapping.json",
         ".ip_node_mapping.remote.json",
-        "module_config.json"
-    )
-    private val SCOPED_YMS_HOME_RUNTIME_ENTRIES = setOf(
-        YMS_BOOTSTRAP_JAR,
-        LIBRARY_PROJECTS_LIST_FILE,
-        "cacerts",
-        "modules",
-        "external",
-        "workarea",
-        "config",
-        "logs",
-        "temp",
-        "tmp",
-        "bin",
-        "lib",
-        "conf"
+        "module_config.json",
+        "logback.xml",
+        "logback-spring.xml"
     )
 
     data class DeployedYmsModule(
@@ -248,38 +241,120 @@ object YmsHomeDeployService {
         if (children.isEmpty()) {
             return
         }
-        val hasSpecificYmsConfig = YMS_SPECIFIC_CONFIG_FILES.any {
-            realTarget.resolve("config").resolve(it).isRegularFile()
-        }
-        val hasStrongYmsMarkers = realTarget.resolve(YMS_BOOTSTRAP_JAR).isRegularFile() ||
+        val configDir = realTarget.resolve("config")
+        val hasYonbipCoreConfig = configDir.resolve("yonbip_config.json").isRegularFile() ||
+            (configDir.resolve("yms_middleware.json").isRegularFile() &&
+                (configDir.resolve("ip_node_mapping.json").isRegularFile() ||
+                    configDir.resolve(".ip_node_mapping.remote.json").isRegularFile()))
+        val deployedYmsModules = scanDeployedModules(realTarget)
+        val hasBootstrapMarkers = realTarget.resolve(YMS_BOOTSTRAP_JAR).isRegularFile() ||
             realTarget.resolve(LIBRARY_PROJECTS_LIST_FILE).isRegularFile() ||
-            realTarget.resolve("workarea").isDirectory() ||
-            hasSpecificYmsConfig ||
-            scanDeployedModules(realTarget).isNotEmpty()
+            deployedYmsModules.isNotEmpty()
+        val hasStrongYmsMarkers = hasBootstrapMarkers || hasYonbipCoreConfig
         val isDedicatedYmsHomeDir = realTarget.fileName?.toString() == "yms-home" && (
             hasStrongYmsMarkers ||
-                realTarget.resolve("modules").isDirectory() ||
+                YMS_STRONG_CONFIG_FILES.any { configDir.resolve(it).isRegularFile() } ||
                 realTarget.resolve("cacerts").isRegularFile() ||
-                realTarget.resolve("external").isDirectory()
+                realTarget.resolve("workarea").isDirectory() ||
+                realTarget.resolve("external/lib").isDirectory()
             )
         if (!hasStrongYmsMarkers && !isDedicatedYmsHomeDir) {
-            throw BusinessException("目标目录未检测到可靠的 YMS Home 特征文件 (如 yms.jar / .libraryProjects.list / workarea / yonbip_config.json)，为防止误删数据已中止清理: $realTarget")
+            throw BusinessException("目标目录未检测到可靠的 YMS Home 特征文件 (如 yms.jar / .libraryProjects.list / yonbip_config.json / iuap-yms-module)，为防止误删数据已中止清理: $realTarget")
         }
 
-        // Scope cleanup strictly to known YMS runtime artifacts so unrelated user files are never deleted
-        for (child in children) {
-            val childName = child.fileName?.toString().orEmpty()
-            if (childName in SCOPED_YMS_HOME_RUNTIME_ENTRIES) {
-                deleteRecursively(child)
+        // Verify ownership per artifact rather than deleting generic deployment folders like bin/ or lib/
+        Files.deleteIfExists(realTarget.resolve(YMS_BOOTSTRAP_JAR))
+        Files.deleteIfExists(realTarget.resolve(LIBRARY_PROJECTS_LIST_FILE))
+        if (hasBootstrapMarkers || isDedicatedYmsHomeDir) {
+            Files.deleteIfExists(realTarget.resolve("cacerts"))
+            val workareaDir = realTarget.resolve("workarea")
+            if (Files.isDirectory(workareaDir, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+                deleteRecursively(workareaDir)
             }
+            val externalLibDir = realTarget.resolve("external/lib")
+            if (Files.isDirectory(externalLibDir, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+                deleteRecursively(externalLibDir)
+                deleteDirectoryIfEmpty(realTarget.resolve("external"))
+            }
+        }
+        cleanOwnedYmsModulesDir(realTarget.resolve("modules"), hasBootstrapMarkers || isDedicatedYmsHomeDir)
+        cleanOwnedYmsConfigDir(configDir, hasBootstrapMarkers || isDedicatedYmsHomeDir)
+        cleanOwnedYmsLogsDir(realTarget.resolve("logs"), hasBootstrapMarkers || isDedicatedYmsHomeDir)
+    }
+
+    private fun cleanOwnedYmsModulesDir(modulesDir: Path, fullContainerConfirmed: Boolean) {
+        if (!Files.isDirectory(modulesDir, java.nio.file.LinkOption.NOFOLLOW_LINKS)) return
+        Files.list(modulesDir).use { topDirs ->
+            for (topDir in topDirs.toList()) {
+                if (!Files.isDirectory(topDir, java.nio.file.LinkOption.NOFOLLOW_LINKS)) continue
+                val hasYmsSubModule = Files.list(topDir).use { subDirs ->
+                    subDirs.anyMatch { sub ->
+                        Files.isRegularFile(sub.resolve("WEB-INF/classes/iuap-yms-module/module.xml"))
+                    }
+                }
+                if (hasYmsSubModule || fullContainerConfirmed) {
+                    deleteRecursively(topDir)
+                }
+            }
+        }
+        deleteDirectoryIfEmpty(modulesDir)
+    }
+
+    private fun cleanOwnedYmsConfigDir(configDir: Path, fullContainerConfirmed: Boolean) {
+        if (!Files.isDirectory(configDir, java.nio.file.LinkOption.NOFOLLOW_LINKS)) return
+        Files.list(configDir).use { files ->
+            for (file in files.toList()) {
+                if (!Files.isRegularFile(file, java.nio.file.LinkOption.NOFOLLOW_LINKS)) continue
+                val name = file.fileName?.toString().orEmpty()
+                if (name in YMS_OWNED_CONFIG_FILES || (fullContainerConfirmed && name.endsWith(".json"))) {
+                    Files.deleteIfExists(file)
+                }
+            }
+        }
+        deleteDirectoryIfEmpty(configDir)
+    }
+
+    private fun cleanOwnedYmsLogsDir(logsDir: Path, fullContainerConfirmed: Boolean) {
+        if (!Files.isDirectory(logsDir, java.nio.file.LinkOption.NOFOLLOW_LINKS)) return
+        Files.list(logsDir).use { files ->
+            for (file in files.toList()) {
+                if (!Files.isRegularFile(file, java.nio.file.LinkOption.NOFOLLOW_LINKS)) continue
+                val name = file.fileName?.toString().orEmpty()
+                if (name.startsWith("yms") || name.startsWith("remote-service-trace") ||
+                    (fullContainerConfirmed && (name.endsWith(".log") || name.contains(".log.")))
+                ) {
+                    Files.deleteIfExists(file)
+                }
+            }
+        }
+        deleteDirectoryIfEmpty(logsDir)
+    }
+
+    private fun deleteDirectoryIfEmpty(dir: Path) {
+        if (!Files.isDirectory(dir, java.nio.file.LinkOption.NOFOLLOW_LINKS)) return
+        val isEmpty = Files.list(dir).use { !it.findAny().isPresent }
+        if (isEmpty) {
+            Files.deleteIfExists(dir)
         }
     }
 
     internal fun deleteRecursively(target: Path) {
-        if (!target.exists()) return
-        Files.walk(target)
-            .sorted(Comparator.reverseOrder())
-            .forEach { Files.deleteIfExists(it) }
+        if (!Files.exists(target, java.nio.file.LinkOption.NOFOLLOW_LINKS)) return
+        if (Files.isSymbolicLink(target)) {
+            Files.deleteIfExists(target)
+            return
+        }
+        Files.walkFileTree(target, object : java.nio.file.SimpleFileVisitor<Path>() {
+            override fun visitFile(file: Path, attrs: java.nio.file.attribute.BasicFileAttributes): java.nio.file.FileVisitResult {
+                Files.deleteIfExists(file)
+                return java.nio.file.FileVisitResult.CONTINUE
+            }
+
+            override fun postVisitDirectory(dir: Path, exc: java.io.IOException?): java.nio.file.FileVisitResult {
+                Files.deleteIfExists(dir)
+                return java.nio.file.FileVisitResult.CONTINUE
+            }
+        })
     }
 
     private fun tailOutput(text: String, maxChars: Int = 800): String {

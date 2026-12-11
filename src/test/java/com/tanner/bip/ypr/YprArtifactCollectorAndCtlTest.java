@@ -556,5 +556,23 @@ public class YprArtifactCollectorAndCtlTest {
                 "runtime-ephemeral-sk-999",
                 YprProductYamlModel.loadDiscConfig(stagingDisc).getYmsConfig().getYmsConsoleAccessSecret()
         );
+
+        // 3. When module.xml moduleName ("i-fi-demo") differs from Maven WAR filename ("dev-i-fi-demo-bootstrap-module.war"),
+        //    stageBackendWarFile(..., ms.moduleName) stages into package/i-fi-demo/ so patch pruning keeps the newly built WAR!
+        Path mismatchedWar = Files.writeString(
+                Files.createDirectories(modDir.resolve("target")).resolve("dev-i-fi-demo-bootstrap-module.war"),
+                "fresh-war-bytes",
+                StandardCharsets.UTF_8
+        );
+        Path stagedMismatched = YprArtifactCollector.stageBackendWarFile(stagingDisc, mismatchedWar, ms.getModuleName());
+        assertEquals(
+                stagingDisc.resolve("package/i-fi-demo/dev-i-fi-demo-bootstrap-module.war").toAbsolutePath().normalize(),
+                stagedMismatched.toAbsolutePath().normalize()
+        );
+        YprArtifactCollector.pruneUnselectedPackageDirs(stagingDisc, List.of("i-fi-demo"), List.of("i-fi-demo"), true);
+        assertTrue(
+                "Newly built WAR with bootstrap filename must survive strict patch pruning under package/<moduleName>/!",
+                Files.isRegularFile(stagedMismatched)
+        );
     }
 }

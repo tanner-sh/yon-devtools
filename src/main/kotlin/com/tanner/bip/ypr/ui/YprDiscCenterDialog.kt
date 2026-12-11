@@ -477,7 +477,12 @@ class YprDiscCenterDialog(private val project: Project) : DialogWrapper(project,
             runtimeSecret = BipCredentialStore.getAccessSecretForKey(
                 project,
                 runtimeConfigSnapshot.ymsConfig.ymsConsoleAccessKey
-            ).trim()
+            ).trim().ifEmpty {
+                YprProductYamlModel.findAnyUnmigratedPlaintextSecret(
+                    discDir,
+                    runtimeConfigSnapshot.ymsConfig.ymsConsoleAccessKey
+                )
+            }
             super.doOKAction()
         } catch (t: Throwable) {
             cleanupBuildWorkspace()
@@ -842,7 +847,12 @@ class YprDiscCenterDialog(private val project: Project) : DialogWrapper(project,
                 allWorkspaceCodes
             )
         }
-        return YprProductYamlModel.saveDiscConfig(discDir, loadedConfig)
+        return YprProductYamlModel.saveDiscConfig(
+            discDir = discDir,
+            config = loadedConfig,
+            includeSecrets = false,
+            secretPersister = { legacyAk, legacySk -> persistMigratedDiscSecret(legacyAk, legacySk, isAuthoritative = true) }
+        )
     }
 
     private fun ensureDiscStandardXml(discDir: Path): Path {

@@ -904,7 +904,7 @@ object YprArtifactCollector {
 
             val resolvedWar = warFile
                 ?: throw BusinessException("模块 ${ms.moduleName} 构建完成但未在 target/ 下找到 *-module.war 产物")
-            stageBackendWarFile(discDirectory, resolvedWar)
+            stageBackendWarFile(discDirectory, resolvedWar, ms.moduleName)
         }
     }
 
@@ -938,11 +938,23 @@ object YprArtifactCollector {
     }
 
     @JvmStatic
-    fun stageBackendWarFile(discDirectory: Path, warFile: Path): Path {
+    @JvmOverloads
+    fun stageBackendWarFile(
+        discDirectory: Path,
+        warFile: Path,
+        explicitModuleCode: String? = null
+    ): Path {
         val fileName = warFile.fileName.toString()
-        val moduleCode = requireSafeModuleCode(fileName.removeSuffix("-module.war").removeSuffix(".war"))
+        val rawCode = explicitModuleCode?.trim()?.takeIf { it.isNotEmpty() }
+            ?: fileName.removeSuffix("-module.war").removeSuffix(".war")
+        val moduleCode = requireSafeModuleCode(rawCode)
         val targetDir = resolveSafePackageModuleDir(discDirectory, moduleCode)
         Files.createDirectories(targetDir)
+        Files.list(targetDir).use { stream ->
+            stream.filter { it.isRegularFile() && it.fileName.toString().endsWith(".war") && it.fileName != warFile.fileName }
+                .toList()
+                .forEach { Files.deleteIfExists(it) }
+        }
         val targetWar = targetDir.resolve(fileName)
         copyFileAtomicallyUnlinking(warFile, targetWar)
         return targetWar

@@ -112,30 +112,92 @@ object PlatformWebScriptExporter {
 
         val savedFiles = mutableListOf<Path>()
         val usedFileNamesLower = HashSet<String>()
+        val ownerIndex = loadMetadataFileOwnerIndex(metadataDir)
         for (uri in cleanUris) {
             val url = buildMetadataComponentUrl(origin, uri, secret)
             val resp = BipHttpClient.getBytesWithCookie(project, url, origin)
             validateMetadataResponseOrThrow(uri, resp)
             val ext = sniffMetadataFileExtension(resp)
-            val uniqueFileName = allocateUniqueMetadataFileName(uri, ext, usedFileNamesLower)
+            val uniqueFileName = allocateUniqueMetadataFileName(
+                componentUri = uri,
+                extension = ext,
+                usedFileNamesLower = usedFileNamesLower,
+                metadataDir = metadataDir,
+                ownerByFileLower = ownerIndex
+            )
             val filePath = metadataDir.resolve(uniqueFileName)
             Files.write(filePath, resp.body)
+            saveMetadataFileOwnerIndex(metadataDir, ownerIndex)
             savedFiles.add(filePath)
         }
         refreshVfs(metadataDir)
         return savedFiles
     }
 
+    private const val METADATA_OWNER_INDEX_FILE = ".yon-metadata-index.json"
+
     @JvmStatic
+    fun loadMetadataFileOwnerIndex(metadataDir: Path): MutableMap<String, String> {
+        val indexFile = metadataDir.resolve(METADATA_OWNER_INDEX_FILE)
+        val result = LinkedHashMap<String, String>()
+        if (!Files.isRegularFile(indexFile)) return result
+        val obj = runCatching {
+            JsonParser.parseString(Files.readString(indexFile, StandardCharsets.UTF_8)).asJsonObject
+        }.getOrNull() ?: return result
+        for ((k, v) in obj.entrySet()) {
+            if (v != null && v.isJsonPrimitive) {
+                result[k.lowercase()] = v.asString
+            }
+        }
+        return result
+    }
+
+    @JvmStatic
+    fun saveMetadataFileOwnerIndex(metadataDir: Path, ownerByFileLower: Map<String, String>) {
+        Files.createDirectories(metadataDir)
+        val obj = JsonObject()
+        for ((k, v) in ownerByFileLower) {
+            obj.addProperty(k.lowercase(), v)
+        }
+        Files.writeString(
+            metadataDir.resolve(METADATA_OWNER_INDEX_FILE),
+            prettyGson.toJson(obj),
+            StandardCharsets.UTF_8
+        )
+    }
+
+    @JvmStatic
+    @JvmOverloads
     fun allocateUniqueMetadataFileName(
         componentUri: String,
         extension: String,
-        usedFileNamesLower: MutableSet<String>
+        usedFileNamesLower: MutableSet<String>,
+        metadataDir: Path? = null,
+        ownerByFileLower: MutableMap<String, String>? = null
     ): String {
         val baseName = sanitizeFileName(componentUri)
         val cleanExt = extension.trim().trimStart('.').ifEmpty { "dat" }
+
+        fun tryClaim(candidate: String): Boolean {
+            val key = candidate.lowercase()
+            if (key in usedFileNamesLower) return false
+            if (metadataDir != null) {
+                val recordedOwner = ownerByFileLower?.get(key)
+                val existsOnDisk = Files.exists(metadataDir.resolve(candidate))
+                if (recordedOwner != null && recordedOwner != componentUri) {
+                    return false
+                }
+                if (recordedOwner == null && existsOnDisk) {
+                    return false
+                }
+            }
+            usedFileNamesLower.add(key)
+            ownerByFileLower?.put(key, componentUri)
+            return true
+        }
+
         val primary = "$baseName.$cleanExt"
-        if (usedFileNamesLower.add(primary.lowercase())) {
+        if (tryClaim(primary)) {
             return primary
         }
         val digestHex = HexFormat.of().formatHex(
@@ -143,11 +205,14 @@ object PlatformWebScriptExporter {
         )
         for (len in listOf(8, 16, 32, 64)) {
             val candidate = "${baseName}_${digestHex.take(len)}.$cleanExt"
-            if (usedFileNamesLower.add(candidate.lowercase())) {
+            if (tryClaim(candidate)) {
                 return candidate
             }
         }
-        return "${baseName}_$digestHex.$cleanExt"
+        val full = "${baseName}_$digestHex.$cleanExt"
+        usedFileNamesLower.add(full.lowercase())
+        ownerByFileLower?.put(full.lowercase(), componentUri)
+        return full
     }
 
     @JvmStatic

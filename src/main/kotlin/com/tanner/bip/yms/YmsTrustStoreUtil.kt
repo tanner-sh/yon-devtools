@@ -71,26 +71,33 @@ object YmsTrustStoreUtil {
                 keyStore.load(input, passwordChars)
             }
 
-            val sslContext = BipHttpClient.resolvePlatformSslContext()
-            var importedAny = false
-            for (origin in distinctHttpsOrigins) {
-                val uri = runCatching { URI.create(origin) }.getOrNull() ?: continue
-                val host = uri.host ?: continue
-                val port = if (uri.port > 0) uri.port else 443
-                val certs = fetchServerCertificates(sslContext, host, port)
-                certs.forEachIndexed { idx, cert ->
-                    val alias = "yonbip-$host-$port-$idx"
-                    keyStore.setCertificateEntry(alias, cert)
-                    importedAny = true
-                }
+            val existingKeyStore = if (targetExisted) {
+                runCatching {
+                    KeyStore.getInstance(KeyStore.getDefaultType()).also { existing ->
+                        Files.newInputStream(targetCacerts).use { input ->
+                            existing.load(input, passwordChars)
+                        }
+                    }
+                }.getOrNull()
+            } else {
+                null
             }
 
-            if (targetExisted && distinctHttpsOrigins.isNotEmpty() && !importedAny) {
-                // Offline or handshake failed during manual refresh -> keep existing cacerts rather than wiping imported certs
+            val sslContext = BipHttpClient.resolvePlatformSslContext()
+            val importedLiveAny = mergeRefreshedCertificatesIntoKeyStore(
+                targetKeyStore = keyStore,
+                existingTargetKeyStore = existingKeyStore,
+                httpsOrigins = distinctHttpsOrigins
+            ) { host, port ->
+                fetchServerCertificates(sslContext, host, port)
+            }
+
+            if (targetExisted && distinctHttpsOrigins.isNotEmpty() && !importedLiveAny) {
+                // Offline or handshake failed for ALL endpoints during manual refresh -> keep existing cacerts untouched
                 return targetCacerts to false
             }
 
-            if (importedAny) {
+            if (importedLiveAny || existingKeyStore != null) {
                 Files.newOutputStream(tempFile).use { out ->
                     keyStore.store(out, passwordChars)
                 }
@@ -100,6 +107,65 @@ object YmsTrustStoreUtil {
         } finally {
             Files.deleteIfExists(tempFile)
         }
+    }
+
+    /**
+     * Imports live server certificates for each configured HTTPS origin into [targetKeyStore].
+     * If a configured endpoint fails handshake during a refresh while [existingTargetKeyStore] already holds
+     * previously trusted `yonbip-<host>-<port>-*` certificates for that endpoint (or user-imported custom aliases),
+     * preserves those existing entries so a partial refresh never drops another endpoint's private certificate.
+     *
+     * @return `true` if at least one live server certificate was fetched and imported.
+     */
+    @JvmStatic
+    fun mergeRefreshedCertificatesIntoKeyStore(
+        targetKeyStore: KeyStore,
+        existingTargetKeyStore: KeyStore?,
+        httpsOrigins: List<String>,
+        certFetcher: (host: String, port: Int) -> List<X509Certificate>
+    ): Boolean {
+        var importedLiveAny = false
+        for (origin in httpsOrigins) {
+            val uri = runCatching { URI.create(origin.trim()) }.getOrNull() ?: continue
+            val host = uri.host?.takeIf { it.isNotBlank() } ?: continue
+            val port = if (uri.port > 0) uri.port else 443
+            val aliasPrefix = "yonbip-$host-$port-"
+            val certs = certFetcher(host, port)
+            if (certs.isNotEmpty()) {
+                certs.forEachIndexed { idx, cert ->
+                    targetKeyStore.setCertificateEntry("$aliasPrefix$idx", cert)
+                    importedLiveAny = true
+                }
+            } else if (existingTargetKeyStore != null) {
+                val aliases = existingTargetKeyStore.aliases()
+                while (aliases.hasMoreElements()) {
+                    val alias = aliases.nextElement()
+                    if (alias.startsWith(aliasPrefix, ignoreCase = true) && existingTargetKeyStore.isCertificateEntry(alias)) {
+                        val prevCert = existingTargetKeyStore.getCertificate(alias)
+                        if (prevCert != null) {
+                            targetKeyStore.setCertificateEntry(alias, prevCert)
+                        }
+                    }
+                }
+            }
+        }
+        // Also preserve any non-yonbip custom certificates manually added by the user to <ymsHome>/cacerts
+        if (existingTargetKeyStore != null) {
+            val aliases = existingTargetKeyStore.aliases()
+            while (aliases.hasMoreElements()) {
+                val alias = aliases.nextElement()
+                if (!alias.startsWith("yonbip-", ignoreCase = true) &&
+                    !targetKeyStore.containsAlias(alias) &&
+                    existingTargetKeyStore.isCertificateEntry(alias)
+                ) {
+                    val customCert = existingTargetKeyStore.getCertificate(alias)
+                    if (customCert != null) {
+                        targetKeyStore.setCertificateEntry(alias, customCert)
+                    }
+                }
+            }
+        }
+        return importedLiveAny
     }
 
     private fun fetchServerCertificates(

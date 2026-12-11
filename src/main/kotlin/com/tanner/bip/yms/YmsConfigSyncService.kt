@@ -67,21 +67,26 @@ object YmsConfigSyncService {
         val bindIp = BipNetworkUtil.resolveLocalBindIpv4(state.serverBindAddress, state.serverBindAddressPattern)
         val port = state.serverPort
 
-        // 1. Pull & patch ip_node_mapping.json (persisting a clean remote baseline snapshot so offline runs
-        //    never retain stale local routes from previously checked modules that have since been unchecked!)
+        // 1. Pull & patch ip_node_mapping.json (persisting a scope-bound remote baseline snapshot so offline runs
+        //    never retain stale local routes or cross-environment routes!)
         val mappingFile = configDir.resolve(IP_NODE_MAPPING_FILE)
-        val remoteSnapshotFile = configDir.resolve(REMOTE_IP_NODE_MAPPING_SNAPSHOT_FILE)
         val baseMappingObj: JsonObject = try {
             val mappingUrl = BipEndpointResolver.buildIpNodeMappingUrl(ymsCloudOrigin, envCode)
             val rawMapping = BipHttpClient.getWithAkSk(project, mappingUrl)
             val cleanRemote = extractIpNodeMappingData(rawMapping)
-            Files.writeString(remoteSnapshotFile, PRETTY_GSON.toJson(cleanRemote), StandardCharsets.UTF_8)
+            writeRemoteIpNodeMappingSnapshot(configDir, ymsCloudOrigin, envCode, cleanRemote)
             cleanRemote
         } catch (e: Exception) {
-            val cachedBaseline = resolveOfflineBaseIpNodeMapping(configDir, bindIp, port)
+            val cachedBaseline = resolveOfflineBaseIpNodeMapping(
+                configDir = configDir,
+                localBindIp = bindIp,
+                localPort = port,
+                expectedOrigin = ymsCloudOrigin,
+                expectedEnvCode = envCode
+            )
             if (cachedBaseline != null) {
                 fallbackUsed = true
-                warnings.add("拉取远端 ip_node_mapping.json 失败 (${e.message})，已基于缓存基准更新当前勾选的本机路由")
+                warnings.add("拉取远端 ip_node_mapping.json 失败 (${e.message})，已基于同环境缓存基准更新当前勾选的本机路由")
                 cachedBaseline
             } else {
                 throw BusinessException("拉取 ip_node_mapping.json 失败: ${e.message}")
@@ -152,24 +157,77 @@ object YmsConfigSyncService {
         )
     }
 
+    private const val SNAPSHOT_SCOPE_KEY = "__yon_devtools_scope__"
+    private const val SNAPSHOT_DATA_KEY = "data"
+
     @JvmStatic
+    fun computeIpNodeMappingScope(origin: String?, envCode: String?): String {
+        val normOrigin = BipEndpointResolver.normalizeOrigin(origin.orEmpty()).lowercase()
+        val normEnv = envCode?.trim().orEmpty().ifEmpty { "dev" }
+        return "$normOrigin|$normEnv"
+    }
+
+    @JvmStatic
+    fun writeRemoteIpNodeMappingSnapshot(
+        configDir: Path,
+        origin: String,
+        envCode: String,
+        cleanRemoteData: JsonObject
+    ) {
+        Files.createDirectories(configDir)
+        val envelope = JsonObject().apply {
+            addProperty(SNAPSHOT_SCOPE_KEY, computeIpNodeMappingScope(origin, envCode))
+            add(SNAPSHOT_DATA_KEY, cleanRemoteData.deepCopy())
+        }
+        Files.writeString(
+            configDir.resolve(REMOTE_IP_NODE_MAPPING_SNAPSHOT_FILE),
+            PRETTY_GSON.toJson(envelope),
+            StandardCharsets.UTF_8
+        )
+    }
+
+    @JvmStatic
+    @JvmOverloads
     fun resolveOfflineBaseIpNodeMapping(
         configDir: Path,
         localBindIp: String? = null,
-        localPort: Int? = null
+        localPort: Int? = null,
+        expectedOrigin: String? = null,
+        expectedEnvCode: String? = null
     ): JsonObject? {
+        val hasExpectedScope = !expectedOrigin.isNullOrBlank()
+        val expectedScope = if (hasExpectedScope) computeIpNodeMappingScope(expectedOrigin, expectedEnvCode) else null
         val remoteSnapshot = configDir.resolve(REMOTE_IP_NODE_MAPPING_SNAPSHOT_FILE)
         if (remoteSnapshot.isRegularFile()) {
-            return runCatching {
+            val parsedSnapshot = runCatching {
                 JsonParser.parseString(Files.readString(remoteSnapshot, StandardCharsets.UTF_8)).asJsonObject
-            }.getOrDefault(JsonObject())
+            }.getOrNull()
+            if (parsedSnapshot != null) {
+                if (parsedSnapshot.has(SNAPSHOT_SCOPE_KEY)) {
+                    val recordedScope = runCatching { parsedSnapshot.get(SNAPSHOT_SCOPE_KEY)?.asString }.getOrNull().orEmpty()
+                    val dataObj = runCatching { parsedSnapshot.getAsJsonObject(SNAPSHOT_DATA_KEY) }.getOrNull()
+                    if (expectedScope != null && recordedScope != expectedScope) {
+                        // Environment or platform origin changed -> refuse to reuse another environment's routing table!
+                        return null
+                    }
+                    if (dataObj != null) {
+                        return dataObj.deepCopy()
+                    }
+                } else if (!hasExpectedScope) {
+                    // Legacy unscoped snapshot object (accepted only when caller did not enforce an environment scope)
+                    return parsedSnapshot.deepCopy()
+                } else {
+                    return null
+                }
+            }
+            // If snapshot JSON is corrupt on disk, fall through to ip_node_mapping.json rather than returning an empty {}!
         }
         val mappingFile = configDir.resolve(IP_NODE_MAPPING_FILE)
         if (!mappingFile.isRegularFile()) return null
         val loaded = runCatching {
             JsonParser.parseString(Files.readString(mappingFile, StandardCharsets.UTF_8)).asJsonObject
-        }.getOrNull() ?: return JsonObject()
-        // Legacy fallback when .ip_node_mapping.remote.json did not exist yet: strip stale entries pointing to localBindIp:localPort
+        }.getOrNull() ?: return null
+        // Legacy fallback when .ip_node_mapping.remote.json did not exist or was unreadable: strip stale entries pointing to localBindIp:localPort
         val localEndpoint = if (!localBindIp.isNullOrBlank() && localPort != null) "${localBindIp.trim()}:$localPort" else null
         if (localEndpoint != null) {
             val toRemove = loaded.entrySet()

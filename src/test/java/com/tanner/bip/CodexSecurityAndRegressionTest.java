@@ -353,6 +353,31 @@ public class CodexSecurityAndRegressionTest {
         assertFalse(Files.exists(validYmsHome.resolve("modules")));
         assertFalse(Files.exists(validYmsHome.resolve("workarea")));
         assertTrue("Unrelated non-YMS file must survive scoped YMS cleanup", Files.isRegularFile(unrelatedUserFile));
+
+        // 3. Other deployment directory having generic `config/module_config.json`, `bin/`, and `lib/` MUST be rejected!
+        Path genericDeployDir = tempFolder.newFolder("generic-java-service").toPath();
+        Files.writeString(Files.createDirectories(genericDeployDir.resolve("config")).resolve("module_config.json"), "{}", StandardCharsets.UTF_8);
+        Path binScript = Files.writeString(Files.createDirectories(genericDeployDir.resolve("bin")).resolve("start.sh"), "#!/bin/sh", StandardCharsets.UTF_8);
+        Path libJar = Files.writeString(Files.createDirectories(genericDeployDir.resolve("lib")).resolve("service.jar"), "jar", StandardCharsets.UTF_8);
+        try {
+            YmsHomeDeployService.INSTANCE.cleanYmsHomeDirectory(genericDeployDir, projectRoot, tempFolder.getRoot().toPath().getParent());
+            fail("Generic deployment directory with only config/module_config.json must not pass YMS Home check");
+        } catch (BusinessException expected) {
+            assertTrue("bin/start.sh must survive!", Files.isRegularFile(binScript));
+            assertTrue("lib/service.jar must survive!", Files.isRegularFile(libJar));
+        }
+
+        // 4. Even inside a confirmed YMS Home, non-YMS folders like `bin/`, `lib/`, and non-YMS `config/custom.yml` are preserved!
+        Path mixedYmsDir = tempFolder.newFolder("mixed-yms-dir").toPath();
+        Files.writeString(mixedYmsDir.resolve("yms.jar"), "bootstrap", StandardCharsets.UTF_8);
+        Files.writeString(Files.createDirectories(mixedYmsDir.resolve("config")).resolve("yonbip_config.json"), "{}", StandardCharsets.UTF_8);
+        Path customYml = Files.writeString(mixedYmsDir.resolve("config/custom-app.yml"), "env: local", StandardCharsets.UTF_8);
+        Path customBin = Files.writeString(Files.createDirectories(mixedYmsDir.resolve("bin")).resolve("helper.sh"), "echo ok", StandardCharsets.UTF_8);
+        YmsHomeDeployService.INSTANCE.cleanYmsHomeDirectory(mixedYmsDir, projectRoot, tempFolder.getRoot().toPath().getParent());
+        assertFalse(Files.exists(mixedYmsDir.resolve("yms.jar")));
+        assertFalse(Files.exists(mixedYmsDir.resolve("config/yonbip_config.json")));
+        assertTrue("Non-YMS config/custom-app.yml must survive", Files.isRegularFile(customYml));
+        assertTrue("bin/helper.sh must never be deleted by YMS cleanup", Files.isRegularFile(customBin));
     }
 
     private static void writeLangJar(Path jarFile, String entryName, String content) throws Exception {

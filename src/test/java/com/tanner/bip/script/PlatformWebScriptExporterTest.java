@@ -86,4 +86,45 @@ public class PlatformWebScriptExporterTest {
         assertTrue(third.startsWith("fi_voucher_") && third.endsWith(".xml"));
         assertEquals(3, used.size());
     }
+
+    @Test
+    public void preventsCrossBatchMetadataFileOverwriteWhileAllowingSameUriReExportUpdate() throws Exception {
+        java.nio.file.Path metaDir = java.nio.file.Files.createTempDirectory("yon-meta-cross-batch");
+        try {
+            // Batch 1 downloads "fi/voucher"
+            java.util.Map<String, String> indexBatch1 = PlatformWebScriptExporter.loadMetadataFileOwnerIndex(metaDir);
+            String batch1Name = PlatformWebScriptExporter.allocateUniqueMetadataFileName(
+                    "fi/voucher", "xml", new java.util.HashSet<>(), metaDir, indexBatch1
+            );
+            assertEquals("fi_voucher.xml", batch1Name);
+            java.nio.file.Files.writeString(metaDir.resolve(batch1Name), "<v1-slash/>", StandardCharsets.UTF_8);
+            PlatformWebScriptExporter.saveMetadataFileOwnerIndex(metaDir, indexBatch1);
+
+            // Batch 2 (brand-new used set!) downloads colliding "fi:voucher" -> MUST NOT overwrite fi_voucher.xml!
+            java.util.Map<String, String> indexBatch2 = PlatformWebScriptExporter.loadMetadataFileOwnerIndex(metaDir);
+            String batch2Name = PlatformWebScriptExporter.allocateUniqueMetadataFileName(
+                    "fi:voucher", "xml", new java.util.HashSet<>(), metaDir, indexBatch2
+            );
+            org.junit.Assert.assertNotEquals("Cross-batch colliding URI must not overwrite Batch 1 file", batch1Name, batch2Name);
+            java.nio.file.Files.writeString(metaDir.resolve(batch2Name), "<v1-colon/>", StandardCharsets.UTF_8);
+            PlatformWebScriptExporter.saveMetadataFileOwnerIndex(metaDir, indexBatch2);
+            assertEquals("<v1-slash/>", java.nio.file.Files.readString(metaDir.resolve(batch1Name), StandardCharsets.UTF_8));
+
+            // Batch 3 re-downloads the SAME "fi/voucher" -> reuses fi_voucher.xml to update it in place!
+            java.util.Map<String, String> indexBatch3 = PlatformWebScriptExporter.loadMetadataFileOwnerIndex(metaDir);
+            String batch3Name = PlatformWebScriptExporter.allocateUniqueMetadataFileName(
+                    "fi/voucher", "xml", new java.util.HashSet<>(), metaDir, indexBatch3
+            );
+            assertEquals("Same component URI re-exported in later batch updates its own file", "fi_voucher.xml", batch3Name);
+        } finally {
+            try (var walk = java.nio.file.Files.walk(metaDir)) {
+                walk.sorted(java.util.Comparator.reverseOrder()).forEach(p -> {
+                    try {
+                        java.nio.file.Files.deleteIfExists(p);
+                    } catch (Exception ignored) {
+                    }
+                });
+            }
+        }
+    }
 }

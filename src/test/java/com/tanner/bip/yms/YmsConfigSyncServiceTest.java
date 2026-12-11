@@ -215,5 +215,102 @@ public class YmsConfigSyncServiceTest {
                 "192.168.3.8:62871",
                 reapplied.getAsJsonObject("mod-currently-checked").getAsJsonArray("ip_nodes").get(0).getAsString()
         );
+
+        // 3. Scope-bound remote snapshot rejects cross-environment reuse when origin or envCode changes,
+        //    and corrupted snapshot JSON never returns an empty {} that wipes valid ip_node_mapping.json!
+        Path scopedDir = Files.createDirectories(temp.newFolder("yms-scoped-cfg").toPath());
+        JsonObject envAData = JsonParser.parseString("{\"iuap-auth\":{\"context\":\"/iuap-auth\",\"ip_nodes\":[\"10.1.0.1:30080\"]}}").getAsJsonObject();
+        YmsConfigSyncService.writeRemoteIpNodeMappingSnapshot(scopedDir, "https://env-a.yonyoucloud.com", "dev", envAData);
+
+        Assert.assertNotNull(YmsConfigSyncService.resolveOfflineBaseIpNodeMapping(
+                scopedDir, "192.168.3.8", 62871, "https://env-a.yonyoucloud.com/", "dev"
+        ));
+        Assert.assertNull(
+                "Switching platform origin must not reuse old environment snapshot!",
+                YmsConfigSyncService.resolveOfflineBaseIpNodeMapping(
+                        scopedDir, "192.168.3.8", 62871, "https://env-b.yonyoucloud.com", "dev"
+                )
+        );
+        Assert.assertNull(
+                "Switching envCode must not reuse old environment snapshot!",
+                YmsConfigSyncService.resolveOfflineBaseIpNodeMapping(
+                        scopedDir, "192.168.3.8", 62871, "https://env-a.yonyoucloud.com", "prod"
+                )
+        );
+
+        // Corrupt snapshot file on disk falls back to valid ip_node_mapping.json instead of returning empty {}
+        Files.writeString(scopedDir.resolve(".ip_node_mapping.remote.json"), "{corrupted-json", StandardCharsets.UTF_8);
+        Files.writeString(
+                scopedDir.resolve("ip_node_mapping.json"),
+                "{\"valid-route\":{\"context\":\"/valid\",\"ip_nodes\":[\"10.2.0.5:30080\"]}}",
+                StandardCharsets.UTF_8
+        );
+        JsonObject recovered = YmsConfigSyncService.resolveOfflineBaseIpNodeMapping(
+                scopedDir, "192.168.3.8", 62871, "https://env-a.yonyoucloud.com", "dev"
+        );
+        Assert.assertNotNull(recovered);
+        Assert.assertTrue("Valid ip_node_mapping.json must not be shadowed by empty {} from corrupt snapshot",
+                recovered.has("valid-route"));
+
+        // If BOTH snapshot and ip_node_mapping.json are corrupt, return null rather than {}
+        Files.writeString(scopedDir.resolve("ip_node_mapping.json"), "{also-corrupted", StandardCharsets.UTF_8);
+        Assert.assertNull(YmsConfigSyncService.resolveOfflineBaseIpNodeMapping(
+                scopedDir, "192.168.3.8", 62871, "https://env-a.yonyoucloud.com", "dev"
+        ));
+    }
+
+    @Test
+    public void preservesExistingEndpointAndCustomCertificatesOnPartialTrustStoreRefresh() throws Exception {
+        Path jdkCacerts = Path.of(System.getProperty("java.home"), "lib/security/cacerts");
+        java.security.KeyStore jdkKs = java.security.KeyStore.getInstance(java.security.KeyStore.getDefaultType());
+        try (var in = Files.newInputStream(jdkCacerts)) {
+            jdkKs.load(in, "changeit".toCharArray());
+        }
+        java.util.List<java.security.cert.X509Certificate> sampleCerts = new java.util.ArrayList<>();
+        var aliases = jdkKs.aliases();
+        while (aliases.hasMoreElements() && sampleCerts.size() < 4) {
+            String alias = aliases.nextElement();
+            var cert = jdkKs.getCertificate(alias);
+            if (cert instanceof java.security.cert.X509Certificate x509) {
+                sampleCerts.add(x509);
+            }
+        }
+        Assert.assertTrue("Need sample X509 certificates from JDK cacerts", sampleCerts.size() >= 4);
+
+        java.security.KeyStore existingTarget = java.security.KeyStore.getInstance(java.security.KeyStore.getDefaultType());
+        existingTarget.load(null, "changeit".toCharArray());
+        existingTarget.setCertificateEntry("yonbip-workbench.internal-8443-0", sampleCerts.get(0));
+        existingTarget.setCertificateEntry("yonbip-ymscloud.internal-9443-0", sampleCerts.get(1));
+        existingTarget.setCertificateEntry("custom-enterprise-root-ca", sampleCerts.get(2));
+
+        java.security.KeyStore refreshedTarget = java.security.KeyStore.getInstance(java.security.KeyStore.getDefaultType());
+        refreshedTarget.load(null, "changeit".toCharArray());
+
+        // Simulate partial refresh: workbench.internal succeeds with a rotated cert (sampleCerts[3]),
+        // while ymscloud.internal fails handshake (returns empty list)
+        boolean importedLive = YmsTrustStoreUtil.mergeRefreshedCertificatesIntoKeyStore(
+                refreshedTarget,
+                existingTarget,
+                java.util.List.of("https://workbench.internal:8443", "https://ymscloud.internal:9443"),
+                (host, port) -> "workbench.internal".equals(host)
+                        ? java.util.List.of(sampleCerts.get(3))
+                        : java.util.List.of()
+        );
+        Assert.assertTrue(importedLive);
+        Assert.assertEquals(
+                "Reachable endpoint gets its newly rotated certificate",
+                sampleCerts.get(3),
+                refreshedTarget.getCertificate("yonbip-workbench.internal-8443-0")
+        );
+        Assert.assertEquals(
+                "Unreachable endpoint retains its previously trusted private certificate!",
+                sampleCerts.get(1),
+                refreshedTarget.getCertificate("yonbip-ymscloud.internal-9443-0")
+        );
+        Assert.assertEquals(
+                "Manually imported custom enterprise CA in ymsHome/cacerts is preserved",
+                sampleCerts.get(2),
+                refreshedTarget.getCertificate("custom-enterprise-root-ca")
+        );
     }
 }
