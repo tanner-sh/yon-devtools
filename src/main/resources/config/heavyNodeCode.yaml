@@ -29,16 +29,16 @@
 - tableName: pub_vochange_s_upgrade
   sql: select * from pub_vochange_s_upgrade where pk_vochange in ( select pk_vochange from pub_vochange where src_billtype in ( select pk_billtypecode from bd_billtype where  nodecode in (?)))
 - tableName: pub_vochange
-  sql: select * from pub_vochange where dest_billtype in ( select pk_billtypecode from bd_billtype where  nodecode in (?))
+  sql: select * from pub_vochange where src_billtype in ( select pk_billtypecode from bd_billtype where  nodecode in (?))
 #单据vo交换，作为目的单据
 - tableName: pub_vochange_b
   sql: select * from pub_vochange_b where pk_vochange in ( select pk_vochange from pub_vochange where dest_billtype in ( select pk_billtypecode from bd_billtype where  nodecode in (?)))
 - tableName: pub_vochange_b_upgrade
-  sql: select * from pub_vochange_b_upgrade where pk_vochange in ( select pk_vochange from pub_vochange where src_billtype in ( select pk_billtypecode from bd_billtype where  nodecode in (?)))
+  sql: select * from pub_vochange_b_upgrade where pk_vochange in ( select pk_vochange from pub_vochange where dest_billtype in ( select pk_billtypecode from bd_billtype where  nodecode in (?)))
 - tableName: pub_vochange_s
-  sql: select * from pub_vochange_s where pk_vochange in ( select pk_vochange from pub_vochange where src_billtype in ( select pk_billtypecode from bd_billtype where  nodecode in (?)))
+  sql: select * from pub_vochange_s where pk_vochange in ( select pk_vochange from pub_vochange where dest_billtype in ( select pk_billtypecode from bd_billtype where  nodecode in (?)))
 - tableName: pub_vochange_s_upgrade
-  sql: select * from pub_vochange_s_upgrade where pk_vochange in ( select pk_vochange from pub_vochange where src_billtype in ( select pk_billtypecode from bd_billtype where  nodecode in (?)))
+  sql: select * from pub_vochange_s_upgrade where pk_vochange in ( select pk_vochange from pub_vochange where dest_billtype in ( select pk_billtypecode from bd_billtype where  nodecode in (?)))
 - tableName: pub_vochange
   sql: select * from pub_vochange where dest_billtype in ( select pk_billtypecode from bd_billtype where  nodecode in (?))
 #系统模版分配基准表
@@ -49,17 +49,17 @@
   sql: select * from pub_systemplate where funnode in (?)
 #单据模板
 - tableName: pub_billtemplet_b
-  sql: select * from pub_billtemplet_b where pk_billtemplet in (SELECT DISTINCT pk_billtemplet FROM (SELECT templateid pk_billtemplet FROM pub_systemplate  WHERE funnode IN (?) AND (dr = 0 OR dr IS NULL) AND tempstyle = 0) UNION ALL (SELECT pk_billtemplet FROM   pub_billtemplet where (nodecode = ? OR pk_billtypecode = ?) and (dr=0 or dr is null)))
+  sql: select * from pub_billtemplet_b where pk_billtemplet in (SELECT DISTINCT pk_billtemplet FROM (SELECT templateid pk_billtemplet FROM pub_systemplate WHERE funnode IN (?) AND (dr = 0 OR dr IS NULL) AND tempstyle = 0 UNION ALL SELECT pk_billtemplet FROM pub_billtemplet WHERE (nodecode = ? OR pk_billtypecode = ?) AND (dr = 0 OR dr IS NULL)) t_tpl)
 - tableName: pub_billtemplet_t
-  sql: select * from pub_billtemplet_t where pk_billtemplet in (SELECT DISTINCT pk_billtemplet FROM (SELECT templateid pk_billtemplet FROM pub_systemplate  WHERE funnode IN (?) AND (dr = 0 OR dr IS NULL) AND tempstyle = 0) UNION ALL (SELECT pk_billtemplet FROM   pub_billtemplet where (nodecode = ? OR pk_billtypecode = ?) and (dr=0 or dr is null)))
+  sql: select * from pub_billtemplet_t where pk_billtemplet in (SELECT DISTINCT pk_billtemplet FROM (SELECT templateid pk_billtemplet FROM pub_systemplate WHERE funnode IN (?) AND (dr = 0 OR dr IS NULL) AND tempstyle = 0 UNION ALL SELECT pk_billtemplet FROM pub_billtemplet WHERE (nodecode = ? OR pk_billtypecode = ?) AND (dr = 0 OR dr IS NULL)) t_tpl)
 - tableName: pub_billtemplet
-  sql: select * from pub_billtemplet where pk_billtemplet in  (SELECT DISTINCT pk_billtemplet FROM (SELECT templateid pk_billtemplet FROM pub_systemplate  WHERE funnode IN (?) AND (dr = 0 OR dr IS NULL) AND tempstyle = 0) UNION ALL (SELECT pk_billtemplet FROM   pub_billtemplet where (nodecode = ? OR pk_billtypecode = ?) and (dr=0 or dr is null)))
+  sql: select * from pub_billtemplet where pk_billtemplet in (SELECT DISTINCT pk_billtemplet FROM (SELECT templateid pk_billtemplet FROM pub_systemplate WHERE funnode IN (?) AND (dr = 0 OR dr IS NULL) AND tempstyle = 0 UNION ALL SELECT pk_billtemplet FROM pub_billtemplet WHERE (nodecode = ? OR pk_billtypecode = ?) AND (dr = 0 OR dr IS NULL)) t_tpl)
 #查询条件
 - tableName: pub_query_condition
-  sql: select * from pub_query_condition where pk_templet in (SELECT DISTINCT ID FROM ((SELECT templateid id FROM pub_systemplate  WHERE funnode IN (?) AND (dr = 0 OR dr IS NULL) AND tempstyle = 1)  UNION ALL (select id from pub_query_templet where node_code in (?) AND (dr = 0 OR dr IS NULL))))
+  sql: select * from pub_query_condition where pk_templet in (SELECT DISTINCT id FROM (SELECT templateid id FROM pub_systemplate WHERE funnode IN (?) AND (dr = 0 OR dr IS NULL) AND tempstyle = 1 UNION ALL SELECT id FROM pub_query_templet WHERE node_code IN (?) AND (dr = 0 OR dr IS NULL)) t_tpl)
 #查询模版
 - tableName: pub_query_templet
-  sql: select * from pub_query_templet where id in (SELECT DISTINCT ID FROM ((SELECT templateid id FROM pub_systemplate  WHERE funnode IN (?) AND (dr = 0 OR dr IS NULL) AND tempstyle = 1)  UNION ALL (select id from pub_query_templet where node_code in (?) AND (dr = 0 OR dr IS NULL))))
+  sql: select * from pub_query_templet where id in (SELECT DISTINCT id FROM (SELECT templateid id FROM pub_systemplate WHERE funnode IN (?) AND (dr = 0 OR dr IS NULL) AND tempstyle = 1 UNION ALL SELECT id FROM pub_query_templet WHERE node_code IN (?) AND (dr = 0 OR dr IS NULL)) t_tpl)
 #打印模板
 - tableName: pub_print_cell
   sql: select * from pub_print_cell where ctemplateid in (select ctemplateid from pub_print_template where vnodecode in (?))

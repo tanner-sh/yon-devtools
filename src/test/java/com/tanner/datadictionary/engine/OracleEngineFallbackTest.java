@@ -115,6 +115,68 @@ public class OracleEngineFallbackTest {
         assertEquals("二开扩展备注", cols.get(1).getComment());
     }
 
+    @Test
+    public void formatsOracleColumnLengthPrecisionScaleAndCharSemantics() throws Exception {
+        assertEquals("VARCHAR2(100 CHAR)", OracleEngine.formatOracleColumnType("VARCHAR2", 400, null, null, 100, "C"));
+        assertEquals("VARCHAR2(50)", OracleEngine.formatOracleColumnType("VARCHAR2", 50, null, null, 50, "B"));
+        assertEquals("CHAR(20)", OracleEngine.formatOracleColumnType("CHAR", 20, null, null, 20, "B"));
+        assertEquals("NVARCHAR2(60)", OracleEngine.formatOracleColumnType("NVARCHAR2", 120, null, null, 60, "C"));
+        assertEquals("NUMBER(18,2)", OracleEngine.formatOracleColumnType("NUMBER", 22, 18, 2, 0, null));
+        assertEquals("NUMBER(10)", OracleEngine.formatOracleColumnType("NUMBER", 22, 10, 0, 0, null));
+        assertEquals("NUMBER(*,0)", OracleEngine.formatOracleColumnType("NUMBER", 22, null, 0, 0, null));
+        assertEquals("NUMBER", OracleEngine.formatOracleColumnType("NUMBER", 22, null, null, 0, null));
+        assertEquals("RAW(16)", OracleEngine.formatOracleColumnType("RAW", 16, null, null, 0, null));
+        assertEquals("FLOAT(63)", OracleEngine.formatOracleColumnType("FLOAT", 22, 63, null, 0, null));
+        assertEquals("TIMESTAMP(6)", OracleEngine.formatOracleColumnType("TIMESTAMP(6)", 11, null, 6, 0, null));
+        assertEquals("DATE", OracleEngine.formatOracleColumnType("DATE", 7, null, null, 0, null));
+
+        OracleEngine engine = new OracleEngine();
+        Connection conn = (Connection) Proxy.newProxyInstance(
+                getClass().getClassLoader(),
+                new Class[]{Connection.class},
+                (proxy, method, args) -> {
+                    if ("prepareStatement".equals(method.getName())) {
+                        String sql = ((String) args[0]).toUpperCase();
+                        return (PreparedStatement) Proxy.newProxyInstance(
+                                getClass().getClassLoader(),
+                                new Class[]{PreparedStatement.class},
+                                (ps, psMethod, psArgs) -> {
+                                    if ("executeQuery".equals(psMethod.getName())) {
+                                        if (sql.contains("USER_TAB_COLUMNS")) {
+                                            return resultSet(List.of(
+                                                    row("COLUMN_NAME", "AMOUNT",
+                                                            "COLUMN_ID", BigDecimal.ONE,
+                                                            "DATA_TYPE", "NUMBER",
+                                                            "DATA_LENGTH", BigDecimal.valueOf(22),
+                                                            "DATA_PRECISION", BigDecimal.valueOf(28),
+                                                            "DATA_SCALE", BigDecimal.valueOf(8),
+                                                            "CHAR_LENGTH", BigDecimal.ZERO,
+                                                            "CHAR_USED", null,
+                                                            "NULLABLE", "Y",
+                                                            "DATA_DEFAULT", null),
+                                                    row("COLUMN_NAME", "TITLE",
+                                                            "COLUMN_ID", BigDecimal.TWO,
+                                                            "DATA_TYPE", "VARCHAR2",
+                                                            "DATA_LENGTH", BigDecimal.valueOf(400),
+                                                            "DATA_PRECISION", null,
+                                                            "DATA_SCALE", null,
+                                                            "CHAR_LENGTH", BigDecimal.valueOf(100),
+                                                            "CHAR_USED", "C",
+                                                            "NULLABLE", "N",
+                                                            "DATA_DEFAULT", null)));
+                                        }
+                                        return resultSet(List.of());
+                                    }
+                                    return defaultValue(psMethod.getReturnType());
+                                });
+                    }
+                    return defaultValue(method.getReturnType());
+                });
+        List<ColumnInfo> cols = engine.getAllColumnInfo(conn, "FI_DEMO", false);
+        assertEquals("NUMBER(28,8)", cols.get(0).getType());
+        assertEquals("VARCHAR2(100 CHAR)", cols.get(1).getType());
+    }
+
     private Connection connectionWithoutMetadataTables() {
         return (Connection) Proxy.newProxyInstance(getClass().getClassLoader(),
                 new Class[]{Connection.class}, (proxy, method, args) -> {

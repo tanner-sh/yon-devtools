@@ -197,6 +197,9 @@ class ExportPatcherUtil @Throws(BusinessException::class) constructor(
                 val fromFile = File(fileUrl)
                 val fileName = fromFile.name
                 val isExplicitFile = fromFile.toPath().toAbsolutePath().normalize() in explicitlySelectedPaths
+                if (checkOrSkipTestContent(module, fromFile, isExplicitFile)) {
+                    continue
+                }
                 if (fileName.endsWith(TYPE_JAVA)) {//导出java文件
                     if (outPath == null) {
                         throw BusinessException("please set output folder or rebuild module ! module:$moduleName")
@@ -217,7 +220,6 @@ class ExportPatcherUtil @Throws(BusinessException::class) constructor(
                 } else if (fileName.endsWith(TYPE_BMF) || fileName.endsWith(TYPE_BPF)) {//导出元数据文件
                     exportMetaFile(module, moduleName, ncModuleName, fromFile)
                 } else if (fileName.endsWith(TYPE_PROPERTIES)) {//导出多语文件
-                    if (checkOrSkipTestContent(module, fromFile, isExplicitFile)) continue
                     exportProperties(module, moduleName, fromFile)
                 } else if (fileName.endsWith(TYPE_OPENAPI_MD)) {
                     exportOpenApiMD(module, moduleName, fromFile)

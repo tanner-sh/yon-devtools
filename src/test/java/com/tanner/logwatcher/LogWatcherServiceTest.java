@@ -171,4 +171,43 @@ public class LogWatcherServiceTest {
             watcher.dispose();
         }
     }
+
+    @Test
+    public void capsOversizedSingleLineWithoutNewlineAndResumesOnNextLine() throws Exception {
+        Path logsDir = temporaryFolder.newFolder("huge-line-logs").toPath();
+        Path logFile = logsDir.resolve("yms.log");
+        Files.writeString(logFile, "", StandardCharsets.UTF_8);
+
+        LogWatcherService watcher = new LogWatcherService();
+        try {
+            watcher.setPaused(true);
+            watcher.restartWatching(logsDir, LogWatcherService.YMS_LOG_CHARSET, LogWatcherService.YMS_LOG_FILE_FILTER);
+            awaitWatchCount(watcher, 1);
+            watcher.setPaused(false);
+            watcher.drainBufferedBatch(50);
+            watcher.setPaused(true);
+
+            // Write a 600 KB single line with NO newline followed by a newline and a normal recovery line
+            int hugeBytes = LogWatcherService.MAX_SINGLE_LINE_BYTES * 2 + 40_000;
+            String hugeLineAndNext = "HUGE_START_" + "A".repeat(hugeBytes) + "\nNORMAL_AFTER_HUGE\n";
+            Files.writeString(logFile, hugeLineAndNext, StandardCharsets.UTF_8);
+
+            watcher.pollSingleFileForTest(logFile, StandardCharsets.UTF_8);
+            watcher.setPaused(false);
+            String drained = watcher.drainBufferedBatch(50);
+
+            org.junit.Assert.assertTrue(drained.contains("HUGE_START_"));
+            org.junit.Assert.assertTrue(drained.contains("[单行超长已截断]"));
+            org.junit.Assert.assertTrue(
+                    "Subsequent line after newline must be parsed cleanly",
+                    drained.contains("NORMAL_AFTER_HUGE")
+            );
+            org.junit.Assert.assertTrue(
+                    "Truncated output must stay bounded well below raw oversized line",
+                    drained.length() < LogWatcherService.MAX_SINGLE_LINE_BYTES + 1024
+            );
+        } finally {
+            watcher.dispose();
+        }
+    }
 }

@@ -330,6 +330,73 @@ public class ExportPatcherUtilTest extends HeavyPlatformTestCase {
                     () -> conflictExporter.exportPatcher(new EmptyProgressIndicator())
             );
             assertTrue(conflictErr.getMessage().contains("冲突"));
+
+            // 3. .upm / .rest / .bmf / .bpf / OpenAPI .md inside test resource roots MUST ALSO be excluded from patches!
+            Path prodUpm = modDir.resolve("src/main/resources/META-INF/prod_service.upm");
+            Path testUpm = modDir.resolve("src/test/resources/META-INF/test_only_mock.upm");
+            Path testBmf = modDir.resolve("src/test/resources/METADATA/test_only_entity.bmf");
+            Path testRest = modDir.resolve("src/test/resources/META-INF/test_only.rest");
+            Files.createDirectories(prodUpm.getParent());
+            Files.createDirectories(testUpm.getParent());
+            Files.createDirectories(testBmf.getParent());
+            Files.writeString(prodUpm, "<module/>", StandardCharsets.UTF_8);
+            Files.writeString(testUpm, "<module/>", StandardCharsets.UTF_8);
+            Files.writeString(testBmf, "<component/>", StandardCharsets.UTF_8);
+            Files.writeString(testRest, "<rest/>", StandardCharsets.UTF_8);
+            modRootVf.refresh(false, true);
+
+            ExportPatcherUtil nonJavaTestFilterExporter = new ExportPatcherUtil(
+                    getProject(),
+                    new VirtualFile[]{srcDirVf},
+                    output.toString(),
+                    "notestupm",
+                    false,
+                    "nccloud",
+                    false,
+                    "proj",
+                    false,
+                    false,
+                    false,
+                    "",
+                    "",
+                    "dev",
+                    "ncc2105"
+            );
+            nonJavaTestFilterExporter.exportPatcher(new EmptyProgressIndicator());
+            try (ZipFile zf = new ZipFile(nonJavaTestFilterExporter.getZipPath().toFile())) {
+                assertNotNull(zf.getEntry("replacement/modules/demo/META-INF/prod_service.upm"));
+                org.junit.Assert.assertNull("Test .upm must never enter UAP patch",
+                        zf.getEntry("replacement/modules/demo/META-INF/test_only_mock.upm"));
+                org.junit.Assert.assertNull("Test .bmf must never enter UAP patch",
+                        zf.getEntry("replacement/modules/demo/METADATA/test_only_entity.bmf"));
+                org.junit.Assert.assertNull("Test .rest must never enter UAP patch",
+                        zf.getEntry("replacement/modules/demo/META-INF/test_only.rest"));
+            }
+
+            // Explicitly selecting a test .upm file must fail explicitly rather than producing an empty or polluted patch
+            VirtualFile testUpmVf = LocalFileSystem.getInstance().refreshAndFindFileByNioFile(testUpm);
+            assertNotNull(testUpmVf);
+            ExportPatcherUtil explicitTestUpmExporter = new ExportPatcherUtil(
+                    getProject(),
+                    new VirtualFile[]{testUpmVf},
+                    output.toString(),
+                    "explicittestupm",
+                    false,
+                    "nccloud",
+                    false,
+                    "proj",
+                    false,
+                    false,
+                    false,
+                    "",
+                    "",
+                    "dev",
+                    "ncc2105"
+            );
+            org.junit.Assert.assertThrows(
+                    BusinessException.class,
+                    () -> explicitTestUpmExporter.exportPatcher(new EmptyProgressIndicator())
+            );
         } finally {
             FileUtil.delete(modDir.toFile());
             FileUtil.delete(output.toFile());

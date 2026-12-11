@@ -2,6 +2,7 @@ package com.tanner.library.action
 
 import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.command.WriteCommandAction
+import com.intellij.openapi.diagnostic.Logger
 import com.intellij.openapi.progress.ProgressManager
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.roots.OrderRootType
@@ -19,12 +20,18 @@ import java.io.BufferedOutputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
+import java.nio.file.Files
 import java.nio.file.Path
+import java.nio.file.StandardCopyOption
 import java.util.Objects
+import java.util.UUID
 import java.util.concurrent.atomic.AtomicReference
 import java.util.jar.JarFile
 
 object LibrariesUtil {
+
+    private val LOG = Logger.getInstance(LibrariesUtil::class.java)
+    const val CONFLICT_BACKUP_DIR_NAME: String = ".conflict-backup"
 
     @JvmStatic
     @Throws(BusinessException::class)
@@ -253,6 +260,7 @@ object LibrariesUtil {
             val jarBuffer = StringBuilder()
             for (file in files) {
                 ProgressManager.checkCanceled()
+                if (!file.isFile) continue
                 try {
                     //nccloud的jar需要解压提取鉴权文件
                     if (file.name.endsWith("jar") && !file.name.contains("_src")) {
@@ -261,16 +269,9 @@ object LibrariesUtil {
                             unZip(homePath, server, file)
                         }
                     }
-                    val newFile = File(externalFile.path + File.separator + file.name)
-                    if (newFile.exists()) {
-                        newFile.delete()
-                    }
-                    //jar包复制到external/lib下
-                    FileUtil.copy(file, newFile)
-                    //复制后删除
-                    file.delete()
-                } catch (ignored: IOException) {
-
+                    moveHotwebArtifactSafely(file.toPath(), externalFile.toPath(), server)
+                } catch (e: IOException) {
+                    LOG.warn("转移 hotwebs/$server/WEB-INF/lib 文件失败 (${file.path}): ${e.message}", e)
                 }
             }
             //复制classes文件夹到external目录下
@@ -283,8 +284,8 @@ object LibrariesUtil {
                         FileUtil.delete(file)
                     }
                 }
-            } catch (ignored: IOException) {
-
+            } catch (e: IOException) {
+                LOG.warn("转移 hotwebs/$server/WEB-INF/classes 失败: ${e.message}", e)
             }
             var str = jarBuffer.toString()
             if (str.startsWith(",")) {
@@ -337,6 +338,51 @@ object LibrariesUtil {
                 }
             }
         }
+    }
+
+    /**
+     * Moves a JAR from `hotwebs/<server>/WEB-INF/lib/` into `external/lib/` (required by NCCloud's unified
+     * middleware classloader) WITHOUT destroying data on same-name collisions or mid-copy failures:
+     * - If `external/lib/<name>` already exists with identical bytes, removes the duplicate source JAR cleanly.
+     * - If `external/lib/<name>` already exists with DIFFERENT bytes (e.g. two webapps bundled distinct versions),
+     *   archives the displaced JAR into `external/lib/.conflict-backup/` (ignored by IDEA's non-recursive library root)
+     *   and logs a warning before atomically swapping in the new JAR.
+     * - Deletes [sourceFile] ONLY after the new file is durably in place.
+     */
+    @JvmStatic
+    @Throws(IOException::class)
+    fun moveHotwebArtifactSafely(sourceFile: Path, externalLibDir: Path, serverName: String = "hotweb"): Path {
+        val normSource = sourceFile.toAbsolutePath().normalize()
+        val normExtLib = externalLibDir.toAbsolutePath().normalize()
+        Files.createDirectories(normExtLib)
+        val targetPath = normExtLib.resolve(normSource.fileName).normalize()
+        if (targetPath.parent != normExtLib) {
+            throw IOException("非法的文件名: ${normSource.fileName}")
+        }
+
+        if (Files.isRegularFile(targetPath)) {
+            if (Files.mismatch(normSource, targetPath) == -1L) {
+                Files.deleteIfExists(normSource)
+                return targetPath
+            }
+            val backupDir = normExtLib.resolve(CONFLICT_BACKUP_DIR_NAME)
+            Files.createDirectories(backupDir)
+            val backupFile = backupDir.resolve("${System.currentTimeMillis()}-${serverName}-displaced-${normSource.fileName}")
+            Files.copy(targetPath, backupFile, StandardCopyOption.REPLACE_EXISTING)
+            LOG.warn("检测到同名但内容不同的 JAR [${normSource.fileName}]（处理 $serverName 时），已将原文件备份至: $backupFile")
+        }
+
+        val tmpTarget = normExtLib.resolve(".${normSource.fileName}.${UUID.randomUUID().toString().take(8)}.tmp")
+        try {
+            Files.copy(normSource, tmpTarget, StandardCopyOption.REPLACE_EXISTING)
+            Files.move(tmpTarget, targetPath, StandardCopyOption.REPLACE_EXISTING)
+        } finally {
+            Files.deleteIfExists(tmpTarget)
+        }
+        if (Files.isRegularFile(targetPath)) {
+            Files.deleteIfExists(normSource)
+        }
+        return targetPath
     }
 
     @JvmStatic

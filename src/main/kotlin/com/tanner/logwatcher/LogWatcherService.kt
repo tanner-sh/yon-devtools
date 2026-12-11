@@ -183,6 +183,7 @@ class LogWatcherService : Disposable {
             if (replaced) {
                 state.offset = 0L
                 state.pendingLineBytes.reset()
+                state.discardingOversizedLine = false
             }
             state.fileIdentity = currentIdentity
             state.missingSinceLastPoll = false
@@ -192,6 +193,7 @@ class LogWatcherService : Disposable {
                 if (size < state.offset) {
                     state.offset = 0L
                     state.pendingLineBytes.reset()
+                    state.discardingOversizedLine = false
                 }
                 if (size == state.offset) {
                     return
@@ -209,9 +211,17 @@ class LogWatcherService : Disposable {
                     while (buffer.hasRemaining()) {
                         val b = buffer.get()
                         if (b == '\n'.code.toByte()) {
-                            emitLine(state, targetCharset, version)
-                        } else {
+                            if (state.discardingOversizedLine) {
+                                state.discardingOversizedLine = false
+                            } else {
+                                emitLine(state, targetCharset, version)
+                            }
+                        } else if (!state.discardingOversizedLine) {
                             state.pendingLineBytes.write(b.toInt())
+                            if (state.pendingLineBytes.size() >= MAX_SINGLE_LINE_BYTES) {
+                                emitLine(state, targetCharset, version, truncatedSuffix = " … [单行超长已截断]")
+                                state.discardingOversizedLine = true
+                            }
                         }
                     }
                 }
@@ -221,6 +231,7 @@ class LogWatcherService : Disposable {
             // (even reusing the same inode) we always read from the beginning.
             state.offset = 0L
             state.pendingLineBytes.reset()
+            state.discardingOversizedLine = false
             state.fileIdentity = null
             state.missingSinceLastPoll = true
         } catch (e: IOException) {
@@ -230,7 +241,12 @@ class LogWatcherService : Disposable {
         }
     }
 
-    private fun emitLine(state: WatchedFileState, targetCharset: Charset, version: Long) {
+    private fun emitLine(
+        state: WatchedFileState,
+        targetCharset: Charset,
+        version: Long,
+        truncatedSuffix: String = ""
+    ) {
         val raw = state.pendingLineBytes.toByteArray()
         state.pendingLineBytes.reset()
         var len = raw.size
@@ -238,7 +254,7 @@ class LogWatcherService : Disposable {
             len--
         }
         if (isCurrentWatch(version)) {
-            val line = String(raw, 0, len, targetCharset)
+            val line = String(raw, 0, len, targetCharset) + truncatedSuffix
             appendLog("[" + state.displayName + "] " + line)
         }
     }
@@ -362,11 +378,13 @@ class LogWatcherService : Disposable {
         var fileIdentity: Any? = null
     ) {
         var missingSinceLastPoll: Boolean = false
+        var discardingOversizedLine: Boolean = false
         val pendingLineBytes = ByteArrayOutputStream(256)
     }
 
     companion object {
         const val MAX_PENDING_LINES = 5000
+        const val MAX_SINGLE_LINE_BYTES = 256 * 1024
 
         @JvmField
         val NC_LOG_CHARSET: Charset = Charset.forName("GB2312")

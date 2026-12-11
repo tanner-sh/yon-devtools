@@ -46,16 +46,27 @@ class OracleEngine : IEngine {
         indicator: ProgressIndicator?
     ): List<ColumnInfo> {
         val columnInfoList = ArrayList<ColumnInfo>()
-        val querySql = StringBuilder("select COLUMN_NAME, COLUMN_ID, DATA_TYPE, NULLABLE, DATA_DEFAULT")
+        val querySql = StringBuilder(
+            "select COLUMN_NAME, COLUMN_ID, DATA_TYPE, DATA_LENGTH, DATA_PRECISION, DATA_SCALE, CHAR_LENGTH, CHAR_USED, NULLABLE, DATA_DEFAULT"
+        )
         querySql.append(" from USER_TAB_COLUMNS where TABLE_NAME = ?")
         val queryResult = DbUtil.executeQuery(
             connection, querySql.toString(), listOf<Any>(tableName), indicator
         )
         for (rowMap in queryResult) {
             val columnInfo = ColumnInfo()
-            columnInfo.columnId = (rowMap["COLUMN_ID"] as BigDecimal).toInt()
+            columnInfo.columnId = (rowMap["COLUMN_ID"] as Number).toInt()
             columnInfo.setColumnName(rowMap["COLUMN_NAME"] as String?)
-            columnInfo.setType(rowMap["DATA_TYPE"] as String?)
+            columnInfo.setType(
+                formatOracleColumnType(
+                    rawType = rowMap["DATA_TYPE"] as String?,
+                    dataLength = toIntOrNull(rowMap["DATA_LENGTH"]),
+                    dataPrecision = toIntOrNull(rowMap["DATA_PRECISION"]),
+                    dataScale = toIntOrNull(rowMap["DATA_SCALE"]),
+                    charLength = toIntOrNull(rowMap["CHAR_LENGTH"]),
+                    charUsed = rowMap["CHAR_USED"]?.toString()
+                )
+            )
             columnInfo.setNullAble(rowMap["NULLABLE"] as String?)
             columnInfo.setDefaultValue(rowMap["DATA_DEFAULT"] as String?)
             columnInfoList.add(columnInfo)
@@ -150,6 +161,66 @@ class OracleEngine : IEngine {
             return result
         } catch (ignored: BusinessException) {
             return emptyMap()
+        }
+    }
+
+    companion object {
+        private fun toIntOrNull(value: Any?): Int? {
+            return when (value) {
+                is Number -> value.toInt()
+                is String -> value.trim().toIntOrNull()
+                else -> null
+            }
+        }
+
+        @JvmStatic
+        fun formatOracleColumnType(
+            rawType: String?,
+            dataLength: Int?,
+            dataPrecision: Int?,
+            dataScale: Int?,
+            charLength: Int?,
+            charUsed: String?
+        ): String? {
+            val trimmed = rawType?.trim() ?: return null
+            if (trimmed.isEmpty() || trimmed.contains('(')) {
+                return trimmed
+            }
+            return when (val upper = trimmed.uppercase(Locale.ROOT)) {
+                "VARCHAR2", "VARCHAR", "CHAR" -> {
+                    val isCharSemantics = charUsed?.trim()?.equals("C", ignoreCase = true) == true
+                    val len = if (isCharSemantics) (charLength ?: dataLength) else (dataLength ?: charLength)
+                    if (len != null && len > 0) {
+                        if (isCharSemantics) "$upper($len CHAR)" else "$upper($len)"
+                    } else {
+                        trimmed
+                    }
+                }
+                "NVARCHAR2", "NCHAR" -> {
+                    val len = (charLength?.takeIf { it > 0 }) ?: dataLength
+                    if (len != null && len > 0) "$upper($len)" else trimmed
+                }
+                "RAW" -> {
+                    if (dataLength != null && dataLength > 0) "$upper($dataLength)" else trimmed
+                }
+                "NUMBER" -> {
+                    when {
+                        dataPrecision != null -> {
+                            if (dataScale != null && dataScale != 0) {
+                                "NUMBER($dataPrecision,$dataScale)"
+                            } else {
+                                "NUMBER($dataPrecision)"
+                            }
+                        }
+                        dataScale != null -> "NUMBER(*,$dataScale)"
+                        else -> trimmed
+                    }
+                }
+                "FLOAT" -> {
+                    if (dataPrecision != null && dataPrecision > 0) "FLOAT($dataPrecision)" else trimmed
+                }
+                else -> trimmed
+            }
         }
     }
 
