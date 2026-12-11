@@ -92,6 +92,54 @@ object YprArtifactCollector {
     }
 
     /**
+     * Prunes previously staged module subdirectories under `<discDirectory>/package/` that are NOT selected
+     * for the current build.
+     *
+     * Crucial for `iuap-ypr-ctl:1.0-SNAPSHOT` (`v1`), which ignores `--modules` and scans every subdirectory
+     * in `package/`: leaving unchanged unselected modules in `package/` during a `QP_PATCH` build causes
+     * `AppDiffUtil` to abort with `当前微服务和基线对比没有差异,不支持制作补丁`.
+     */
+    @JvmStatic
+    @JvmOverloads
+    fun pruneUnselectedPackageDirs(
+        discDirectory: Path,
+        selectedModuleCodes: Collection<String>,
+        knownWorkspaceModuleCodes: Collection<String> = emptyList(),
+        strictSelectedOnly: Boolean = false
+    ): Int {
+        val packageDir = discDirectory.resolve("package").toAbsolutePath().normalize()
+        if (!packageDir.exists() || !packageDir.isDirectory()) {
+            return 0
+        }
+        val selectedSet = selectedModuleCodes.map { it.trim() }.filter { it.isNotEmpty() }.toSet()
+        val knownSet = knownWorkspaceModuleCodes.map { it.trim() }.filter { it.isNotEmpty() }.toSet()
+        var pruned = 0
+
+        val children = runCatching {
+            Files.list(packageDir).use { it.toList() }
+        }.getOrDefault(emptyList())
+
+        for (child in children) {
+            val normalizedChild = child.toAbsolutePath().normalize()
+            if (normalizedChild.parent != packageDir) continue
+            val name = normalizedChild.fileName?.toString().orEmpty()
+            if (name.isEmpty() || name.startsWith(".")) continue
+            if (name in selectedSet) continue
+
+            val shouldPrune = strictSelectedOnly || knownSet.isEmpty() || name in knownSet
+            if (shouldPrune) {
+                if (Files.isSymbolicLink(child)) {
+                    if (Files.deleteIfExists(child)) pruned++
+                } else if (child.isDirectory() || child.isRegularFile()) {
+                    YonDevToolsPaths.deleteRecursivelyQuietly(normalizedChild)
+                    pruned++
+                }
+            }
+        }
+        return pruned
+    }
+
+    /**
      * Aligned bit-for-bit with official YonCode (`Xoe` -> `kUe` + `RUe`):
      * Stages each `<pkgCode>-scripts` (`<service_type>sql</service_type>`) module into:
      * - `<discDirectory>/package/<moduleCode>/module.xml`
@@ -224,6 +272,27 @@ object YprArtifactCollector {
     }
 
     @JvmStatic
+    fun usesYmsSimplifyPlugin(moduleDir: Path): Boolean {
+        val pom = moduleDir.resolve("pom.xml")
+        if (!pom.isRegularFile()) return false
+        return runCatching {
+            Files.readString(pom, StandardCharsets.UTF_8).contains("yms-module-simplify-maven-plugin")
+        }.getOrDefault(false)
+    }
+
+    private fun purgeExistingModuleWars(moduleDir: Path) {
+        val targetDir = moduleDir.resolve("target")
+        if (!targetDir.isDirectory()) return
+        runCatching {
+            Files.list(targetDir).use { stream ->
+                stream.filter { it.isRegularFile() && it.fileName.toString().endsWith("-module.war") }
+                    .toList()
+                    .forEach { Files.deleteIfExists(it) }
+            }
+        }
+    }
+
+    @JvmStatic
     @Throws(BusinessException::class)
     fun stageBackendModules(
         project: Project,
@@ -233,6 +302,9 @@ object YprArtifactCollector {
     ) {
         val settingsXml = BipMavenSettingsService.ensureAndBindProjectMavenSettings(project, overwriteExisting = false)
         val ymsVersion = BipProjectSettings.getInstance(project).state.ymsVersion.trim()
+
+        // Clear stale *-module.war files before reactor install so freshly repackaged WARs can be reused directly
+        backendModules.forEach { purgeExistingModuleWars(it.moduleDir) }
 
         val parentRoots = backendModules
             .map { it.rootParentPomDir }
@@ -251,28 +323,46 @@ object YprArtifactCollector {
         }
 
         for ((index, ms) in backendModules.withIndex()) {
-            indicator?.text = "正在构建后端制盘产物 (${index + 1}/${backendModules.size}): ${ms.moduleName}…"
-            val buildArgs = buildList {
-                add("-U")
-                add("-Dmaven.test.skip=true")
-                add("-Dyms.generateConfigFiles=true")
-                if (ymsVersion.isNotEmpty()) {
-                    add("-Dyms.ymsHomeVersion=$ymsVersion")
-                }
-                add("package")
-                add("yms-module:build")
-            }
-            val moduleCmd = BipMavenRunner.buildMavenCommandLine(
-                project = project,
-                workingDirectory = ms.moduleDir,
-                arguments = buildArgs,
-                explicitSettingsXml = settingsXml
-            )
-            runProcessOrThrow("打包后端模块 ${ms.moduleName}", moduleCmd, indicator)
+            val isSimplify = usesYmsSimplifyPlugin(ms.moduleDir)
+            var warFile = if (isSimplify) findBuiltModuleWar(ms.moduleDir, ms.moduleName) else null
 
-            val warFile = findBuiltModuleWar(ms.moduleDir, ms.moduleName)
+            if (warFile == null && isSimplify) {
+                indicator?.text = "正在打包后端模块 (${index + 1}/${backendModules.size}): ${ms.moduleName}…"
+                val fastPkgCmd = BipMavenRunner.buildMavenCommandLine(
+                    project = project,
+                    workingDirectory = ms.moduleDir,
+                    arguments = listOf("-Dmaven.test.skip=true", "package"),
+                    explicitSettingsXml = settingsXml
+                )
+                runProcessOrThrow("打包后端模块 ${ms.moduleName}", fastPkgCmd, indicator)
+                warFile = findBuiltModuleWar(ms.moduleDir, ms.moduleName)
+            }
+
+            if (warFile == null) {
+                indicator?.text = "正在构建后端制盘产物 (${index + 1}/${backendModules.size}): ${ms.moduleName}…"
+                val buildArgs = buildList {
+                    add("-U")
+                    add("-Dmaven.test.skip=true")
+                    add("-Dyms.generateConfigFiles=true")
+                    if (ymsVersion.isNotEmpty()) {
+                        add("-Dyms.ymsHomeVersion=$ymsVersion")
+                    }
+                    add("package")
+                    add("yms-module:build")
+                }
+                val moduleCmd = BipMavenRunner.buildMavenCommandLine(
+                    project = project,
+                    workingDirectory = ms.moduleDir,
+                    arguments = buildArgs,
+                    explicitSettingsXml = settingsXml
+                )
+                runProcessOrThrow("打包后端模块 ${ms.moduleName}", moduleCmd, indicator)
+                warFile = findBuiltModuleWar(ms.moduleDir, ms.moduleName)
+            }
+
+            val resolvedWar = warFile
                 ?: throw BusinessException("模块 ${ms.moduleName} 构建完成但未在 target/ 下找到 *-module.war 产物")
-            stageBackendWarFile(discDirectory, warFile)
+            stageBackendWarFile(discDirectory, resolvedWar)
         }
     }
 
@@ -288,15 +378,16 @@ object YprArtifactCollector {
         for ((index, fe) in frontendProjects.withIndex()) {
             val fePkgCode = fe.moduleCode.ifBlank { fe.name }
             indicator?.text = "正在构建前端工程 (${index + 1}/${frontendProjects.size}): $fePkgCode…"
-            BipFrontendDepsService.upsertProjectNpmrc(fe.directory, registryUrl)
 
             val buildCmd = when {
                 "build" in fe.scripts -> BipFrontendDepsService.buildNpmScriptCommandLine(
                     feDirectory = fe.directory,
                     scriptName = "build",
-                    project = project
+                    project = project,
+                    registryUrl = registryUrl
                 )
-                fe.directory.resolve("build.js").isRegularFile() -> buildNodeBuildJsCommandLine(project, fe.directory)
+                fe.directory.resolve("build.js").isRegularFile() ->
+                    buildNodeBuildJsCommandLine(project, fe.directory, registryUrl)
                 else -> throw BusinessException("前端工程 $fePkgCode 未定义 npm build 脚本且不存在 build.js")
             }
             runProcessOrThrow("构建前端工程 $fePkgCode", buildCmd, indicator)
@@ -459,14 +550,19 @@ object YprArtifactCollector {
         }.getOrDefault(false)
     }
 
-    private fun buildNodeBuildJsCommandLine(project: Project, feDir: Path): GeneralCommandLine {
+    private fun buildNodeBuildJsCommandLine(
+        project: Project,
+        feDir: Path,
+        registryUrl: String? = null
+    ): GeneralCommandLine {
         val configuredNodeDir = BipProjectSettings.getInstance(project).state.nodeBinDirectoryPath
         val nodeExe = BipFrontendDepsService.resolveNodeExecutable(configuredNodeDir)
         return BipFrontendDepsService.createIsolatedNodeCommandLine(
             executable = nodeExe,
             workingDir = feDir,
             args = listOf("build.js"),
-            configuredNodeDir = configuredNodeDir
+            configuredNodeDir = configuredNodeDir,
+            registryUrl = registryUrl
         )
     }
 

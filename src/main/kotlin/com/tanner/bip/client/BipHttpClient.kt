@@ -185,16 +185,21 @@ object BipHttpClient {
             ?.let(::normalizeSessionCookieHeader)
             .orEmpty()
         if (fromCdp.isNotEmpty()) {
-            BipCredentialStore.setSessionCookie(project, fromCdp)
+            BipCredentialStore.setAutoSessionCookie(project, fromCdp)
             return fromCdp
         }
-        val rawStored = BipCredentialStore.getSessionCookie(project).trim()
-        val normalizedStored = normalizeSessionCookieHeader(rawStored)
-        if (!normalizedStored.isNullOrEmpty()) {
-            return normalizedStored
+        val rawManual = BipCredentialStore.getManualSessionCookie(project).trim()
+        val normalizedManual = normalizeSessionCookieHeader(rawManual)
+        if (!normalizedManual.isNullOrEmpty()) {
+            return normalizedManual
         }
-        if (rawStored.isNotEmpty()) {
-            BipCredentialStore.setSessionCookie(project, "")
+        val rawAuto = BipCredentialStore.getAutoSessionCookie(project).trim()
+        val normalizedAuto = normalizeSessionCookieHeader(rawAuto)
+        if (!normalizedAuto.isNullOrEmpty()) {
+            return normalizedAuto
+        }
+        if (rawAuto.isNotEmpty()) {
+            BipCredentialStore.setAutoSessionCookie(project, "")
         }
         throw BusinessException(
             "该接口需要工作台登录会话 Cookie (yht_access_token)。请先通过「打开联调工作台 (Chrome)」登录一次，或在旗舰版高级设置中填入会话 Cookie。"

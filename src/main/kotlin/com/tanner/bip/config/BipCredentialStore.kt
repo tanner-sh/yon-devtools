@@ -42,17 +42,40 @@ object BipCredentialStore {
     }
 
     @JvmStatic
-    fun getSessionCookie(project: Project): String =
+    fun getAutoSessionCookie(project: Project): String =
         PasswordSafe.instance.getPassword(attributes(project, "sessionCookie")).orEmpty()
 
     @JvmStatic
-    fun setSessionCookie(project: Project, cookie: String) {
+    fun setAutoSessionCookie(project: Project, cookie: String) {
         val attr = attributes(project, "sessionCookie")
         if (cookie.isBlank()) {
             PasswordSafe.instance.set(attr, null)
         } else {
             PasswordSafe.instance.set(attr, Credentials("cookie", cookie.trim()))
         }
+    }
+
+    @JvmStatic
+    fun getManualSessionCookie(project: Project): String =
+        PasswordSafe.instance.getPassword(attributes(project, "manualSessionCookie")).orEmpty()
+
+    @JvmStatic
+    fun setManualSessionCookie(project: Project, cookie: String) {
+        val attr = attributes(project, "manualSessionCookie")
+        if (cookie.isBlank()) {
+            PasswordSafe.instance.set(attr, null)
+        } else {
+            PasswordSafe.instance.set(attr, Credentials("manualCookie", cookie.trim()))
+        }
+    }
+
+    @JvmStatic
+    fun getSessionCookie(project: Project): String =
+        getManualSessionCookie(project).ifBlank { getAutoSessionCookie(project) }
+
+    @JvmStatic
+    fun setSessionCookie(project: Project, cookie: String) {
+        setAutoSessionCookie(project, cookie)
     }
 
     @JvmStatic

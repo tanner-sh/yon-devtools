@@ -560,11 +560,11 @@ object ChromeCdpLauncher {
         if (!formatted.isNullOrBlank()) {
             val prev = persistedSessionCookiesByProfile.put(profileKey, formatted)
             if (prev != formatted) {
-                runCatching { BipCredentialStore.setSessionCookie(project, formatted) }
+                runCatching { BipCredentialStore.setAutoSessionCookie(project, formatted) }
             }
         } else if (persistedSessionCookiesByProfile.remove(profileKey) != null) {
-            // Workbench logged out while debug Chrome was running -> revoke cached session cookie
-            runCatching { BipCredentialStore.setSessionCookie(project, "") }
+            // Workbench logged out while debug Chrome was running -> revoke auto-cached session cookie only
+            runCatching { BipCredentialStore.setAutoSessionCookie(project, "") }
         }
     }
 
@@ -689,6 +689,7 @@ object ChromeCdpLauncher {
         activePortsByProfile.remove(key)
         mirroredCookieKeysByProfile.remove(key)
         persistedSessionCookiesByProfile.remove(key)
+        runCatching { BipCredentialStore.setAutoSessionCookie(project, "") }
         YonDevToolsPaths.deleteRecursivelyQuietly(profileDir)
     }
 

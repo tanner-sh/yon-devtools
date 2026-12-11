@@ -80,14 +80,14 @@ class InstallBipFrontendDepsAction : AbstractAnAction(), DumbAware {
                 UapNotifications.info(
                     project,
                     "已自动选用用友官方全量前端源",
-                    "对齐官方 YonCode 探测到公网 repo.yyrd.com 可达，已将 .npmrc 指向 ${plan.primaryRegistry}（避免私有云离线镜像缺包 404）。"
+                    "探测到公网 repo.yyrd.com 可达，已通过 --registry 隔离注入 ${plan.primaryRegistry}（不污染工程 Git .npmrc，避免私有云镜像缺包 404）。"
                 )
             }
             BipFrontendDepsService.RegistrySourceReason.PRIVATE_INTRANET_FALLBACK -> {
                 UapNotifications.info(
                     project,
                     "已切换至内网私有云前端源",
-                    "未连通公网 repo.yyrd.com，已自动使用私有云镜像源：${plan.primaryRegistry}"
+                    "未连通公网 repo.yyrd.com，已通过 --registry 自动注入私有云镜像源：${plan.primaryRegistry}"
                 )
             }
             else -> Unit
@@ -114,7 +114,7 @@ class InstallBipFrontendDepsAction : AbstractAnAction(), DumbAware {
                         UapNotifications.info(
                             project,
                             "前端依赖安装完成",
-                            "已完成 ${queue.size} 个前端工程的项目级 .npmrc 配置与 npm 依赖安装"
+                            "已完成 ${queue.size} 个前端工程的 npm 依赖安装（未改动工程 .npmrc 文件）"
                         )
                     }
                 } else {

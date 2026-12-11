@@ -115,4 +115,35 @@ public class YmsRunConfigGeneratorTest {
         Assert.assertFalse(jdk8Vm.contains("--add-opens"));
         Assert.assertFalse(jdk8Vm.contains("--add-exports"));
     }
+
+    @Test
+    public void replacesSingleModuleMakeWithMakeProjectBeforeRunAndMergesLoginShellPath() {
+        com.intellij.compiler.options.CompileStepBeforeRun.MakeBeforeRunTask singleModuleMake =
+                new com.intellij.compiler.options.CompileStepBeforeRun.MakeBeforeRunTask();
+        List<com.intellij.execution.BeforeRunTask<?>> updated =
+                YmsRunConfigGenerator.configureMakeProjectBeforeRunTasks(List.of(singleModuleMake));
+
+        Assert.assertEquals(1, updated.size());
+        Assert.assertEquals(
+                com.intellij.compiler.options.MakeProjectStepBeforeRun.ID,
+                updated.get(0).getProviderId()
+        );
+        Assert.assertTrue(updated.get(0).isEnabled());
+
+        String mergedPath = com.tanner.bip.deps.BipMavenRunner.buildMergedEnvPath(
+                Paths.get("/Library/Java/JavaVirtualMachines/zulu-21.jdk/Contents/Home"),
+                "/Users/demo/.sdkman/candidates/maven/current/bin:/opt/homebrew/bin",
+                "/usr/bin:/bin",
+                false
+        );
+        List<String> parts = Arrays.asList(mergedPath.split(java.io.File.pathSeparator));
+        Assert.assertEquals(
+                "/Library/Java/JavaVirtualMachines/zulu-21.jdk/Contents/Home/bin",
+                parts.get(0)
+        );
+        Assert.assertTrue(parts.contains("/Users/demo/.sdkman/candidates/maven/current/bin"));
+        Assert.assertTrue(parts.contains("/opt/homebrew/bin"));
+        Assert.assertTrue(parts.contains("/usr/local/bin"));
+        Assert.assertEquals("Merged PATH must deduplicate entries", parts.size(), parts.stream().distinct().count());
+    }
 }

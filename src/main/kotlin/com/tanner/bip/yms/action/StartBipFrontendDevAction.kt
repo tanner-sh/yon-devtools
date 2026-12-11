@@ -9,7 +9,6 @@ import com.intellij.openapi.ui.ComboBox
 import com.intellij.openapi.ui.DialogWrapper
 import com.intellij.ui.dsl.builder.AlignX
 import com.intellij.ui.dsl.builder.panel
-import com.tanner.bip.config.BipProjectSettings
 import com.tanner.bip.deps.BipFrontendDepsService
 import com.tanner.bip.deps.BipFrontendProjectScanner
 import com.tanner.bip.deps.BipProcessConsoleRunner
@@ -158,24 +157,28 @@ class StartBipFrontendDevAction : AnAction() {
             feProject: BipFrontendProjectScanner.FeProjectInfo,
             scriptName: String
         ) {
-            try {
-                val registryUrl = BipProjectSettings.getInstance(project).effectiveNpmRegistryUrl(project)
-                BipFrontendDepsService.upsertProjectNpmrc(feProject.directory, registryUrl)
-                val cmd = BipFrontendDepsService.buildNpmScriptCommandLine(
-                    feDirectory = feProject.directory,
-                    scriptName = scriptName,
-                    project = project
-                )
-                BipProcessConsoleRunner.runInRunToolWindow(
-                    project = project,
-                    tabTitle = "YonBIP FE:${feProject.name} ($scriptName)",
-                    commandLine = cmd
-                )
-                ApplicationManager.getApplication().executeOnPooledThread {
+            ApplicationManager.getApplication().executeOnPooledThread {
+                try {
+                    val registryUrl = BipFrontendDepsService.resolveNpmRegistryPlan(project).primaryRegistry
+                    val cmd = BipFrontendDepsService.buildNpmScriptCommandLine(
+                        feDirectory = feProject.directory,
+                        scriptName = scriptName,
+                        project = project,
+                        registryUrl = registryUrl
+                    )
+                    BipProcessConsoleRunner.runInRunToolWindow(
+                        project = project,
+                        tabTitle = "YonBIP FE:${feProject.name} ($scriptName)",
+                        commandLine = cmd
+                    )
                     ChromeCdpLauncher.syncIfAliveAndEnsureWatchdog(project)
+                } catch (e: Exception) {
+                    ApplicationManager.getApplication().invokeLater {
+                        if (!project.isDisposed) {
+                            UapNotifications.error(project, "启动前端开发服务失败", e.message ?: e.javaClass.simpleName)
+                        }
+                    }
                 }
-            } catch (e: Exception) {
-                UapNotifications.error(project, "启动前端开发服务失败", e.message ?: e.javaClass.simpleName)
             }
         }
     }

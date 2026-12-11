@@ -183,12 +183,21 @@ object BipFrontendDepsService {
     @Throws(BusinessException::class)
     fun buildNpmInstallCommandLine(
         feProject: BipFrontendProjectScanner.FeProjectInfo,
-        project: Project? = null
+        project: Project? = null,
+        registryUrl: String? = null
     ): GeneralCommandLine {
         val configuredDir = project?.let { BipProjectSettings.getInstance(it).state.nodeBinDirectoryPath }
         val npmExe = resolveNpmExecutable(configuredDir)
-        val args = listOf("install", "--strict-ssl=false", "--legacy-peer-deps")
-        return createIsolatedNodeCommandLine(npmExe, feProject.directory, args, configuredDir)
+        val cleanRegistry = registryUrl?.trim().orEmpty()
+        val args = buildList {
+            add("install")
+            if (cleanRegistry.isNotEmpty()) {
+                add("--registry=$cleanRegistry")
+            }
+            add("--strict-ssl=false")
+            add("--legacy-peer-deps")
+        }
+        return createIsolatedNodeCommandLine(npmExe, feProject.directory, args, configuredDir, cleanRegistry)
     }
 
     @JvmStatic
@@ -198,7 +207,8 @@ object BipFrontendDepsService {
         feDirectory: Path,
         scriptName: String,
         extraArgs: List<String> = emptyList(),
-        project: Project? = null
+        project: Project? = null,
+        registryUrl: String? = null
     ): GeneralCommandLine {
         val configuredDir = project?.let { BipProjectSettings.getInstance(it).state.nodeBinDirectoryPath }
         val npmExe = resolveNpmExecutable(configuredDir)
@@ -210,7 +220,7 @@ object BipFrontendDepsService {
                 addAll(extraArgs)
             }
         }
-        return createIsolatedNodeCommandLine(npmExe, feDirectory, args, configuredDir)
+        return createIsolatedNodeCommandLine(npmExe, feDirectory, args, configuredDir, registryUrl?.trim())
     }
 
     @JvmStatic
@@ -225,11 +235,14 @@ object BipFrontendDepsService {
     fun resolveNodeExecutable(configuredNodeDir: String? = null): Path =
         resolveNodeToolExecutable(if (SystemInfo.isWindows) "node.exe" else "node", configuredNodeDir)
 
+    @JvmName("createIsolatedNodeCommandLine")
+    @JvmOverloads
     internal fun createIsolatedNodeCommandLine(
         executable: Path,
         workingDir: Path,
         args: List<String>,
-        configuredNodeDir: String? = null
+        configuredNodeDir: String? = null,
+        registryUrl: String? = null
     ): GeneralCommandLine {
         val pathSegments = LinkedHashSet<String>()
         // Ensure BOTH npm's bin directory and node's bin directory are at the front of PATH
@@ -246,11 +259,16 @@ object BipFrontendDepsService {
         }
 
         val mergedPath = pathSegments.joinToString(File.pathSeparator)
-        return GeneralCommandLine(executable.toAbsolutePath().toString())
+        val cmd = GeneralCommandLine(executable.toAbsolutePath().toString())
             .withWorkDirectory(workingDir.toFile())
             .withParameters(args)
             .withEnvironment("PATH", mergedPath)
             .withEnvironment("NODE_TLS_REJECT_UNAUTHORIZED", "0")
+        val cleanRegistry = registryUrl?.trim().orEmpty()
+        if (cleanRegistry.isNotEmpty()) {
+            cmd.withEnvironment("npm_config_registry", cleanRegistry)
+        }
+        return cmd
     }
 
     @JvmStatic
@@ -444,8 +462,8 @@ object BipFrontendDepsService {
         onComplete: ((Int) -> Unit)? = null
     ) {
         val plan = registryPlan ?: resolveNpmRegistryPlan(project)
-        upsertProjectNpmrc(feProject.directory, plan.primaryRegistry)
-        val cmd = buildNpmInstallCommandLine(feProject, project)
+        // Pass --registry & npm_config_registry directly to npm so Git-tracked project .npmrc files stay clean
+        val cmd = buildNpmInstallCommandLine(feProject, project, plan.primaryRegistry)
         BipProcessConsoleRunner.runInRunToolWindow(
             project = project,
             tabTitle = "YonBIP npm install (${feProject.name})",
@@ -459,10 +477,9 @@ object BipFrontendDepsService {
                 UapNotifications.warn(
                     project,
                     "前端源安装未通过，自动切换备用源重试 (${feProject.name})",
-                    "主源 ${plan.primaryRegistry} 返回退出码 $exitCode，已将 .npmrc 切换至 $fallback 重试…"
+                    "主源 ${plan.primaryRegistry} 返回退出码 $exitCode，已切换至 $fallback 重试…"
                 )
-                upsertProjectNpmrc(feProject.directory, fallback)
-                val retryCmd = buildNpmInstallCommandLine(feProject, project)
+                val retryCmd = buildNpmInstallCommandLine(feProject, project, fallback)
                 BipProcessConsoleRunner.runInRunToolWindow(
                     project = project,
                     tabTitle = "YonBIP npm install [备用源重试] (${feProject.name})",

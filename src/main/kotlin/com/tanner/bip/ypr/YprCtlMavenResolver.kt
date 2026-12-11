@@ -18,6 +18,8 @@ import java.nio.file.Path
 import java.nio.file.Paths
 import java.nio.file.attribute.PosixFilePermission
 import java.util.jar.JarFile
+import kotlin.io.path.exists
+import kotlin.io.path.isDirectory
 import kotlin.io.path.isRegularFile
 
 /**
@@ -318,6 +320,84 @@ object YprCtlMavenResolver {
             }
         }
         return shimDir
+    }
+
+    data class OutputArchiveSnapshot(
+        val files: Map<Path, Pair<Long, Long>>
+    )
+
+    data class YprBuildVerification(
+        val success: Boolean,
+        val producedArchives: List<Path>,
+        val failureReason: String = ""
+    )
+
+    @JvmStatic
+    fun snapshotOutputArchives(outputDirectory: Path): OutputArchiveSnapshot {
+        val normalizedOut = outputDirectory.toAbsolutePath().normalize()
+        if (!normalizedOut.exists() || !normalizedOut.isDirectory()) {
+            return OutputArchiveSnapshot(emptyMap())
+        }
+        val records = LinkedHashMap<Path, Pair<Long, Long>>()
+        runCatching {
+            Files.walk(normalizedOut, 4).use { stream ->
+                stream.filter { it.isRegularFile() && it.fileName.toString().endsWith(".tar.gz") }
+                    .forEach { file ->
+                        val norm = file.toAbsolutePath().normalize()
+                        val size = runCatching { Files.size(norm) }.getOrDefault(0L)
+                        val mtime = runCatching { Files.getLastModifiedTime(norm).toMillis() }.getOrDefault(0L)
+                        records[norm] = size to mtime
+                    }
+            }
+        }
+        return OutputArchiveSnapshot(records)
+    }
+
+    /**
+     * Verifies both the JVM exit code AND that `iuap-ypr-ctl` actually produced at least one new or updated
+     * non-empty `.tar.gz` archive under [outputDirectory].
+     *
+     * Necessary because `iuap-ypr-ctl:1.0-SNAPSHOT` delegates to Spring Shell's `Shell.run()`, which catches
+     * all command exceptions internally and still exits with status code `0`.
+     */
+    @JvmStatic
+    fun verifyBuildOutcome(
+        exitCode: Int,
+        outputDirectory: Path,
+        beforeSnapshot: OutputArchiveSnapshot
+    ): YprBuildVerification {
+        if (exitCode != 0) {
+            return YprBuildVerification(
+                success = false,
+                producedArchives = emptyList(),
+                failureReason = "制盘进程退出码异常 (exit=$exitCode)，请查看底部 Run 控制台日志排查详细原因"
+            )
+        }
+        val afterSnapshot = snapshotOutputArchives(outputDirectory)
+        val produced = afterSnapshot.files.entries
+            .filter { (path, meta) ->
+                val (size, mtime) = meta
+                if (size <= 0L) {
+                    false
+                } else {
+                    val prev = beforeSnapshot.files[path]
+                    prev == null || prev.first != size || prev.second != mtime
+                }
+            }
+            .sortedByDescending { it.value.second }
+            .map { it.key }
+
+        if (produced.isEmpty()) {
+            return YprBuildVerification(
+                success = false,
+                producedArchives = emptyList(),
+                failureReason = "制盘内核执行期间发生异常中断，未在 output/ 下生成新的 .tar.gz 安装包（常见原因：补丁模块与基线无差异、基线序列号不存在或配置项缺失），请查看底部 Run 控制台错误堆栈"
+            )
+        }
+        return YprBuildVerification(
+            success = true,
+            producedArchives = produced
+        )
     }
 
     private fun requireModulesCsv(modules: List<String>): String {

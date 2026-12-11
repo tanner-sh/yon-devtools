@@ -253,4 +253,87 @@ public class YprArtifactCollectorAndCtlTest {
                 () -> YprArtifactCollector.syncExternalScriptSourceToDisc(ws, discDir, ws)
         );
     }
+
+    @Test
+    public void detectsFalseZeroExitWhenSpringShellSwallowsErrorAndVerifiesNewTarGzArchives() throws Exception {
+        Path outDir = tempFolder.newFolder("ypr-output").toPath();
+        Path preExisting = Files.createDirectories(outDir.resolve("Product"))
+                .resolve("c-demo_c.5.0.2507_20261210100000.tar.gz");
+        Files.writeString(preExisting, "old-baseline-tar-gz", StandardCharsets.UTF_8);
+
+        YprCtlMavenResolver.OutputArchiveSnapshot before = YprCtlMavenResolver.snapshotOutputArchives(outDir);
+
+        // 1. iuap-ypr-ctl v1 exits 0 after throwing inside Spring Shell without producing any new archive -> MUST fail
+        YprCtlMavenResolver.YprBuildVerification falseSuccess =
+                YprCtlMavenResolver.verifyBuildOutcome(0, outDir, before);
+        assertFalse("Exit code 0 without new .tar.gz must be flagged as failure", falseSuccess.getSuccess());
+        assertTrue(falseSuccess.getProducedArchives().isEmpty());
+        assertTrue(falseSuccess.getFailureReason().contains("未在 output/ 下生成新的 .tar.gz"));
+
+        // 2. Non-zero exit code -> MUST fail even if files exist
+        Path newPatch = Files.createDirectories(outDir.resolve("Patch"))
+                .resolve("c-demo_modA_c.5.0.2507_20261210100000_QP20261211120000.tar.gz");
+        Files.writeString(newPatch, "valid-patch-archive-bytes", StandardCharsets.UTF_8);
+        assertFalse(YprCtlMavenResolver.verifyBuildOutcome(1, outDir, before).getSuccess());
+
+        // 3. Exit code 0 with newly created non-empty .tar.gz -> MUST succeed and report the new archive
+        YprCtlMavenResolver.YprBuildVerification verified =
+                YprCtlMavenResolver.verifyBuildOutcome(0, outDir, before);
+        assertTrue(verified.getSuccess());
+        assertEquals(1, verified.getProducedArchives().size());
+        assertEquals(newPatch.toAbsolutePath().normalize(), verified.getProducedArchives().get(0));
+    }
+
+    @Test
+    public void prunesUnselectedStagedPackageDirsAndDetectsSimplifyMavenPlugin() throws Exception {
+        Path discDir = tempFolder.newFolder("disc-prune").toPath();
+        Path pkgDir = Files.createDirectories(discDir.resolve("package"));
+        Files.writeString(Files.createDirectories(pkgDir.resolve("i-fi-demo")).resolve("i-fi-demo-module.war"), "war", StandardCharsets.UTF_8);
+        Files.writeString(Files.createDirectories(pkgDir.resolve("i-fi-demo-fe")).resolve("i-fi-demo-fe.zip"), "zip", StandardCharsets.UTF_8);
+        Files.writeString(Files.createDirectories(pkgDir.resolve("ynf-i-fi-demo")).resolve("ynf-i-fi-demo.zip"), "zip", StandardCharsets.UTF_8);
+        Files.writeString(Files.createDirectories(pkgDir.resolve("ext-third-party")).resolve("ext.zip"), "ext", StandardCharsets.UTF_8);
+
+        List<String> workspaceKnown = List.of("i-fi-demo", "i-fi-demo-fe", "ynf-i-fi-demo");
+
+        // Product mode: unchecking workspace modules prunes them while keeping manually placed third-party dirs
+        int prunedProduct = YprArtifactCollector.pruneUnselectedPackageDirs(
+                discDir,
+                List.of("i-fi-demo"),
+                workspaceKnown,
+                false
+        );
+        assertEquals(2, prunedProduct);
+        assertTrue(Files.isDirectory(pkgDir.resolve("i-fi-demo")));
+        assertFalse(Files.exists(pkgDir.resolve("i-fi-demo-fe")));
+        assertFalse(Files.exists(pkgDir.resolve("ynf-i-fi-demo")));
+        assertTrue(Files.isDirectory(pkgDir.resolve("ext-third-party")));
+
+        // Patch mode (strictSelectedOnly = true): prunes every package/ directory not explicitly selected
+        int prunedPatch = YprArtifactCollector.pruneUnselectedPackageDirs(
+                discDir,
+                List.of("i-fi-demo"),
+                workspaceKnown,
+                true
+        );
+        assertEquals(1, prunedPatch);
+        assertFalse(Files.exists(pkgDir.resolve("ext-third-party")));
+        assertTrue(Files.isDirectory(pkgDir.resolve("i-fi-demo")));
+
+        // Verify yms-module-simplify-maven-plugin detection
+        Path simplifyMod = tempFolder.newFolder("simplify-bootstrap").toPath();
+        Files.writeString(
+                simplifyMod.resolve("pom.xml"),
+                "<project><build><plugins><plugin><artifactId>yms-module-simplify-maven-plugin</artifactId></plugin></plugins></build></project>",
+                StandardCharsets.UTF_8
+        );
+        assertTrue(YprArtifactCollector.usesYmsSimplifyPlugin(simplifyMod));
+
+        Path legacyMod = tempFolder.newFolder("legacy-bootstrap").toPath();
+        Files.writeString(
+                legacyMod.resolve("pom.xml"),
+                "<project><build><plugins><plugin><artifactId>yms-module-maven-plugin</artifactId></plugin></plugins></build></project>",
+                StandardCharsets.UTF_8
+        );
+        assertFalse(YprArtifactCollector.usesYmsSimplifyPlugin(legacyMod));
+    }
 }

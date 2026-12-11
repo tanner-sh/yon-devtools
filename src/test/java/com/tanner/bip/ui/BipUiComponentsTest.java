@@ -82,4 +82,44 @@ public class BipUiComponentsTest extends BasePlatformTestCase {
         }
         assertEquals("scanned-ok", delivered.get());
     }
+
+    public void testSeparatesAutoCapturedChromeSessionCookieFromManualOverrideInSettingsUi() throws Exception {
+        com.tanner.bip.config.BipCredentialStore.setAutoSessionCookie(getProject(), "yht_access_token=auto_cdp_tok; tenantid=t1");
+        com.tanner.bip.config.BipCredentialStore.setManualSessionCookie(getProject(), "");
+        com.tanner.bip.client.BipHttpClient.INSTANCE.setCdpCookieResolver((proj, origin) -> null);
+
+        BipDevConfigurable configurable = new BipDevConfigurable(getProject());
+        try {
+            configurable.createComponent();
+            configurable.reset();
+            // Auto-captured cookie must NOT leak into manualCookieField or get wiped when user applies settings
+            configurable.apply();
+            assertEquals(
+                    "yht_access_token=auto_cdp_tok; tenantid=t1",
+                    com.tanner.bip.config.BipCredentialStore.getAutoSessionCookie(getProject())
+            );
+            assertEquals(
+                    "",
+                    com.tanner.bip.config.BipCredentialStore.getManualSessionCookie(getProject())
+            );
+            assertEquals(
+                    "yht_access_token=auto_cdp_tok; tenantid=t1",
+                    com.tanner.bip.client.BipHttpClient.resolveCookieOrThrow(getProject(), "http://192.0.2.10")
+            );
+
+            // Manual override takes precedence over stale auto cookie when CDP Chrome is closed
+            com.tanner.bip.config.BipCredentialStore.setManualSessionCookie(getProject(), "manual_tok_999");
+            assertEquals(
+                    "yht_access_token=manual_tok_999",
+                    com.tanner.bip.client.BipHttpClient.resolveCookieOrThrow(getProject(), "http://192.0.2.10")
+            );
+        } finally {
+            com.tanner.bip.config.BipCredentialStore.setAutoSessionCookie(getProject(), "");
+            com.tanner.bip.config.BipCredentialStore.setManualSessionCookie(getProject(), "");
+            com.tanner.bip.client.BipHttpClient.INSTANCE.setCdpCookieResolver(
+                    com.tanner.bip.yms.ChromeCdpLauncher::extractCookiesForOrigin
+            );
+            configurable.disposeUIResources();
+        }
+    }
 }

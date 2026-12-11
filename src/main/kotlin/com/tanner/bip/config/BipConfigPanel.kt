@@ -104,7 +104,14 @@ class BipConfigPanel(private val project: Project) : Disposable {
         allowedExtensions = setOf("jar")
     )
     val manualCookieField = JBPasswordField().apply {
-        emptyText.text = "选填，默认从联调 Chrome 自动提取 yht_access_token；也可在此手动覆盖"
+        emptyText.text = "选填，仅在需要手动覆盖时填写；留空则自动使用联调 Chrome 捕获的工作台会话"
+    }
+    private val autoCookieStatusLabel = JBLabel().apply {
+        foreground = UIUtil.getContextHelpForeground()
+        font = JBUI.Fonts.smallFont()
+    }
+    private val clearAutoCookieBtn = JButton("清空自动会话").apply {
+        toolTipText = "清空从联调 Chrome 自动同步缓存的工作台会话 Cookie"
     }
 
     private val importVsCodeBtn = JButton("从 .vscode 导入").apply {
@@ -195,7 +202,11 @@ class BipConfigPanel(private val project: Project) : Disposable {
                     cell(chromePathBrowseField).align(AlignX.FILL)
                 }
                 row("会话 Cookie 兜底：") {
-                    cell(manualCookieField).align(AlignX.FILL)
+                    cell(manualCookieField).align(AlignX.FILL).resizableColumn()
+                    cell(clearAutoCookieBtn)
+                }
+                row("") {
+                    cell(autoCookieStatusLabel)
                 }
             }
 
@@ -220,6 +231,15 @@ class BipConfigPanel(private val project: Project) : Disposable {
 
         testConnBtn.addActionListener {
             runConnectionTest()
+        }
+        clearAutoCookieBtn.addActionListener {
+            BipCredentialStore.setAutoSessionCookie(project, "")
+            refreshAutoCookieStatus()
+            UapNotifications.showInlineBalloon(
+                clearAutoCookieBtn,
+                "已清空自动缓存的联调 Chrome 工作台会话 Cookie",
+                MessageType.INFO
+            )
         }
         importVsCodeBtn.addActionListener {
             val imported = BipProjectSettings.readVsCodeYdsConfig(project)
@@ -352,7 +372,8 @@ class BipConfigPanel(private val project: Project) : Disposable {
             mavenRepoUserField.text.trim(),
             String(mavenRepoPassField.password)
         )
-        BipCredentialStore.setSessionCookie(project, String(manualCookieField.password).trim())
+        BipCredentialStore.setManualSessionCookie(project, String(manualCookieField.password).trim())
+        refreshAutoCookieStatus()
 
         dirty = false
     }
@@ -394,10 +415,21 @@ class BipConfigPanel(private val project: Project) : Disposable {
             chromePathBrowseField.text = s.chromeExecutablePath
             yprCtlVersionField.text = s.yprCtlVersion.ifBlank { BipProjectSettings.DEFAULT_YPR_CTL_VERSION }
             yprCtlCustomJarField.text = s.yprCtlCustomJarPath
-            manualCookieField.text = BipCredentialStore.getSessionCookie(project)
+            manualCookieField.text = BipCredentialStore.getManualSessionCookie(project)
+            refreshAutoCookieStatus()
             dirty = false
         } finally {
             suppressModifyTracking = false
+        }
+    }
+
+    private fun refreshAutoCookieStatus() {
+        val hasAuto = BipCredentialStore.getAutoSessionCookie(project).isNotBlank()
+        clearAutoCookieBtn.isEnabled = hasAuto
+        autoCookieStatusLabel.text = if (hasAuto) {
+            "联调浏览器会话状态：已自动捕获工作台登录态 (yht_access_token)，关闭浏览器后仍可直接下载脚本"
+        } else {
+            "联调浏览器会话状态：暂未捕获（通过「打开联调工作台 (Chrome)」登录一次即可自动同步）"
         }
     }
 

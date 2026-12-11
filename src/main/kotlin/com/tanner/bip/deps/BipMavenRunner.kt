@@ -41,13 +41,38 @@ object BipMavenRunner {
             .withWorkDirectory(workingDirectory.toFile())
             .withParameters(fullArgs)
 
-        resolveProjectJavaHome(project)?.let { javaHome ->
+        val javaHome = resolveProjectJavaHome(project)
+        if (javaHome != null) {
             cmd.withEnvironment("JAVA_HOME", javaHome.toAbsolutePath().toString())
-            val existingPath = System.getenv("PATH").orEmpty()
-            val javaBin = javaHome.resolve("bin").toAbsolutePath().toString()
-            cmd.withEnvironment("PATH", "$javaBin${File.pathSeparator}$existingPath")
+        }
+        val mergedPath = buildMergedEnvPath(
+            javaHome = javaHome,
+            loginShellPath = EnvironmentUtil.getValue("PATH"),
+            processEnvPath = System.getenv("PATH")
+        )
+        if (mergedPath.isNotEmpty()) {
+            cmd.withEnvironment("PATH", mergedPath)
         }
         return cmd
+    }
+
+    @JvmStatic
+    @JvmOverloads
+    fun buildMergedEnvPath(
+        javaHome: Path?,
+        loginShellPath: String? = EnvironmentUtil.getValue("PATH"),
+        processEnvPath: String? = System.getenv("PATH"),
+        isWindows: Boolean = SystemInfo.isWindows
+    ): String {
+        val segments = LinkedHashSet<String>()
+        javaHome?.resolve("bin")?.toAbsolutePath()?.toString()?.takeIf { it.isNotEmpty() }?.let(segments::add)
+        loginShellPath?.split(File.pathSeparator)?.filter { it.isNotBlank() }?.forEach(segments::add)
+        processEnvPath?.split(File.pathSeparator)?.filter { it.isNotBlank() }?.forEach(segments::add)
+        if (!isWindows) {
+            segments.add("/opt/homebrew/bin")
+            segments.add("/usr/local/bin")
+        }
+        return segments.joinToString(File.pathSeparator)
     }
 
     @JvmStatic

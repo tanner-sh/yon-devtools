@@ -201,4 +201,40 @@ public class BipFrontendDepsServiceTest {
         Assert.assertEquals("https://custom-npm.example.com/repository/", explicitPlan.getPrimaryRegistry());
         Assert.assertEquals(BipFrontendDepsService.RegistrySourceReason.EXPLICIT_CONFIG, explicitPlan.getSourceReason());
     }
+
+    @Test
+    public void injectsRegistryViaCliAndEnvironmentWithoutMutatingTrackedNpmrc() throws Exception {
+        Path feDir = temp.newFolder("tracked-fe").toPath();
+        Path fakeBinDir = temp.newFolder("fake-node-bin").toPath();
+        boolean isWin = System.getProperty("os.name", "").toLowerCase().contains("win");
+        Path fakeNpm = fakeBinDir.resolve(isWin ? "npm.cmd" : "npm");
+        Path fakeNode = fakeBinDir.resolve(isWin ? "node.exe" : "node");
+        Files.writeString(fakeNpm, "", StandardCharsets.UTF_8);
+        Files.writeString(fakeNode, "", StandardCharsets.UTF_8);
+
+        Path npmrc = feDir.resolve(".npmrc");
+        String originalNpmrc = "registry=http://192.0.2.10/artifactory/api/npm/ynpm-all\n";
+        Files.writeString(npmrc, originalNpmrc, StandardCharsets.UTF_8);
+
+        com.intellij.execution.configurations.GeneralCommandLine installCmd =
+                BipFrontendDepsService.INSTANCE.createIsolatedNodeCommandLine(
+                        fakeNpm,
+                        feDir,
+                        List.of("install", "--registry=https://repo.yyrd.com/artifactory/api/npm/ynpm-all/", "--strict-ssl=false", "--legacy-peer-deps"),
+                        fakeBinDir.toString(),
+                        "https://repo.yyrd.com/artifactory/api/npm/ynpm-all/"
+                );
+
+        Assert.assertTrue(installCmd.getParametersList().getList()
+                .contains("--registry=https://repo.yyrd.com/artifactory/api/npm/ynpm-all/"));
+        Assert.assertEquals(
+                "https://repo.yyrd.com/artifactory/api/npm/ynpm-all/",
+                installCmd.getEnvironment().get("npm_config_registry")
+        );
+        Assert.assertEquals(
+                "Git-tracked .npmrc must remain untouched on disk",
+                originalNpmrc,
+                Files.readString(npmrc, StandardCharsets.UTF_8)
+        );
+    }
 }

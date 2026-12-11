@@ -417,8 +417,10 @@ class YprDiscCenterDialog(private val project: Project) : DialogWrapper(project,
         BipProjectSettings.getInstance(project).state.yprScriptSourceDir = scriptSourceDirField.text.trim()
         val selectedUnits = collectSelectedUnits()
         val selectedCodes = selectedUnits.map { it.code }
+        val allKnownCodes = (units.map { it.code } + loadedConfig.dependencies.map { it.code }).toSet()
         val mode = buildModeCombo.selectedItem as? YprCtlMavenResolver.YprBuildMode
             ?: YprCtlMavenResolver.YprBuildMode.PRODUCT_DISC
+        val strictPatchPrune = mode != YprCtlMavenResolver.YprBuildMode.PRODUCT_DISC
         val shouldRebuild = rebuildArtifactsCheck.isSelected
         val serialNum = baselineSerialField.text.trim()
         val baselineVer = baselineVersionField.text.trim()
@@ -440,6 +442,12 @@ class YprDiscCenterDialog(private val project: Project) : DialogWrapper(project,
             title = "正在准备旗舰版 YPR 制品归集与制盘引擎…",
             backgroundWork = { indicator ->
                 val settingsXml = BipMavenSettingsService.ensureAndBindProjectMavenSettings(project, overwriteExisting = false)
+                YprArtifactCollector.pruneUnselectedPackageDirs(
+                    discDirectory = discDir,
+                    selectedModuleCodes = selectedCodes,
+                    knownWorkspaceModuleCodes = allKnownCodes,
+                    strictSelectedOnly = strictPatchPrune
+                )
                 val sqlList = selectedUnits.mapNotNull { it.sqlModule }
                 if (shouldRebuild && selectedUnits.isNotEmpty()) {
                     val beList = selectedUnits.mapNotNull { it.backendModule }
@@ -481,28 +489,34 @@ class YprDiscCenterDialog(private val project: Project) : DialogWrapper(project,
                     patchUsage = usage,
                     showVersion = showVer
                 )
-                YprCtlMavenResolver.buildJavaExecutionCommandLine(project, yprCtlJar, req)
+                val outDir = discDir.resolve("output")
+                val beforeSnapshot = YprCtlMavenResolver.snapshotOutputArchives(outDir)
+                YprCtlMavenResolver.buildJavaExecutionCommandLine(project, yprCtlJar, req) to beforeSnapshot
             },
-            onSuccess = { javaCmd ->
+            onSuccess = { (javaCmd, beforeSnapshot) ->
                 val discName = discDir.fileName.toString()
+                val outDir = discDir.resolve("output")
                 BipProcessConsoleRunner.runInRunToolWindow(
                     project = project,
                     tabTitle = "YonBIP YPR:${mode.name} ($discName / $showVer)",
                     commandLine = javaCmd
                 ) { exitCode ->
-                    val outDir = discDir.resolve("output")
+                    val verification = YprCtlMavenResolver.verifyBuildOutcome(exitCode, outDir, beforeSnapshot)
                     LocalFileSystem.getInstance().refreshAndFindFileByNioFile(outDir)?.refresh(true, true)
-                    if (exitCode == 0) {
-                        UapNotifications.info(
+                    if (verification.success) {
+                        val primaryArchive = verification.producedArchives.first()
+                        val archiveNames = verification.producedArchives.joinToString(", ") { it.fileName.toString() }
+                        UapNotifications.notifyFileExported(
                             project,
                             "旗舰版 YPR 构建成功 ($discName)",
-                            "目标版本: $showVer  |  产物输出目录: $outDir"
+                            "目标版本: $showVer  |  已生成: $archiveNames",
+                            primaryArchive.toFile()
                         )
                     } else {
                         UapNotifications.error(
                             project,
-                            "旗舰版 YPR 构建失败 (exit=$exitCode)",
-                            "请查看底部 Run 工具窗口的制盘控制台日志排查详细原因"
+                            "旗舰版 YPR 构建失败 ($discName)",
+                            verification.failureReason
                         )
                     }
                 }
@@ -641,8 +655,13 @@ class YprDiscCenterDialog(private val project: Project) : DialogWrapper(project,
         }
 
         val selectedCodes = collectSelectedCodes()
-        if (selectedCodes.isNotEmpty()) {
-            YprProductYamlModel.mergeSelectedModulesIntoDependencies(loadedConfig, selectedCodes)
+        val allWorkspaceCodes = units.map { it.code }
+        if (selectedCodes.isNotEmpty() || allWorkspaceCodes.isNotEmpty()) {
+            YprProductYamlModel.mergeSelectedModulesIntoDependencies(
+                loadedConfig,
+                selectedCodes,
+                allWorkspaceCodes
+            )
         }
         return YprProductYamlModel.saveDiscConfig(discDir, loadedConfig)
     }
@@ -716,10 +735,10 @@ class YprDiscCenterDialog(private val project: Project) : DialogWrapper(project,
     }
 
     private fun refreshTableChecksFromConfig() {
-        val declaredCodes = loadedConfig.dependencies.filter { it.installFlag }.map { it.code }.toSet()
-        val defaultCheckAll = declaredCodes.isEmpty()
+        val hasAnyDeclared = loadedConfig.dependencies.isNotEmpty()
+        val enabledCodes = loadedConfig.dependencies.filter { it.installFlag }.map { it.code }.toSet()
         val rows = units.mapIndexed { index, unit ->
-            val checked = if (defaultCheckAll) true else unit.code in declaredCodes
+            val checked = if (!hasAnyDeclared) true else unit.code in enabledCodes
             arrayOf<Any?>(
                 (index + 1).toString(),
                 checked,

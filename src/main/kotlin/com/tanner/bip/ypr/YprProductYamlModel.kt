@@ -1,6 +1,7 @@
 package com.tanner.bip.ypr
 
 import com.tanner.base.SafeYamlCodec
+import com.tanner.bip.deps.BipMavenSettingsService
 import org.w3c.dom.Element
 import org.xml.sax.InputSource
 import java.io.StringReader
@@ -38,6 +39,11 @@ object YprProductYamlModel {
         "R2_2302", "R1_2212", "R5_2312", "R1_2211",
         "R1_2205", "R1_2207", "R1_2208", "R1_2209", "R1_22011", "YonBIP202"
     )
+    private val ECO_PARENT_MAJOR_REGEX = Regex(
+        "<artifactId>\\s*yonbip-eco-parent\\s*</artifactId>\\s*<version>\\s*(\\d+)\\.",
+        RegexOption.DOT_MATCHES_ALL
+    )
+    private val YMS_MAJOR_PROP_REGEX = Regex("<yms\\.version>\\s*(\\d+)\\.")
 
     enum class YprPlatformGeneration(
         val versionSuffix: String,
@@ -671,7 +677,8 @@ object YprProductYamlModel {
         }
         val legacyRootDisk = workspaceRoot.resolve(LEGACY_DISK_APP_PROPERTIES_REL)
         if (legacyRootDisk.isRegularFile()) {
-            return migrateFromProperties(Files.readString(legacyRootDisk, StandardCharsets.UTF_8))
+            val migrated = migrateFromProperties(Files.readString(legacyRootDisk, StandardCharsets.UTF_8))
+            return alignLegacyDiskPropertiesWithWorkspacePoms(migrated, workspaceRoot)
         }
         return defaultConfigSupplier?.invoke() ?: createPresetDiscConfig(cleanName, workspaceRoot.fileName?.toString())
     }
@@ -700,8 +707,10 @@ object YprProductYamlModel {
                     migrateFromProperties(Files.readString(legacyInDisc, StandardCharsets.UTF_8))
                 appPropsInDisc.isRegularFile() ->
                     migrateFromProperties(Files.readString(appPropsInDisc, StandardCharsets.UTF_8))
-                legacyRootDisk.isRegularFile() ->
-                    migrateFromProperties(Files.readString(legacyRootDisk, StandardCharsets.UTF_8))
+                legacyRootDisk.isRegularFile() -> {
+                    val migrated = migrateFromProperties(Files.readString(legacyRootDisk, StandardCharsets.UTF_8))
+                    alignLegacyDiskPropertiesWithWorkspacePoms(migrated, workspaceRoot)
+                }
                 else ->
                     defaultConfigSupplier?.invoke() ?: createPresetDiscConfig(cleanName, workspaceRoot.fileName?.toString())
             }
@@ -716,6 +725,44 @@ object YprProductYamlModel {
         val appCodes = currentCfg.dependencies.map { it.code }.ifEmpty { listOf(currentCfg.code.ifBlank { cleanName }) }
         ensureStandardDeploymentXml(discDir, appCodes, currentCfg.showVersion)
         return discDir
+    }
+
+    /**
+     * Detects the actual YonBIP Flagship platform generation (`V5_2507` vs `V6_2605`) from root backend `pom.xml`
+     * files (`yonbip-eco-parent` major version or `<yms.version>` property).
+     * Returns `null` when no V5/V6 POM marker is present (preserving R6 or custom versions).
+     */
+    @JvmStatic
+    fun detectWorkspacePlatformGenerationFromPoms(workspaceRoot: Path): YprPlatformGeneration? {
+        if (!workspaceRoot.exists() || !workspaceRoot.isDirectory()) return null
+        val rootPoms = BipMavenSettingsService.discoverRootPomFiles(workspaceRoot)
+        for (pom in rootPoms) {
+            val content = runCatching { Files.readString(pom, StandardCharsets.UTF_8) }.getOrNull() ?: continue
+            val ecoMajor = ECO_PARENT_MAJOR_REGEX.find(content)?.groupValues?.getOrNull(1)?.toIntOrNull()
+            val ymsMajor = YMS_MAJOR_PROP_REGEX.find(content)?.groupValues?.getOrNull(1)?.toIntOrNull()
+            when {
+                (ecoMajor != null && ecoMajor >= 6) || (ymsMajor != null && ymsMajor >= 26) ->
+                    return YprPlatformGeneration.V6_2605
+                ecoMajor == 5 || ymsMajor == 25 ->
+                    return YprPlatformGeneration.V5_2507
+            }
+        }
+        return null
+    }
+
+    private fun alignLegacyDiskPropertiesWithWorkspacePoms(
+        migrated: YprProductConfig,
+        workspaceRoot: Path
+    ): YprProductConfig {
+        // YonBuilder V5/V6 project scaffolds often ship a stale `disk/application.properties` template hardcoded
+        // to `majorVersion=V3` & `version=R6_2407`. Cross-check backend POMs so V5/V6 workspaces aren't mislabeled R6.
+        if (!migrated.showVersion.contains("R6_2407")) {
+            return migrated
+        }
+        val pomGeneration = detectWorkspacePlatformGenerationFromPoms(workspaceRoot) ?: return migrated
+        val linePreset = YprProductLinePreset.fromCode(migrated.productLineCode, fallbackFromDiscCode = migrated.code)
+        applyPresetToConfig(migrated, pomGeneration, linePreset)
+        return migrated
     }
 
     @JvmStatic
@@ -767,17 +814,21 @@ object YprProductYamlModel {
     }
 
     @JvmStatic
+    @JvmOverloads
     fun mergeSelectedModulesIntoDependencies(
         config: YprProductConfig,
-        selectedModuleCodes: Collection<String>
+        selectedModuleCodes: Collection<String>,
+        knownWorkspaceModuleCodes: Collection<String> = emptyList()
     ) {
         val existingByCode = config.dependencies.associateBy { it.code }.toMutableMap()
+        val knownWorkspaceSet = knownWorkspaceModuleCodes.map { it.trim() }.filter { it.isNotEmpty() }.toSet()
         val updated = mutableListOf<YprDependencyItem>()
         var idx = 0
         for (code in selectedModuleCodes.map { it.trim() }.filter { it.isNotEmpty() }.distinct()) {
             val prev = existingByCode.remove(code)
             if (prev != null) {
                 prev.installFlag = true
+                prev.orderBy = idx
                 updated.add(prev)
             } else {
                 updated.add(
@@ -799,6 +850,10 @@ object YprProductYamlModel {
             idx++
         }
         for (remaining in existingByCode.values) {
+            if (knownWorkspaceSet.isEmpty() || remaining.code in knownWorkspaceSet) {
+                remaining.installFlag = false
+            }
+            remaining.orderBy = idx++
             updated.add(remaining)
         }
         config.dependencies = updated

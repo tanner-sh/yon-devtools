@@ -254,4 +254,81 @@ public class YprProductYamlModelTest {
         assertEquals("i-fi-fi-qsjk-scripts", parsedItems.getDependencies().get(1).getCode());
         assertFalse(parsedItems.getDependencies().get(1).getInstallFlag());
     }
+
+    @Test
+    public void persistsUncheckedModulesAsInstallFlagFalseAndAlignsV5PomOverStaleR6DiskTemplate() throws Exception {
+        // 1. Unchecking workspace modules sets installFlag = false while preserving non-workspace external items
+        YprProductYamlModel.YprProductConfig cfg = new YprProductYamlModel.YprProductConfig();
+        cfg.getDependencies().add(new YprProductYamlModel.YprDependencyItem(
+                "mod-be", "mod-be", "APPLICATION", "c", "客开产品", "udm-domain", "客开领域", "udm", "客开产品", 0, true
+        ));
+        cfg.getDependencies().add(new YprProductYamlModel.YprDependencyItem(
+                "mod-fe", "mod-fe", "APPLICATION", "c", "客开产品", "udm-domain", "客开领域", "udm", "客开产品", 1, true
+        ));
+        cfg.getDependencies().add(new YprProductYamlModel.YprDependencyItem(
+                "external-platform-dep", "平台依赖", "APPLICATION", "p", "生态产品", "", "", "", "", 2, true
+        ));
+
+        YprProductYamlModel.mergeSelectedModulesIntoDependencies(
+                cfg,
+                List.of("mod-be"),
+                List.of("mod-be", "mod-fe")
+        );
+
+        YprProductYamlModel.YprDependencyItem beDep = cfg.getDependencies().stream()
+                .filter(d -> d.getCode().equals("mod-be")).findFirst().orElseThrow();
+        YprProductYamlModel.YprDependencyItem feDep = cfg.getDependencies().stream()
+                .filter(d -> d.getCode().equals("mod-fe")).findFirst().orElseThrow();
+        YprProductYamlModel.YprDependencyItem extDep = cfg.getDependencies().stream()
+                .filter(d -> d.getCode().equals("external-platform-dep")).findFirst().orElseThrow();
+        assertTrue(beDep.getInstallFlag());
+        assertFalse("Unchecked workspace module must be persisted with installFlag=false", feDep.getInstallFlag());
+        assertTrue("External non-workspace dependency must retain its installFlag", extDep.getInstallFlag());
+
+        // 2. V5 project with stale scaffold `disk/application.properties` (V3 / R6_2407) auto-aligns to V5 (c.5.0.2507)
+        Path v5Ws = tempFolder.newFolder("qsjk_bipv5_scaffold").toPath();
+        Files.createDirectories(v5Ws.resolve("i-fi-fi-qsjk-be"));
+        Files.writeString(
+                v5Ws.resolve("i-fi-fi-qsjk-be/pom.xml"),
+                """
+                <project>
+                  <parent>
+                    <groupId>com.yonyou.iuap</groupId>
+                    <artifactId>yonbip-eco-parent</artifactId>
+                    <version>5.0.0.0-RELEASE</version>
+                  </parent>
+                  <properties>
+                    <yms.version>25.7.0-RELEASE</yms.version>
+                  </properties>
+                </project>
+                """,
+                StandardCharsets.UTF_8
+        );
+        Files.createDirectories(v5Ws.resolve("disk"));
+        Files.writeString(
+                v5Ws.resolve("disk/application.properties"),
+                """
+                productLine=c
+                productLineName=客开产品
+                productCode=i-fi-fi-qsjk
+                productName=i-fi-fi-qsjk
+                majorVersion=V3
+                version=R6_2407
+                innerCode=0403062407
+                """,
+                StandardCharsets.UTF_8
+        );
+
+        assertEquals(
+                YprProductYamlModel.YprPlatformGeneration.V5_2507,
+                YprProductYamlModel.detectWorkspacePlatformGenerationFromPoms(v5Ws)
+        );
+        YprProductYamlModel.YprProductConfig preview = YprProductYamlModel.previewDiscConfig(v5Ws, "qsjk_bipv5", null);
+        assertEquals("c.5.0.2507", preview.getShowVersion());
+        assertFalse(preview.getNeedMultilang());
+
+        Path materialized = YprProductYamlModel.ensureDiscLayout(v5Ws, "qsjk_bipv5", null);
+        String renderedProps = Files.readString(materialized.resolve("application.properties"), StandardCharsets.UTF_8);
+        assertTrue(renderedProps.contains("innerCode=0405002507"));
+    }
 }

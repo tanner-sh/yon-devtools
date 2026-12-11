@@ -1,7 +1,11 @@
 package com.tanner.bip.yms
 
+import com.intellij.compiler.options.CompileStepBeforeRun
+import com.intellij.compiler.options.MakeProjectStepBeforeRun
+import com.intellij.execution.BeforeRunTask
 import com.intellij.execution.ProgramRunnerUtil
 import com.intellij.execution.RunManager
+import com.intellij.execution.RunManagerEx
 import com.intellij.execution.RunnerAndConfigurationSettings
 import com.intellij.execution.ShortenCommandLine
 import com.intellij.execution.application.ApplicationConfiguration
@@ -145,6 +149,26 @@ object YmsRunConfigGenerator {
         }
     }
 
+    /**
+     * Replaces the default single-module `Make` step (`CompileStepBeforeRun` on the empty `yonbip-yms-bootstrap`
+     * launcher module) with `Build Project` (`MakeProjectStepBeforeRun`), so editing Java code in any workspace
+     * Maven module and clicking IDEA's Run/Debug button incrementally compiles updated `.class` files into each
+     * module's `target/classes/` before `YMSLauncher` boots—without polluting `YMSLauncher`'s isolated classpath.
+     */
+    @JvmStatic
+    fun configureMakeProjectBeforeRunTasks(
+        existingTasks: List<BeforeRunTask<*>>
+    ): List<BeforeRunTask<*>> {
+        val makeProjectTask = MakeProjectStepBeforeRun.MakeProjectBeforeRunTask().apply {
+            isEnabled = true
+        }
+        val preserved = existingTasks.filter { task ->
+            task.providerId != CompileStepBeforeRun.ID &&
+                task.providerId != MakeProjectStepBeforeRun.ID
+        }
+        return listOf(makeProjectTask) + preserved
+    }
+
     @JvmStatic
     @Throws(BusinessException::class)
     fun createOrUpdateRunConfiguration(
@@ -212,6 +236,9 @@ object YmsRunConfigGenerator {
         if (existing == null) {
             runManager.addConfiguration(runnerSettings)
         }
+        val runManagerEx = RunManagerEx.getInstanceEx(project)
+        val updatedBeforeRun = configureMakeProjectBeforeRunTasks(runManagerEx.getBeforeRunTasks(appConf))
+        runManagerEx.setBeforeRunTasks(appConf, updatedBeforeRun)
         runManager.selectedConfiguration = runnerSettings
         ApplicationManager.getApplication().executeOnPooledThread {
             ChromeCdpLauncher.syncIfAliveAndEnsureWatchdog(project)
