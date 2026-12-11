@@ -236,4 +236,103 @@ public class ExportPatcherUtilTest extends HeavyPlatformTestCase {
             FileUtil.delete(output.toFile());
         }
     }
+
+    public void testExcludesTestResourceMappersAndRejectsConflictingDuplicatePatchTargets() throws Exception {
+        Path modDir = Files.createTempDirectory("yon-patch-testres-mod");
+        Path output = Files.createTempDirectory("yon-patch-testres-out");
+        try {
+            // 1. Recursive export of `src/` excludes `src/test/resources/mapper/...` so test Mapper never overwrites prod Mapper
+            Path prodMapper = modDir.resolve("src/main/resources/mapper/demo/OrderMapper.xml");
+            Path testMapper = modDir.resolve("src/test/resources/mapper/demo/OrderMapper.xml");
+            Files.createDirectories(prodMapper.getParent());
+            Files.createDirectories(testMapper.getParent());
+            Files.writeString(prodMapper, "<mapper namespace=\"prod.OrderMapper\"/>", StandardCharsets.UTF_8);
+            Files.writeString(testMapper, "<mapper namespace=\"test.OrderMapper\"/>", StandardCharsets.UTF_8);
+
+            Module mod = createModule("mapperFilterMod");
+            VirtualFile modRootVf = LocalFileSystem.getInstance().refreshAndFindFileByNioFile(modDir);
+            assertNotNull(modRootVf);
+            modRootVf.refresh(false, true);
+            PsiTestUtil.addContentRoot(mod, modRootVf);
+            VirtualFile mainResVf = modRootVf.findFileByRelativePath("src/main/resources");
+            VirtualFile testResVf = modRootVf.findFileByRelativePath("src/test/resources");
+            assertNotNull(mainResVf);
+            assertNotNull(testResVf);
+            PsiTestUtil.addSourceRoot(mod, mainResVf, org.jetbrains.jps.model.java.JavaResourceRootType.RESOURCE);
+            PsiTestUtil.addSourceRoot(mod, testResVf, org.jetbrains.jps.model.java.JavaResourceRootType.TEST_RESOURCE);
+
+            VirtualFile srcDirVf = modRootVf.findFileByRelativePath("src");
+            assertNotNull(srcDirVf);
+
+            ExportPatcherUtil exporter = new ExportPatcherUtil(
+                    getProject(),
+                    new VirtualFile[]{srcDirVf},
+                    output.toString(),
+                    "notestres",
+                    false,
+                    "nccloud",
+                    true,
+                    "proj",
+                    false,
+                    false,
+                    false,
+                    "",
+                    "",
+                    "dev",
+                    "ncc2105"
+            );
+            exporter.exportPatcher(new EmptyProgressIndicator());
+            try (ZipFile zf = new ZipFile(exporter.getZipPath().toFile())) {
+                var entry = zf.getEntry("nccloud/WEB-INF/classes/mapper/demo/OrderMapper.xml");
+                assertNotNull(entry);
+                String xml = new String(zf.getInputStream(entry).readAllBytes(), StandardCharsets.UTF_8);
+                assertTrue("Production Mapper must win without test Mapper collision: " + xml, xml.contains("prod.OrderMapper"));
+            }
+
+            // 2. Two distinct production components mapping to the exact same target path MUST fail with a clear conflict error
+            Files.writeString(
+                    Files.createDirectories(modDir.resolve("META-INF")).resolve("module.xml"),
+                    "<module name=\"demo\"/>",
+                    StandardCharsets.UTF_8
+            );
+            Path dupA = modDir.resolve("compA/src/client/yyconfig/modules/demo/dup_action.xml");
+            Path dupB = modDir.resolve("compB/src/client/yyconfig/modules/demo/dup_action.xml");
+            Files.createDirectories(dupA.getParent());
+            Files.createDirectories(dupB.getParent());
+            Files.writeString(dupA, "<actions><action><name>a</name><clazz>c.A</clazz></action></actions>", StandardCharsets.UTF_8);
+            Files.writeString(dupB, "<actions><action><name>b</name><clazz>c.B</clazz></action></actions>", StandardCharsets.UTF_8);
+            modRootVf.refresh(false, true);
+
+            VirtualFile dupAVf = LocalFileSystem.getInstance().refreshAndFindFileByNioFile(dupA);
+            VirtualFile dupBVf = LocalFileSystem.getInstance().refreshAndFindFileByNioFile(dupB);
+            assertNotNull(dupAVf);
+            assertNotNull(dupBVf);
+
+            ExportPatcherUtil conflictExporter = new ExportPatcherUtil(
+                    getProject(),
+                    new VirtualFile[]{dupAVf, dupBVf},
+                    output.toString(),
+                    "conflict",
+                    false,
+                    "nccloud",
+                    true,
+                    "proj",
+                    false,
+                    false,
+                    false,
+                    "",
+                    "",
+                    "dev",
+                    "ncc2105"
+            );
+            BusinessException conflictErr = org.junit.Assert.assertThrows(
+                    BusinessException.class,
+                    () -> conflictExporter.exportPatcher(new EmptyProgressIndicator())
+            );
+            assertTrue(conflictErr.getMessage().contains("冲突"));
+        } finally {
+            FileUtil.delete(modDir.toFile());
+            FileUtil.delete(output.toFile());
+        }
+    }
 }

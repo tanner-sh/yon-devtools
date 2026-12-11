@@ -74,6 +74,7 @@ class ExportPatcherUtil @Throws(BusinessException::class) constructor(
         private set
     private var stagingOwned = false
     private var exportedFiles = 0
+    private val exportedTargetOrigins = HashMap<Path, Path>()
 
     init {
         // 与原 Objects.requireNonNull(project) 一致：空 project 直接抛出 NullPointerException
@@ -124,6 +125,7 @@ class ExportPatcherUtil @Throws(BusinessException::class) constructor(
     @Throws(Exception::class)
     fun exportPatcher(progressIndicator: ProgressIndicator, replaceExisting: Boolean = false) {
         exportedFiles = 0
+        exportedTargetOrigins.clear()
         zipName = ""
         prepareStaging()
         try {
@@ -194,11 +196,11 @@ class ExportPatcherUtil @Throws(BusinessException::class) constructor(
                 progressIndicator.checkCanceled()
                 val fromFile = File(fileUrl)
                 val fileName = fromFile.name
+                val isExplicitFile = fromFile.toPath().toAbsolutePath().normalize() in explicitlySelectedPaths
                 if (fileName.endsWith(TYPE_JAVA)) {//导出java文件
                     if (outPath == null) {
                         throw BusinessException("please set output folder or rebuild module ! module:$moduleName")
                     }
-                    val isExplicitFile = fromFile.toPath().toAbsolutePath().normalize() in explicitlySelectedPaths
                     val exportedClassName = exportJava(
                         module = module,
                         moduleName = moduleName,
@@ -209,12 +211,13 @@ class ExportPatcherUtil @Throws(BusinessException::class) constructor(
                     ) ?: continue
                     classNameSet.add(exportedClassName)
                 } else if (fileName.endsWith(TYPE_XML)) {//导出xml文件
-                    exportXml(module, moduleName, ncModuleName, fromFile)
+                    exportXml(module, moduleName, ncModuleName, fromFile, isExplicitFile)
                 } else if (fileName.endsWith(TYPE_UPM) || fileName.endsWith(TYPE_REST)) {//upm文件
                     exportUpm(moduleName, ncModuleName, fromFile)
                 } else if (fileName.endsWith(TYPE_BMF) || fileName.endsWith(TYPE_BPF)) {//导出元数据文件
                     exportMetaFile(module, moduleName, ncModuleName, fromFile)
                 } else if (fileName.endsWith(TYPE_PROPERTIES)) {//导出多语文件
+                    if (checkOrSkipTestContent(module, fromFile, isExplicitFile)) continue
                     exportProperties(module, moduleName, fromFile)
                 } else if (fileName.endsWith(TYPE_OPENAPI_MD)) {
                     exportOpenApiMD(module, moduleName, fromFile)
@@ -352,11 +355,47 @@ class ExportPatcherUtil @Throws(BusinessException::class) constructor(
     }
 
     /**
-     * 导出xml文件（使用 IDEA 模块 SourceRoot / ContentRoot 计算相对路径，避免工作区父目录含 `src` 导致错位）
+     * Returns `true` if [fromFile] resides inside test sources or test resources (and should be skipped during
+     * directory export), or throws [BusinessException] if the user explicitly selected that test file directly.
+     */
+    private fun checkOrSkipTestContent(module: Module, fromFile: File, explicitlySelected: Boolean): Boolean {
+        val normFile = fromFile.toPath().toAbsolutePath().normalize()
+        val vf = LocalFileSystem.getInstance().findFileByIoFile(fromFile)
+        val fileIndex = ProjectFileIndex.getInstance(project)
+
+        val inIdeaTestRoot = vf != null && fileIndex.isInTestSourceContent(vf)
+        val matchedContentRoot = findEnclosingContentRoot(module, normFile)
+        val relFromContent = matchedContentRoot?.relativize(normFile)?.toString()?.replace('\\', '/')
+        val inTestPathConvention = relFromContent != null && (
+            relFromContent.startsWith("src/test/") ||
+                relFromContent.contains("/src/test/") ||
+                relFromContent.startsWith("test/")
+            )
+
+        if (inIdeaTestRoot || inTestPathConvention) {
+            if (explicitlySelected) {
+                throw BusinessException("测试源码或测试资源文件不支持导出到补丁包: ${fromFile.path}")
+            }
+            return true
+        }
+        return false
+    }
+
+    /**
+     * 导出xml文件（使用 IDEA 模块 SourceRoot / ContentRoot 计算相对路径，避免工作区父目录含 `src` 导致错位，并排除测试资源）
      */
     @Throws(Exception::class)
-    private fun exportXml(module: Module, moduleName: String, ncModuleName: String?, fromFile: File) {
+    private fun exportXml(
+        module: Module,
+        moduleName: String,
+        ncModuleName: String?,
+        fromFile: File,
+        explicitlySelected: Boolean
+    ) {
         if (fromFile.exists()) {
+            if (checkOrSkipTestContent(module, fromFile, explicitlySelected)) {
+                return
+            }
             val doc = FileInputStream(fromFile).use { XmlUtil.parseWithRestrictedDoctype(it) }
             val root = doc.documentElement
 
@@ -404,9 +443,13 @@ class ExportPatcherUtil @Throws(BusinessException::class) constructor(
         val rootManager = ModuleRootManager.getInstance(module)
         val matchedContentRoot = findEnclosingContentRoot(module, normFile)
 
-        // 1. Prefer IDEA's deepest configured source or resource root (e.g. `comp/src/client` or `src/main/resources`)
-        val sourceRootVf = vf?.let { fileIndex.getSourceRootForFile(it) }
-            ?: rootManager.getSourceRoots(false)
+        // 1. Prefer IDEA's deepest configured PRODUCTION source or resource root (excluding test roots!)
+        val prodSourceRoots = rootManager.getSourceRoots(false)
+        val prodRootPathSet = prodSourceRoots.map { Path.of(it.path).toAbsolutePath().normalize() }.toSet()
+        val indexedRoot = vf?.let { fileIndex.getSourceRootForFile(it) }
+            ?.takeIf { Path.of(it.path).toAbsolutePath().normalize() in prodRootPathSet || !fileIndex.isInTestSourceContent(it) }
+        val sourceRootVf = indexedRoot
+            ?: prodSourceRoots
                 .filter { normFile.startsWith(Path.of(it.path).toAbsolutePath().normalize()) }
                 .maxByOrNull { Path.of(it.path).toAbsolutePath().normalize().nameCount }
 
@@ -532,33 +575,15 @@ class ExportPatcherUtil @Throws(BusinessException::class) constructor(
         explicitlySelected: Boolean
     ): ResolvedJavaSource? {
         val normFile = fromFile.toPath().toAbsolutePath().normalize()
+        if (checkOrSkipTestContent(module, fromFile, explicitlySelected)) {
+            return null
+        }
         val vf = LocalFileSystem.getInstance().findFileByIoFile(fromFile)
         val fileIndex = ProjectFileIndex.getInstance(project)
-
-        if (vf != null && fileIndex.isInTestSourceContent(vf)) {
-            if (explicitlySelected) {
-                throw BusinessException("测试源码文件不支持导出到补丁包: ${fromFile.path}")
-            }
-            return null
-        }
-
         val rootManager = ModuleRootManager.getInstance(module)
-        val matchedContentRoot = rootManager.contentRoots
-            .map { Path.of(it.path).toAbsolutePath().normalize() }
-            .filter { normFile.startsWith(it) }
-            .maxByOrNull { it.nameCount }
-
+        val matchedContentRoot = findEnclosingContentRoot(module, normFile)
         val relFromContentNorm = matchedContentRoot
             ?.let { it.relativize(normFile).toString().replace('\\', '/') }
-
-        if (relFromContentNorm != null &&
-            (relFromContentNorm.startsWith("src/test/") || relFromContentNorm.contains("/src/test/"))
-        ) {
-            if (explicitlySelected) {
-                throw BusinessException("测试源码文件不支持导出到补丁包: ${fromFile.path}")
-            }
-            return null
-        }
 
         // 1. Prefer IDEA's deepest configured Java source root for this file
         val sourceRootVf = vf?.let { fileIndex.getSourceRootForFile(it) }
@@ -748,8 +773,7 @@ class ExportPatcherUtil @Throws(BusinessException::class) constructor(
         if (!normalizedTarget.startsWith(exportRoot)) {
             throw BusinessException("导出目标超出暂存目录: $normalizedTarget")
         }
-        val to = normalizedTarget.toFile()
-        FileUtil.copy(from, to)
+        copySinglePatchArtifactCheckingConflict(from, normalizedTarget)
         exportedFiles++
         if (from.name.endsWith(TYPE_CLASS)) {
             // 内部类编译后会成为“类名$*.class”。
@@ -758,11 +782,25 @@ class ExportPatcherUtil @Throws(BusinessException::class) constructor(
             if (siblings != null) {
                 for (sibling in siblings) {
                     if (sibling.name.startsWith(fileName + "$") && sibling.name.endsWith(TYPE_CLASS)) {
-                        FileUtil.copy(sibling, File(to.parent + File.separator + sibling.name))
+                        val siblingTarget = normalizedTarget.parent.resolve(sibling.name).normalize()
+                        copySinglePatchArtifactCheckingConflict(sibling, siblingTarget)
                     }
                 }
             }
         }
+    }
+
+    @Throws(BusinessException::class)
+    private fun copySinglePatchArtifactCheckingConflict(from: File, normalizedTarget: Path) {
+        val normSource = from.toPath().toAbsolutePath().normalize()
+        val existingSource = exportedTargetOrigins[normalizedTarget]
+        if (existingSource != null && existingSource != normSource) {
+            throw BusinessException(
+                "补丁文件目标路径冲突：两个不同源文件映射到同一补丁位置 [$normalizedTarget] -> [$existingSource] vs [$normSource]"
+            )
+        }
+        exportedTargetOrigins[normalizedTarget] = normSource
+        FileUtil.copy(from, normalizedTarget.toFile())
     }
 
     /**
