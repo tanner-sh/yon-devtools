@@ -113,6 +113,27 @@ public class BipUiComponentsTest extends BasePlatformTestCase {
                     "yht_access_token=manual_tok_999",
                     com.tanner.bip.client.BipHttpClient.resolveCookieOrThrow(getProject(), "http://192.0.2.10")
             );
+
+            // Switching workbench origin must NOT leak cookies bound to the previous workbench origin
+            com.tanner.bip.config.BipProjectSettings settings =
+                    com.tanner.bip.config.BipProjectSettings.getInstance(getProject());
+            settings.getState().setWorkbenchUrl("https://wb-old.example.com");
+            com.tanner.bip.config.BipCredentialStore.setAutoSessionCookie(
+                    getProject(), "yht_access_token=old_auto_tok", "https://wb-old.example.com"
+            );
+            com.tanner.bip.config.BipCredentialStore.setManualSessionCookie(
+                    getProject(), "old_manual_tok", "https://wb-old.example.com"
+            );
+            assertEquals(
+                    "yht_access_token=old_manual_tok",
+                    com.tanner.bip.client.BipHttpClient.resolveCookieOrThrow(getProject(), "https://wb-old.example.com")
+            );
+            settings.getState().setWorkbenchUrl("https://wb-new.example.com");
+            org.junit.Assert.assertThrows(
+                    com.tanner.base.BusinessException.class,
+                    () -> com.tanner.bip.client.BipHttpClient.resolveCookieOrThrow(getProject(), "https://wb-new.example.com")
+            );
+            settings.getState().setWorkbenchUrl("");
         } finally {
             com.tanner.bip.config.BipCredentialStore.setAutoSessionCookie(getProject(), "");
             com.tanner.bip.config.BipCredentialStore.setManualSessionCookie(getProject(), "");

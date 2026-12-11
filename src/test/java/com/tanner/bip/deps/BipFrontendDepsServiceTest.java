@@ -236,5 +236,37 @@ public class BipFrontendDepsServiceTest {
                 originalNpmrc,
                 Files.readString(npmrc, StandardCharsets.UTF_8)
         );
+        Assert.assertFalse(
+                "NODE_TLS_REJECT_UNAUTHORIZED must not be disabled by default",
+                installCmd.getEnvironment().containsKey("NODE_TLS_REJECT_UNAUTHORIZED")
+        );
+
+        // Enterprise CA configured -> injects NODE_EXTRA_CA_CERTS & npm_config_cafile while preserving TLS verification
+        com.intellij.execution.configurations.GeneralCommandLine caCmd =
+                BipFrontendDepsService.INSTANCE.createIsolatedNodeCommandLine(
+                        fakeNpm,
+                        feDir,
+                        List.of("install"),
+                        fakeBinDir.toString(),
+                        "https://nexus.internal.example.com/npm/",
+                        false,
+                        "/etc/ssl/corp-root-ca.pem"
+                );
+        Assert.assertEquals("/etc/ssl/corp-root-ca.pem", caCmd.getEnvironment().get("NODE_EXTRA_CA_CERTS"));
+        Assert.assertEquals("/etc/ssl/corp-root-ca.pem", caCmd.getEnvironment().get("npm_config_cafile"));
+        Assert.assertFalse(caCmd.getEnvironment().containsKey("NODE_TLS_REJECT_UNAUTHORIZED"));
+
+        // Explicit opt-in skipSslVerify -> sets NODE_TLS_REJECT_UNAUTHORIZED=0 for legacy self-signed intranet mirrors
+        com.intellij.execution.configurations.GeneralCommandLine relaxedCmd =
+                BipFrontendDepsService.INSTANCE.createIsolatedNodeCommandLine(
+                        fakeNpm,
+                        feDir,
+                        List.of("install", "--strict-ssl=false"),
+                        fakeBinDir.toString(),
+                        "https://10.0.0.5/npm/",
+                        true,
+                        null
+                );
+        Assert.assertEquals("0", relaxedCmd.getEnvironment().get("NODE_TLS_REJECT_UNAUTHORIZED"));
     }
 }

@@ -190,6 +190,56 @@ public class EngineScriptDownloaderTest {
                 Files.exists(discDir.resolve("package/i-fi-fi-qsjk-scripts/ybd-i-fi-fi-qsjk_20261211")));
     }
 
+    @Test
+    public void preservesExistingScriptDirectoryWhenRedownloadedZipIsTruncatedOrCorrupt() throws Exception {
+        Path ws = tempFolder.newFolder("ws-atomic-zip").toPath();
+        Path existingDir = Files.createDirectories(ws.resolve("demo-scripts/scripts/db"));
+        Path existingSql = Files.writeString(existingDir.resolve("keep.sql"), "SELECT 'original';", StandardCharsets.UTF_8);
+
+        byte[] fullValidZip = createZip("demo-scripts/scripts/db/new.sql", "SELECT 'updated';");
+        // Truncate the last 14 bytes so PK\x03\x04 header is still intact, but EOCD / stream is incomplete!
+        byte[] truncatedZip = java.util.Arrays.copyOf(fullValidZip, fullValidZip.length - 14);
+        assertTrue("Header check alone sees PK\\x03\\x04", EngineScriptDownloader.isZipBytes(truncatedZip));
+
+        BipHttpClient.BinaryResponse truncatedResp =
+                new BipHttpClient.BinaryResponse(200, "application/zip", truncatedZip);
+        try {
+            EngineScriptDownloader.validateZipResponseOrThrow(truncatedResp);
+            fail("Truncated ZIP response must be rejected during validation");
+        } catch (BusinessException expected) {
+            // expected
+        }
+
+        try {
+            EngineScriptDownloader.extractAndReplaceTargetSafely(
+                    truncatedZip,
+                    ws.resolve("demo-scripts"),
+                    ws,
+                    "demo",
+                    true
+            );
+            fail("Truncated ZIP must not replace existing target directory");
+        } catch (BusinessException expected) {
+            assertTrue("Existing script file must survive failed redownload!", Files.isRegularFile(existingSql));
+            assertEquals("SELECT 'original';", Files.readString(existingSql, StandardCharsets.UTF_8));
+        }
+
+        // Complete valid ZIP atomically swaps out old directory and installs new files
+        int count = EngineScriptDownloader.extractAndReplaceTargetSafely(
+                fullValidZip,
+                ws.resolve("demo-scripts"),
+                ws,
+                "demo",
+                true
+        );
+        assertEquals(1, count);
+        assertFalse("Old file removed after atomic replacement", Files.exists(existingSql));
+        assertEquals(
+                "SELECT 'updated';",
+                Files.readString(ws.resolve("demo-scripts/scripts/db/new.sql"), StandardCharsets.UTF_8)
+        );
+    }
+
     private byte[] createZip(String... pathAndContentPairs) throws Exception {
         ByteArrayOutputStream baos = new ByteArrayOutputStream();
         try (ZipOutputStream zos = new ZipOutputStream(baos, StandardCharsets.UTF_8)) {

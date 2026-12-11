@@ -222,6 +222,105 @@ public class CodexSecurityAndRegressionTest {
         assertEquals(2, matches2.get(0).getLineNumber());
     }
 
+    @Test
+    public void blocksCrossOriginAuthRedirectsResignsSameOriginRedirectsAndScopesCookieOrigins() throws Exception {
+        // 1. Cookie origin matching prevents reusing old workbench cookies on a newly switched workbench URL
+        assertTrue(com.tanner.bip.config.BipCredentialStore.matchesSavedOrigin(
+                "https://env-a.yonyoucloud.com",
+                "https://env-a.yonyoucloud.com/workbench/"
+        ));
+        assertFalse(com.tanner.bip.config.BipCredentialStore.matchesSavedOrigin(
+                "https://env-a.yonyoucloud.com",
+                "https://env-b.yonyoucloud.com"
+        ));
+        assertFalse(com.tanner.bip.config.BipCredentialStore.matchesSavedOrigin(
+                "cookie",
+                "https://env-b.yonyoucloud.com"
+        ));
+        try {
+            com.tanner.bip.client.BipHttpClient.requireCookieTargetMatchesOrigin(
+                    java.net.URI.create("https://evil.example.com/api"),
+                    "https://env-a.yonyoucloud.com"
+            );
+            fail("Mismatched cookie request target must be rejected");
+        } catch (BusinessException expected) {
+            // expected
+        }
+
+        // 2. Spin up two local HTTP servers on distinct ports (distinct origins) to test YYCToken redirect handling
+        java.util.concurrent.atomic.AtomicReference<String> serverBTokens = new java.util.concurrent.atomic.AtomicReference<>();
+        java.util.concurrent.atomic.AtomicReference<String> sameOriginHop2Token = new java.util.concurrent.atomic.AtomicReference<>();
+        java.util.concurrent.atomic.AtomicReference<String> sameOriginHop1Token = new java.util.concurrent.atomic.AtomicReference<>();
+
+        com.sun.net.httpserver.HttpServer serverB = com.sun.net.httpserver.HttpServer.create(new java.net.InetSocketAddress("127.0.0.1", 0), 0);
+        serverB.createContext("/land", exchange -> {
+            serverBTokens.set(exchange.getRequestHeaders().getFirst("YYCToken"));
+            byte[] ok = "{\"ok\":true}".getBytes(StandardCharsets.UTF_8);
+            exchange.sendResponseHeaders(200, ok.length);
+            exchange.getResponseBody().write(ok);
+            exchange.close();
+        });
+        serverB.start();
+
+        com.sun.net.httpserver.HttpServer serverA = com.sun.net.httpserver.HttpServer.create(new java.net.InetSocketAddress("127.0.0.1", 0), 0);
+        int portB = serverB.getAddress().getPort();
+        int portA = serverA.getAddress().getPort();
+
+        serverA.createContext("/cross-redirect", exchange -> {
+            exchange.getResponseHeaders().set("Location", "http://127.0.0.1:" + portB + "/land");
+            exchange.sendResponseHeaders(302, -1);
+            exchange.close();
+        });
+        serverA.createContext("/same-hop1", exchange -> {
+            sameOriginHop1Token.set(exchange.getRequestHeaders().getFirst("YYCToken"));
+            exchange.getResponseHeaders().set("Location", "http://127.0.0.1:" + portA + "/same-hop2?step=2");
+            exchange.sendResponseHeaders(302, -1);
+            exchange.close();
+        });
+        serverA.createContext("/same-hop2", exchange -> {
+            sameOriginHop2Token.set(exchange.getRequestHeaders().getFirst("YYCToken"));
+            byte[] body = "{\"code\":200}".getBytes(StandardCharsets.UTF_8);
+            exchange.sendResponseHeaders(200, body.length);
+            exchange.getResponseBody().write(body);
+            exchange.close();
+        });
+        serverA.start();
+
+        try {
+            // Cross-origin redirect MUST be blocked before contacting serverB with YYCToken
+            try {
+                com.tanner.bip.client.BipHttpClient.getWithAkSk(
+                        "http://127.0.0.1:" + portA + "/cross-redirect",
+                        "ak-test",
+                        "sk-test",
+                        Map.of()
+                );
+                fail("Cross-origin redirect with YYCToken must throw BusinessException");
+            } catch (BusinessException expected) {
+                assertEquals(null, serverBTokens.get());
+            }
+
+            // Same-origin redirect MUST succeed and re-sign YYCToken for the redirected URI query
+            String body = com.tanner.bip.client.BipHttpClient.getWithAkSk(
+                    "http://127.0.0.1:" + portA + "/same-hop1?step=1",
+                    "ak-test",
+                    "sk-test",
+                    Map.of()
+            );
+            assertEquals("{\"code\":200}", body);
+            org.junit.Assert.assertNotNull(sameOriginHop1Token.get());
+            org.junit.Assert.assertNotNull(sameOriginHop2Token.get());
+            org.junit.Assert.assertNotEquals(
+                    "Same-origin redirect to a different query string must re-sign YYCToken",
+                    sameOriginHop1Token.get(),
+                    sameOriginHop2Token.get()
+            );
+        } finally {
+            serverA.stop(0);
+            serverB.stop(0);
+        }
+    }
+
     private static void writeLangJar(Path jarFile, String entryName, String content) throws Exception {
         try (OutputStream fos = Files.newOutputStream(jarFile);
              JarOutputStream jos = new JarOutputStream(fos)) {

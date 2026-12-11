@@ -28,6 +28,8 @@ import java.nio.file.attribute.BasicFileAttributes
 import java.time.LocalDateTime
 import java.time.format.DateTimeFormatter
 import java.util.TreeSet
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 import kotlin.io.path.exists
@@ -41,8 +43,206 @@ import kotlin.io.path.isRegularFile
 object YprArtifactCollector {
 
     const val LOCAL_YMS_APPS_DIR_REL: String = "setup/.yms-apps"
+    const val YMS_CACHE_META_FILE_NAME: String = "_cache-meta.json"
     private val FE_VERSION_TS_FORMATTER: DateTimeFormatter = DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss")
     private val COMPACT_GSON = GsonBuilder().disableHtmlEscaping().serializeNulls().create()
+    private val activeDiscBuilds: MutableSet<Path> = ConcurrentHashMap.newKeySet()
+
+    @JvmStatic
+    fun tryAcquireDiscBuildLock(discDirectory: Path): Boolean {
+        val norm = discDirectory.toAbsolutePath().normalize()
+        return activeDiscBuilds.add(norm)
+    }
+
+    @JvmStatic
+    fun releaseDiscBuildLock(discDirectory: Path) {
+        val norm = discDirectory.toAbsolutePath().normalize()
+        activeDiscBuilds.remove(norm)
+    }
+
+    @JvmStatic
+    @Throws(BusinessException::class)
+    fun requireSafeModuleCode(rawCode: String?): String {
+        val clean = rawCode?.trim().orEmpty()
+        if (!BipSqlModuleScanner.isValidSinglePathSegment(clean)) {
+            throw BusinessException("非法的模块编码（必须为单个安全目录名，禁止包含路径分隔符或 '..'）: '$rawCode'")
+        }
+        return clean
+    }
+
+    @JvmStatic
+    @Throws(BusinessException::class)
+    fun resolveSafePackageModuleDir(discDirectory: Path, rawModuleCode: String): Path {
+        val safeCode = requireSafeModuleCode(rawModuleCode)
+        val packageRoot = discDirectory.toAbsolutePath().normalize().resolve("package").normalize()
+        val resolved = packageRoot.resolve(safeCode).normalize()
+        if (resolved.parent != packageRoot) {
+            throw BusinessException("模块目录越界，已拒绝操作制盘目录外路径: $resolved")
+        }
+        return resolved
+    }
+
+    /**
+     * Creates an isolated per-build staging copy of [sourceDiscDirectory] under `<workspaceRoot>/.yon-devtools/ypr-staging/`
+     * (using fast hard-links with copy fallback for existing `package/`, `scripts/`, `products/`, and `output/` baseline
+     * artifacts) and writes runtime `product.yaml` / `application.properties` (with [runtimeAccessSecret] injected only
+     * inside the ephemeral staging directory, never in [sourceDiscDirectory]).
+     */
+    @JvmStatic
+    @JvmOverloads
+    fun createIsolatedStagingDisc(
+        workspaceRoot: Path,
+        sourceDiscDirectory: Path,
+        runtimeConfig: YprProductYamlModel.YprProductConfig,
+        runtimeAccessSecret: String = ""
+    ): Path {
+        val normSource = sourceDiscDirectory.toAbsolutePath().normalize()
+        val discName = normSource.fileName?.toString().orEmpty().ifBlank { "disc" }
+        val stagingParent = YonDevToolsPaths.ensureProjectWorkDir(workspaceRoot).resolve("ypr-staging")
+        Files.createDirectories(stagingParent)
+        val runTag = "${discName}-${System.currentTimeMillis()}-${UUID.randomUUID().toString().take(8)}"
+        val stagingDir = stagingParent.resolve(runTag).toAbsolutePath().normalize()
+        Files.createDirectories(stagingDir)
+
+        for (sub in listOf("package", "scripts", "products", "output", "setup")) {
+            val srcSub = normSource.resolve(sub)
+            val dstSub = stagingDir.resolve(sub)
+            if (srcSub.isDirectory()) {
+                linkOrCopyDirectoryTree(srcSub, dstSub)
+            } else {
+                Files.createDirectories(dstSub)
+            }
+        }
+
+        val cfgWithRuntimeSecret = runtimeConfig.deepCopy()
+        if (runtimeAccessSecret.isNotBlank()) {
+            cfgWithRuntimeSecret.ymsConfig.ymsConsoleAccessSecret = runtimeAccessSecret.trim()
+        }
+        YprProductYamlModel.saveDiscConfig(stagingDir, cfgWithRuntimeSecret, includeSecrets = true)
+        return stagingDir
+    }
+
+    /**
+     * Syncs only the newly built [selectedModuleCodes] from [stagingDiscDir] back to [sourceDiscDirectory]
+     * without ever deleting unselected modules in [sourceDiscDirectory]`/package/`.
+     */
+    @JvmStatic
+    fun syncSelectedStagedArtifactsToSourceDisc(
+        stagingDiscDir: Path,
+        sourceDiscDirectory: Path,
+        selectedModuleCodes: Collection<String>,
+        syncScriptsAndYmsCache: Boolean = true
+    ) {
+        val normStaging = stagingDiscDir.toAbsolutePath().normalize()
+        val normSource = sourceDiscDirectory.toAbsolutePath().normalize()
+        if (normStaging == normSource) return
+
+        Files.createDirectories(normSource.resolve("package"))
+        for (rawCode in selectedModuleCodes) {
+            val code = rawCode.trim()
+            if (!BipSqlModuleScanner.isValidSinglePathSegment(code)) continue
+            val stagedMod = resolveSafePackageModuleDir(normStaging, code)
+            if (stagedMod.isDirectory()) {
+                val targetMod = resolveSafePackageModuleDir(normSource, code)
+                YonDevToolsPaths.deleteRecursivelyQuietly(targetMod)
+                copyDirectoryTree(stagedMod, targetMod)
+            }
+        }
+        if (syncScriptsAndYmsCache) {
+            val stagedScripts = normStaging.resolve("scripts")
+            if (stagedScripts.isDirectory()) {
+                syncDatabaseScripts(stagedScripts, normSource.resolve("scripts"))
+            }
+            val stagedYmsCache = normStaging.resolve(LOCAL_YMS_APPS_DIR_REL)
+            val targetYmsCache = normSource.resolve(LOCAL_YMS_APPS_DIR_REL)
+            if (stagedYmsCache.isDirectory()) {
+                YonDevToolsPaths.deleteRecursivelyQuietly(targetYmsCache)
+                copyDirectoryTree(stagedYmsCache, targetYmsCache)
+            }
+        }
+    }
+
+    /**
+     * Copies newly produced (and normalized) `.tar.gz` archives from `<stagingDiscDir>/output/...`
+     * back into `<sourceDiscDirectory>/output/...`, returning their final paths in [sourceDiscDirectory].
+     */
+    @JvmStatic
+    fun publishProducedArchivesToSourceDisc(
+        producedArchivesInStaging: List<Path>,
+        stagingDiscDir: Path,
+        sourceDiscDirectory: Path
+    ): List<Path> {
+        val stagingOut = stagingDiscDir.toAbsolutePath().normalize().resolve("output").normalize()
+        val targetOut = sourceDiscDirectory.toAbsolutePath().normalize().resolve("output").normalize()
+        if (stagingOut == targetOut) return producedArchivesInStaging
+
+        val published = ArrayList<Path>(producedArchivesInStaging.size)
+        for (stagedArchive in producedArchivesInStaging) {
+            val normArchive = stagedArchive.toAbsolutePath().normalize()
+            val rel = if (normArchive.startsWith(stagingOut)) {
+                stagingOut.relativize(normArchive)
+            } else {
+                normArchive.fileName
+            }
+            val dest = targetOut.resolve(rel).normalize()
+            if (!dest.startsWith(targetOut)) {
+                throw BusinessException("归档输出路径越界: $dest")
+            }
+            Files.createDirectories(dest.parent)
+            val tmpDest = dest.parent.resolve(".${dest.fileName}.tmp")
+            try {
+                Files.copy(normArchive, tmpDest, StandardCopyOption.REPLACE_EXISTING)
+                Files.move(tmpDest, dest, StandardCopyOption.REPLACE_EXISTING)
+            } finally {
+                Files.deleteIfExists(tmpDest)
+            }
+            published.add(dest)
+        }
+        return published
+    }
+
+    private fun linkOrCopyDirectoryTree(sourceDir: Path, targetDir: Path) {
+        Files.walkFileTree(sourceDir, object : SimpleFileVisitor<Path>() {
+            override fun preVisitDirectory(dir: Path, attrs: BasicFileAttributes): FileVisitResult {
+                val rel = sourceDir.relativize(dir)
+                Files.createDirectories(targetDir.resolve(rel))
+                return FileVisitResult.CONTINUE
+            }
+
+            override fun visitFile(file: Path, attrs: BasicFileAttributes): FileVisitResult {
+                if (file.fileName?.toString() == ".DS_Store") return FileVisitResult.CONTINUE
+                val rel = sourceDir.relativize(file)
+                val dest = targetDir.resolve(rel)
+                Files.createDirectories(dest.parent)
+                Files.deleteIfExists(dest)
+                try {
+                    Files.createLink(dest, file)
+                } catch (_: Exception) {
+                    Files.copy(file, dest, StandardCopyOption.REPLACE_EXISTING)
+                }
+                return FileVisitResult.CONTINUE
+            }
+        })
+    }
+
+    private fun copyDirectoryTree(sourceDir: Path, targetDir: Path) {
+        Files.walkFileTree(sourceDir, object : SimpleFileVisitor<Path>() {
+            override fun preVisitDirectory(dir: Path, attrs: BasicFileAttributes): FileVisitResult {
+                val rel = sourceDir.relativize(dir)
+                Files.createDirectories(targetDir.resolve(rel))
+                return FileVisitResult.CONTINUE
+            }
+
+            override fun visitFile(file: Path, attrs: BasicFileAttributes): FileVisitResult {
+                if (file.fileName?.toString() == ".DS_Store") return FileVisitResult.CONTINUE
+                val rel = sourceDir.relativize(file)
+                val dest = targetDir.resolve(rel)
+                Files.createDirectories(dest.parent)
+                Files.copy(file, dest, StandardCopyOption.REPLACE_EXISTING)
+                return FileVisitResult.CONTINUE
+            }
+        })
+    }
 
     @JvmStatic
     @JvmOverloads
@@ -73,7 +273,14 @@ object YprArtifactCollector {
         }
 
         // 1. Sync explicit or default workspace raw script directory (preserving YPR top-level subdirs like 0270_iuap_metadata/)
-        stageWorkspaceAndExternalScripts(workspaceRoot, discDirectory, scriptSourceDirectory, legacyV1Jar)
+        val allowedSqlCodes = sqlModules.map { it.moduleCode.trim() }.filter { it.isNotEmpty() }.toSet()
+        stageWorkspaceAndExternalScripts(
+            workspaceRoot,
+            discDirectory,
+            scriptSourceDirectory,
+            legacyV1Jar,
+            allowedSqlCodes
+        )
 
         // 2. Sync per-module database scripts if present
         backendModules.forEach { ms ->
@@ -103,7 +310,8 @@ object YprArtifactCollector {
         discDirectory: Path,
         legacyV1Jar: Boolean
     ) {
-        val pkgDbRoot = discDirectory.resolve("package").resolve(ms.moduleName).resolve("db")
+        val safeModDir = resolveSafePackageModuleDir(discDirectory, ms.moduleName)
+        val pkgDbRoot = safeModDir.resolve("db")
         YonDevToolsPaths.deleteRecursivelyQuietly(pkgDbRoot)
 
         val moduleScriptsDir = listOf(
@@ -196,9 +404,10 @@ object YprArtifactCollector {
     ): Int {
         var totalCopied = 0
         for (sqlMod in sqlModules) {
-            val code = sqlMod.moduleCode.trim()
-            if (code.isEmpty()) continue
-            val pkgModDir = discDirectory.resolve("package").resolve(code)
+            val rawCode = sqlMod.moduleCode.trim()
+            if (rawCode.isEmpty()) continue
+            val code = requireSafeModuleCode(rawCode)
+            val pkgModDir = resolveSafePackageModuleDir(discDirectory, code)
             YonDevToolsPaths.deleteRecursivelyQuietly(pkgModDir)
             Files.createDirectories(pkgModDir)
 
@@ -259,10 +468,17 @@ object YprArtifactCollector {
         workspaceRoot: Path,
         discDirectory: Path,
         scriptSourceDirectory: Path? = null,
-        legacyV1Jar: Boolean = false
+        legacyV1Jar: Boolean = false,
+        allowedSqlModuleCodes: Set<String>? = null
     ) {
         if (scriptSourceDirectory != null) {
-            syncExternalScriptSourceToDisc(scriptSourceDirectory, discDirectory, workspaceRoot, legacyV1Jar)
+            syncExternalScriptSourceToDisc(
+                scriptSourceDirectory,
+                discDirectory,
+                workspaceRoot,
+                legacyV1Jar,
+                allowedSqlModuleCodes
+            )
         } else {
             val rawScriptsDir = workspaceRoot.resolve("scripts")
             if (rawScriptsDir.isDirectory() && !BipSqlModuleScanner.isSqlScriptModuleDirectory(rawScriptsDir)) {
@@ -283,7 +499,8 @@ object YprArtifactCollector {
         scriptSourceDir: Path?,
         discDirectory: Path,
         workspaceRoot: Path? = null,
-        legacyV1Jar: Boolean = false
+        legacyV1Jar: Boolean = false,
+        allowedSqlModuleCodes: Set<String>? = null
     ): Int {
         if (scriptSourceDir == null) return 0
         val normalizedSrc = scriptSourceDir.toAbsolutePath().normalize()
@@ -294,8 +511,15 @@ object YprArtifactCollector {
         if (!normalizedSrc.exists() || !normalizedSrc.isDirectory()) {
             return 0
         }
+        BipSqlModuleScanner.findInvalidSqlModuleNameAt(normalizedSrc)?.let { badCode ->
+            throw BusinessException("SQL 模块 module.xml 中的模块编码非法，已拒绝归集: '$badCode'")
+        }
         // If pointed at an official `<pkgCode>-scripts` SQL module, stage it into `package/<moduleCode>/`
+        // ONLY when no module selection filter is active or the SQL module itself is explicitly selected!
         BipSqlModuleScanner.detectSqlModuleAt(normalizedSrc)?.let { sqlMod ->
+            if (allowedSqlModuleCodes != null && sqlMod.moduleCode !in allowedSqlModuleCodes) {
+                return 0
+            }
             return stageSqlScriptModules(listOf(sqlMod), discDirectory, legacyV1Jar)
         }
         val targetScriptsDir = discDirectory.resolve("scripts").toAbsolutePath().normalize()
@@ -345,28 +569,110 @@ object YprArtifactCollector {
 
         val envCode = discCfg?.ymsConfig?.ymsConsoleEnv?.trim()?.takeIf { it.isNotEmpty() }
             ?: settings.state.envCode.ifBlank { "dev" }
+        val tenantId = discCfg?.ymsConfig?.ymsConsoleTenantId?.trim().orEmpty()
         val ak = discCfg?.ymsConfig?.ymsConsoleAccessKey?.trim()?.takeIf { it.isNotEmpty() }
             ?: settings.state.accessKey.trim()
         val sk = discCfg?.ymsConfig?.ymsConsoleAccessSecret?.trim()?.takeIf { it.isNotEmpty() }
             ?: BipCredentialStore.getAccessSecret(project).trim()
 
+        val appsDir = discDirectory.resolve(LOCAL_YMS_APPS_DIR_REL)
+        val expectedScope = computeYmsCacheScope(origin, envCode, tenantId)
+        invalidateMismatchedYmsAppsCache(appsDir, expectedScope)
+
         val candidates = BipEndpointResolver.buildYprGenerateYmsJsonCandidateUrls(origin)
         if (candidates.isEmpty()) return null
 
-        val appsDir = discDirectory.resolve(LOCAL_YMS_APPS_DIR_REL)
         Files.createDirectories(appsDir)
+        writeYmsCacheScopeMeta(appsDir, origin, envCode, tenantId)
 
         indicator?.text = "正在拉取平台微服务出盘配置 (generate/ymsjson)…"
-        var anySaved = false
+        var anyAvailable = false
+        val reusedCachedApps = mutableListOf<String>()
         for (appCode in cleanCodes) {
+            if (!BipSqlModuleScanner.isValidSinglePathSegment(appCode)) continue
+            val targetJsonFile = appsDir.resolve("$appCode.json")
             val reqJson = buildGenerateYmsJsonRequestBody(listOf(appCode), envCode, onlyModule = true)
             val treeArrayJson = fetchSingleAppYmsTreeJson(project, candidates, origin, reqJson, ak, sk)
             if (!treeArrayJson.isNullOrBlank()) {
-                Files.writeString(appsDir.resolve("$appCode.json"), treeArrayJson, StandardCharsets.UTF_8)
-                anySaved = true
+                Files.writeString(targetJsonFile, treeArrayJson, StandardCharsets.UTF_8)
+                anyAvailable = true
+            } else if (targetJsonFile.isRegularFile()) {
+                reusedCachedApps.add(appCode)
+                anyAvailable = true
             }
         }
-        return if (anySaved) appsDir else null
+        if (reusedCachedApps.isNotEmpty()) {
+            indicator?.text = "平台离线或拉取失败，已复用同环境缓存配置 ($origin / $envCode): ${reusedCachedApps.joinToString(", ")}"
+        }
+        return if (anyAvailable) appsDir else null
+    }
+
+    @JvmStatic
+    fun computeYmsCacheScope(origin: String?, envCode: String?, tenantId: String? = ""): String {
+        val normOrigin = BipEndpointResolver.normalizeOrigin(origin.orEmpty()).lowercase()
+        val normEnv = envCode?.trim().orEmpty().ifEmpty { "dev" }
+        val normTenant = tenantId?.trim().orEmpty()
+        return "$normOrigin|$normEnv|$normTenant"
+    }
+
+    @JvmStatic
+    fun writeYmsCacheScopeMeta(appsDir: Path, origin: String, envCode: String, tenantId: String = "") {
+        Files.createDirectories(appsDir)
+        val meta = JsonObject().apply {
+            addProperty("scope", computeYmsCacheScope(origin, envCode, tenantId))
+            addProperty("origin", BipEndpointResolver.normalizeOrigin(origin))
+            addProperty("env", envCode.trim().ifEmpty { "dev" })
+            addProperty("tenantId", tenantId.trim())
+        }
+        Files.writeString(appsDir.resolve(YMS_CACHE_META_FILE_NAME), COMPACT_GSON.toJson(meta), StandardCharsets.UTF_8)
+    }
+
+    @JvmStatic
+    fun isYmsAppsCacheScopeCompatible(
+        appsDir: Path,
+        origin: String?,
+        envCode: String?,
+        tenantId: String? = ""
+    ): Boolean {
+        val metaFile = appsDir.resolve(YMS_CACHE_META_FILE_NAME)
+        if (!metaFile.isRegularFile()) {
+            // Unscoped legacy/manual fixtures without _cache-meta.json remain readable unless an active origin changed it
+            return true
+        }
+        val recordedScope = runCatching {
+            val obj = JsonParser.parseString(Files.readString(metaFile, StandardCharsets.UTF_8)).asJsonObject
+            obj.get("scope")?.asString.orEmpty()
+        }.getOrDefault("")
+        if (recordedScope.isEmpty()) return false
+        val expectedOrigin = BipEndpointResolver.normalizeOrigin(origin.orEmpty())
+        if (expectedOrigin.isEmpty()) return true
+        return recordedScope == computeYmsCacheScope(expectedOrigin, envCode, tenantId)
+    }
+
+    @JvmStatic
+    fun invalidateMismatchedYmsAppsCache(appsDir: Path, expectedScope: String): Boolean {
+        if (!appsDir.isDirectory()) return false
+        val metaFile = appsDir.resolve(YMS_CACHE_META_FILE_NAME)
+        val recordedScope = if (metaFile.isRegularFile()) {
+            runCatching {
+                JsonParser.parseString(Files.readString(metaFile, StandardCharsets.UTF_8))
+                    .asJsonObject.get("scope")?.asString.orEmpty()
+            }.getOrDefault("")
+        } else {
+            ""
+        }
+        if (recordedScope == expectedScope && recordedScope.isNotEmpty()) {
+            return false
+        }
+        // Either unscoped legacy cache from a previous version or scope changed -> purge cached *.json files
+        runCatching {
+            Files.list(appsDir).use { stream ->
+                stream.filter { it.isRegularFile() && it.fileName.toString().endsWith(".json") }
+                    .toList()
+                    .forEach { Files.deleteIfExists(it) }
+            }
+        }
+        return true
     }
 
     @JvmStatic
@@ -560,8 +866,8 @@ object YprArtifactCollector {
     @JvmStatic
     fun stageBackendWarFile(discDirectory: Path, warFile: Path): Path {
         val fileName = warFile.fileName.toString()
-        val moduleCode = fileName.removeSuffix("-module.war").removeSuffix(".war")
-        val targetDir = discDirectory.resolve("package").resolve(moduleCode)
+        val moduleCode = requireSafeModuleCode(fileName.removeSuffix("-module.war").removeSuffix(".war"))
+        val targetDir = resolveSafePackageModuleDir(discDirectory, moduleCode)
         Files.createDirectories(targetDir)
         val targetWar = targetDir.resolve(fileName)
         Files.copy(warFile, targetWar, StandardCopyOption.REPLACE_EXISTING)
@@ -581,10 +887,11 @@ object YprArtifactCollector {
         if (cleanCode.isEmpty()) {
             throw BusinessException("前端应用编码不能为空")
         }
+        requireSafeModuleCode(cleanCode)
         val outputBuildDir = locateFrontendDistDir(feDirectory)
             ?: throw BusinessException("未在前端工程 $feDirectory 下找到构建输出目录 (dist / build / yonyoucloud-buildproduct)")
 
-        val targetAppDir = discDirectory.resolve("package").resolve(cleanCode)
+        val targetAppDir = resolveSafePackageModuleDir(discDirectory, cleanCode)
         Files.createDirectories(targetAppDir)
         val zipPath = targetAppDir.resolve("$cleanCode.zip")
 
@@ -830,14 +1137,17 @@ object YprArtifactCollector {
         feDir: Path,
         registryUrl: String? = null
     ): GeneralCommandLine {
-        val configuredNodeDir = BipProjectSettings.getInstance(project).state.nodeBinDirectoryPath
+        val state = BipProjectSettings.getInstance(project).state
+        val configuredNodeDir = state.nodeBinDirectoryPath
         val nodeExe = BipFrontendDepsService.resolveNodeExecutable(configuredNodeDir)
         return BipFrontendDepsService.createIsolatedNodeCommandLine(
             executable = nodeExe,
             workingDir = feDir,
             args = listOf("build.js"),
             configuredNodeDir = configuredNodeDir,
-            registryUrl = registryUrl
+            registryUrl = registryUrl,
+            skipSslVerify = state.npmSkipSslVerify,
+            extraCaCertsPath = state.nodeExtraCaCertsPath
         )
     }
 

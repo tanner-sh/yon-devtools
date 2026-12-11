@@ -350,4 +350,142 @@ public class YprArtifactCollectorAndCtlTest {
         );
         assertFalse(YprArtifactCollector.usesYmsSimplifyPlugin(legacyMod));
     }
+
+    @Test
+    public void rejectsPathTraversalSqlModuleCodesAndIsolatesPatchBuildStagingAndYmsCacheScope() throws Exception {
+        Path ws = tempFolder.newFolder("ypr-sec-ws").toPath();
+        Path victimOutside = Files.createDirectories(ws.resolve("disks/victim-file-dir"));
+        Path victimMarker = Files.writeString(victimOutside.resolve("must-survive.txt"), "safe", StandardCharsets.UTF_8);
+
+        // 1. Malicious module.xml name containing traversal segments must never escape package/
+        Path maliciousSqlDir = Files.createDirectories(ws.resolve("bad-scripts"));
+        Files.writeString(
+                maliciousSqlDir.resolve("module.xml"),
+                "<module name=\"../../victim-file-dir\" description=\"bad\"><service_type>sql</service_type></module>",
+                StandardCharsets.UTF_8
+        );
+        Files.writeString(Files.createDirectories(maliciousSqlDir.resolve("db")).resolve("DBDescribe.xml"), "<s/>", StandardCharsets.UTF_8);
+
+        assertEquals(null, BipSqlModuleScanner.detectSqlModuleAt(maliciousSqlDir));
+        List<BipSqlModuleScanner.SqlScriptModule> scanned = BipSqlModuleScanner.scanWorkspace(ws);
+        assertEquals(1, scanned.size());
+        assertEquals("Falls back to safe directory name instead of traversal code", "bad-scripts", scanned.get(0).getModuleCode());
+
+        Path sourceDisc = Files.createDirectories(ws.resolve("disks/c-prod"));
+        org.junit.Assert.assertThrows(
+                BusinessException.class,
+                () -> YprArtifactCollector.stageSqlScriptModules(
+                        List.of(new BipSqlModuleScanner.SqlScriptModule("../../victim-file-dir", "bad", maliciousSqlDir)),
+                        sourceDisc,
+                        false
+                )
+        );
+        assertTrue("Directory outside package/ must remain untouched", Files.isRegularFile(victimMarker));
+
+        // 2. Patch staging isolation preserves unselected existing artifacts in source disc even if build prunes or fails
+        Path srcPkg = Files.createDirectories(sourceDisc.resolve("package"));
+        Path existingBeWar = Files.writeString(
+                Files.createDirectories(srcPkg.resolve("mod-be")).resolve("mod-be-module.war"),
+                "war-v1",
+                StandardCharsets.UTF_8
+        );
+        Path existingFeZip = Files.writeString(
+                Files.createDirectories(srcPkg.resolve("mod-fe")).resolve("mod-fe.zip"),
+                "fe-zip-v1",
+                StandardCharsets.UTF_8
+        );
+        Path manualCustom = Files.writeString(
+                Files.createDirectories(srcPkg.resolve("manual-addon")).resolve("addon.zip"),
+                "custom",
+                StandardCharsets.UTF_8
+        );
+
+        YprProductYamlModel.YprProductConfig cfg = YprProductYamlModel.createPresetDiscConfig("c-prod", "demo_v6");
+        cfg.getYmsConfig().setYmsConsoleUrl("https://env-a.example.com");
+        cfg.getYmsConfig().setYmsConsoleEnv("dev");
+        YprProductYamlModel.saveDiscConfig(sourceDisc, cfg);
+
+        assertTrue(YprArtifactCollector.tryAcquireDiscBuildLock(sourceDisc));
+        assertFalse("Concurrent build on the same disc must be blocked", YprArtifactCollector.tryAcquireDiscBuildLock(sourceDisc));
+        try {
+            Path stagingDisc = YprArtifactCollector.createIsolatedStagingDisc(ws, sourceDisc, cfg, "ephemeral-runtime-sk");
+            assertTrue("Ephemeral staging product.yaml receives runtime SK for ypr-ctl",
+                    Files.readString(stagingDisc.resolve("product.yaml"), StandardCharsets.UTF_8).contains("ephemeral-runtime-sk"));
+            assertFalse("Source disc product.yaml never contains plaintext SK",
+                    Files.readString(sourceDisc.resolve("product.yaml"), StandardCharsets.UTF_8).contains("ephemeral-runtime-sk"));
+
+            // Strict patch prune in staging keeps only mod-be
+            YprArtifactCollector.pruneUnselectedPackageDirs(
+                    stagingDisc,
+                    List.of("mod-be"),
+                    List.of("mod-be", "mod-fe"),
+                    true
+            );
+            assertFalse(Files.exists(stagingDisc.resolve("package/mod-fe")));
+            assertFalse(Files.exists(stagingDisc.resolve("package/manual-addon")));
+
+            // Malicious external SQL module source with traversal module.xml name must be rejected outright
+            org.junit.Assert.assertThrows(
+                    BusinessException.class,
+                    () -> YprArtifactCollector.syncExternalScriptSourceToDisc(
+                            maliciousSqlDir,
+                            stagingDisc,
+                            ws,
+                            false,
+                            Set.of("mod-be")
+                    )
+            );
+
+            // Valid but unselected external SQL module source must NOT sneak back into patch package/
+            Path unselectedSqlDir = Files.createDirectories(ws.resolve("extra-unselected-scripts"));
+            Files.writeString(
+                    unselectedSqlDir.resolve("module.xml"),
+                    "<module name=\"extra-unselected-scripts\" description=\"extra\"><service_type>sql</service_type></module>",
+                    StandardCharsets.UTF_8
+            );
+            Files.writeString(Files.createDirectories(unselectedSqlDir.resolve("db")).resolve("DBDescribe.xml"), "<s/>", StandardCharsets.UTF_8);
+            int skippedUnselectedSql = YprArtifactCollector.syncExternalScriptSourceToDisc(
+                    unselectedSqlDir,
+                    stagingDisc,
+                    ws,
+                    false,
+                    Set.of()
+            );
+            assertEquals(0, skippedUnselectedSql);
+            assertFalse(Files.exists(stagingDisc.resolve("package/extra-unselected-scripts")));
+
+            // Syncing selected staged artifacts back to sourceDisc keeps unselected WAR/ZIP/addon intact!
+            Files.writeString(stagingDisc.resolve("package/mod-be/mod-be-module.war"), "war-v2", StandardCharsets.UTF_8);
+            YprArtifactCollector.syncSelectedStagedArtifactsToSourceDisc(stagingDisc, sourceDisc, List.of("mod-be"), true);
+            assertEquals("war-v2", Files.readString(existingBeWar, StandardCharsets.UTF_8));
+            assertTrue("Unselected FE zip in source disc must survive patch build!", Files.isRegularFile(existingFeZip));
+            assertTrue("Manual addon in source disc must survive patch build!", Files.isRegularFile(manualCustom));
+
+            // Publish archive from staging output back to source disc output
+            Path stagedTar = Files.createDirectories(stagingDisc.resolve("output/Patch")).resolve("patch.tar.gz");
+            Files.writeString(stagedTar, "tar-bytes", StandardCharsets.UTF_8);
+            List<Path> published = YprArtifactCollector.publishProducedArchivesToSourceDisc(
+                    List.of(stagedTar), stagingDisc, sourceDisc
+            );
+            assertEquals(1, published.size());
+            assertTrue(Files.isRegularFile(sourceDisc.resolve("output/Patch/patch.tar.gz")));
+        } finally {
+            YprArtifactCollector.releaseDiscBuildLock(sourceDisc);
+        }
+        assertTrue("Lock can be acquired again after release", YprArtifactCollector.tryAcquireDiscBuildLock(sourceDisc));
+        YprArtifactCollector.releaseDiscBuildLock(sourceDisc);
+
+        // 3. YMS cache scope invalidation across environment / URL switches
+        Path ymsApps = Files.createDirectories(sourceDisc.resolve(YprArtifactCollector.LOCAL_YMS_APPS_DIR_REL));
+        YprArtifactCollector.writeYmsCacheScopeMeta(ymsApps, "https://env-a.example.com", "dev", "t1");
+        Files.writeString(ymsApps.resolve("mod-be.json"), "[{\"treeVo\":{\"env\":\"A\"}}]", StandardCharsets.UTF_8);
+
+        assertTrue(YprArtifactCollector.isYmsAppsCacheScopeCompatible(ymsApps, "https://env-a.example.com", "dev", "t1"));
+        assertFalse(YprArtifactCollector.isYmsAppsCacheScopeCompatible(ymsApps, "https://env-b.example.com", "dev", "t1"));
+        assertFalse(YprArtifactCollector.isYmsAppsCacheScopeCompatible(ymsApps, "https://env-a.example.com", "prod", "t1"));
+
+        String newScope = YprArtifactCollector.computeYmsCacheScope("https://env-b.example.com", "prod", "t2");
+        assertTrue(YprArtifactCollector.invalidateMismatchedYmsAppsCache(ymsApps, newScope));
+        assertFalse("Stale cached JSON from previous environment must be purged", Files.exists(ymsApps.resolve("mod-be.json")));
+    }
 }

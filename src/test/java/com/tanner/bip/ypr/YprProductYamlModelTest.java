@@ -342,4 +342,61 @@ public class YprProductYamlModelTest {
         assertTrue(renderedProps.contains("version=0.2507"));
         assertTrue(renderedProps.contains("innerCode=10405002507"));
     }
+
+    @Test
+    public void omitsPlaintextAccessSecretOnDiskAndPreservesUnknownYamlExtensionFields() throws Exception {
+        String yamlWithExtensionsAndSecret = """
+                code: c-ext-demo
+                name: 扩展字段保留盘
+                showVersion: c.6.0.2605
+                productLineCode: c
+                customRootFlag: keep-me
+                customBuildMeta:
+                  owner: team-fi
+                  channel: canary
+                ymsConfig:
+                  ymsConsoleUrl: https://yms.example.com
+                  ymsConsoleEnv: test
+                  ymsConsoleAccessKey: ak-live
+                  ymsConsoleAccessSecret: top-secret-sk-value
+                  ymsConsoleTenantId: t-100
+                  authenticationMethod: AKAS
+                  customYmsTimeout: 90
+                dependencies:
+                  - code: mod-be
+                    name: 后端
+                    installFlag: true
+                    customDepTag: core-service
+                """;
+
+        YprProductYamlModel.YprProductConfig parsed = YprProductYamlModel.fromYaml(yamlWithExtensionsAndSecret);
+        assertEquals("top-secret-sk-value", parsed.getYmsConfig().getYmsConsoleAccessSecret());
+        assertEquals("keep-me", parsed.getExtraFields().get("customRootFlag"));
+        assertEquals(90, parsed.getYmsConfig().getExtraFields().get("customYmsTimeout"));
+        assertEquals("core-service", parsed.getDependencies().get(0).getExtraFields().get("customDepTag"));
+
+        // Default persistence to disks/<disc>/product.yaml MUST strip plaintext AccessSecret while keeping extensions
+        Path discDir = tempFolder.newFolder("disc-no-secret").toPath();
+        Files.createDirectories(discDir.resolve("setup"));
+        Files.writeString(discDir.resolve("setup/yms.json"), "{}", StandardCharsets.UTF_8);
+        YprProductYamlModel.saveDiscConfig(discDir, parsed);
+
+        String savedYaml = Files.readString(discDir.resolve("product.yaml"), StandardCharsets.UTF_8);
+        String savedProps = Files.readString(discDir.resolve("application.properties"), StandardCharsets.UTF_8);
+        assertFalse("product.yaml on disk must not contain plaintext AccessSecret", savedYaml.contains("top-secret-sk-value"));
+        assertFalse("application.properties on disk must not contain plaintext AccessSecret", savedProps.contains("top-secret-sk-value"));
+        assertTrue(savedYaml.contains("customRootFlag: keep-me"));
+        assertTrue(savedYaml.contains("owner: team-fi"));
+        assertTrue(savedYaml.contains("customYmsTimeout: 90"));
+        assertTrue(savedYaml.contains("customDepTag: core-service"));
+
+        // Legacy plaintext secret scrubbing extracts (ak, sk) and rewrites file without secret
+        Files.writeString(discDir.resolve("product.yaml"), yamlWithExtensionsAndSecret, StandardCharsets.UTF_8);
+        kotlin.Pair<String, String> scrubbed = YprProductYamlModel.extractAndScrubPlaintextSecret(discDir);
+        assertNotNull(scrubbed);
+        assertEquals("ak-live", scrubbed.getFirst());
+        assertEquals("top-secret-sk-value", scrubbed.getSecond());
+        assertFalse(Files.readString(discDir.resolve("product.yaml"), StandardCharsets.UTF_8).contains("top-secret-sk-value"));
+        assertNull("Second scrub returns null once secret is cleared", YprProductYamlModel.extractAndScrubPlaintextSecret(discDir));
+    }
 }

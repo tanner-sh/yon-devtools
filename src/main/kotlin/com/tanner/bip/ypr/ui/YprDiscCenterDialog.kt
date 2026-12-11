@@ -414,6 +414,16 @@ class YprDiscCenterDialog(private val project: Project) : DialogWrapper(project,
             return
         }
         val discDir = materializeCurrentDiscDirectory() ?: return
+        val discName = discDir.fileName.toString()
+        if (!YprArtifactCollector.tryAcquireDiscBuildLock(discDir)) {
+            Messages.showWarningDialog(
+                project,
+                "产品盘 [$discName] 当前已有制盘或补丁构建任务正在运行，请等待当前任务完成后再启动新构建。",
+                "产品盘正在构建中"
+            )
+            return
+        }
+
         val scriptSourceDir = scriptSourceDirField.text.trim().takeIf { it.isNotEmpty() }?.let { Paths.get(it) }
         BipProjectSettings.getInstance(project).state.yprScriptSourceDir = scriptSourceDirField.text.trim()
         val selectedUnits = collectSelectedUnits()
@@ -435,110 +445,184 @@ class YprDiscCenterDialog(private val project: Project) : DialogWrapper(project,
         LocalFileSystem.getInstance().refreshAndFindFileByNioFile(stdXmlPath)
         val prodCode = productCodeField.text.trim()
         val prodName = productNameField.text.trim()
+        val runtimeConfigSnapshot = loadedConfig.deepCopy()
+        val runtimeSecret = BipCredentialStore.getAccessSecret(project).trim()
 
         super.doOKAction()
+
+        var stagingDiscRef: Path? = null
+        val cleanupBuildWorkspace = {
+            stagingDiscRef?.let { YonDevToolsPaths.deleteRecursivelyQuietly(it) }
+            YprArtifactCollector.releaseDiscBuildLock(discDir)
+        }
 
         UapBackgroundTasks.run(
             project = project,
             title = "正在准备旗舰版 YPR 制品归集与制盘引擎…",
             backgroundWork = { indicator ->
-                val settingsXml = BipMavenSettingsService.ensureAndBindProjectMavenSettings(project, overwriteExisting = false)
-                val yprCtlJar = YprCtlMavenResolver.resolveYprCtlJar(project, indicator)
-                val isLegacyV1 = YprCtlMavenResolver.isLegacyV1YprCtlJar(yprCtlJar)
+                try {
+                    val settingsXml = BipMavenSettingsService.ensureAndBindProjectMavenSettings(project, overwriteExisting = false)
+                    val yprCtlJar = YprCtlMavenResolver.resolveYprCtlJar(project, indicator)
+                    val isLegacyV1 = YprCtlMavenResolver.isLegacyV1YprCtlJar(yprCtlJar)
 
-                YprArtifactCollector.pruneUnselectedPackageDirs(
-                    discDirectory = discDir,
-                    selectedModuleCodes = selectedCodes,
-                    knownWorkspaceModuleCodes = allKnownCodes,
-                    strictSelectedOnly = strictPatchPrune
-                )
-                val beList = selectedUnits.mapNotNull { it.backendModule }
-                val feList = selectedUnits.mapNotNull { it.frontendProject }
-                val sqlList = selectedUnits.mapNotNull { it.sqlModule }
-                if (shouldRebuild && selectedUnits.isNotEmpty()) {
-                    YprArtifactCollector.stageSelectedArtifacts(
-                        project = project,
-                        discDirectory = discDir,
-                        backendModules = beList,
-                        frontendProjects = feList,
+                    val stagingDiscDir = YprArtifactCollector.createIsolatedStagingDisc(
                         workspaceRoot = workspaceRoot,
-                        indicator = indicator,
-                        scriptSourceDirectory = scriptSourceDir,
-                        sqlModules = sqlList,
-                        legacyV1Jar = isLegacyV1
+                        sourceDiscDirectory = discDir,
+                        runtimeConfig = runtimeConfigSnapshot,
+                        runtimeAccessSecret = runtimeSecret
                     )
-                } else {
-                    if (sqlList.isNotEmpty()) {
-                        YprArtifactCollector.stageSqlScriptModules(sqlList, discDir, isLegacyV1)
-                    }
-                    beList.forEach { ms ->
-                        YprArtifactCollector.stageBackendModulePackageDbScripts(ms, discDir, isLegacyV1)
-                    }
-                    if (scriptSourceDir != null) {
-                        YprArtifactCollector.syncExternalScriptSourceToDisc(scriptSourceDir, discDir, workspaceRoot, isLegacyV1)
-                    }
-                    YprArtifactCollector.prefetchDiscYmsJson(project, discDir, selectedCodes, indicator)
-                    YprArtifactCollector.purgeDsStoreFiles(discDir.resolve("package"))
-                    YprArtifactCollector.purgeDsStoreFiles(discDir.resolve("scripts"))
-                }
+                    stagingDiscRef = stagingDiscDir
 
-                val req = YprCtlMavenResolver.YprCtlRequest(
-                    mode = mode,
-                    discDirectory = discDir,
-                    settingsXmlPath = settingsXml,
-                    modules = selectedCodes,
-                    baselineProductSerialNum = serialNum,
-                    baselineVersion = baselineVer,
-                    localYprRepoPath = yprRepo,
-                    productCode = prodCode,
-                    productName = prodName,
-                    patchUsage = usage,
-                    showVersion = showVer
-                )
-                val outDir = discDir.resolve("output")
-                val beforeSnapshot = YprCtlMavenResolver.snapshotOutputArchives(outDir)
-                YprCtlMavenResolver.buildJavaExecutionCommandLine(project, yprCtlJar, req) to beforeSnapshot
-            },
-            onSuccess = { (javaCmd, beforeSnapshot) ->
-                val discName = discDir.fileName.toString()
-                val outDir = discDir.resolve("output")
-                BipProcessConsoleRunner.runInRunToolWindow(
-                    project = project,
-                    tabTitle = "YonBIP YPR:${mode.name} ($discName / $showVer)",
-                    commandLine = javaCmd
-                ) { exitCode ->
-                    val verification = YprCtlMavenResolver.verifyBuildOutcome(exitCode, outDir, beforeSnapshot)
-                    if (!verification.success) {
-                        LocalFileSystem.getInstance().refreshAndFindFileByNioFile(outDir)?.refresh(true, true)
-                        UapNotifications.error(
-                            project,
-                            "旗舰版 YPR 构建失败 ($discName)",
-                            verification.failureReason
+                    // Prune unselected packages ONLY in the isolated staging directory so existing artifacts
+                    // in disks/<discName>/package/ are never destroyed on patch builds or build failures!
+                    YprArtifactCollector.pruneUnselectedPackageDirs(
+                        discDirectory = stagingDiscDir,
+                        selectedModuleCodes = selectedCodes,
+                        knownWorkspaceModuleCodes = allKnownCodes,
+                        strictSelectedOnly = strictPatchPrune
+                    )
+                    val beList = selectedUnits.mapNotNull { it.backendModule }
+                    val feList = selectedUnits.mapNotNull { it.frontendProject }
+                    val sqlList = selectedUnits.mapNotNull { it.sqlModule }
+                    val allowedSqlCodes = sqlList.map { it.moduleCode.trim() }.filter { it.isNotEmpty() }.toSet()
+
+                    if (shouldRebuild && selectedUnits.isNotEmpty()) {
+                        YprArtifactCollector.stageSelectedArtifacts(
+                            project = project,
+                            discDirectory = stagingDiscDir,
+                            backendModules = beList,
+                            frontendProjects = feList,
+                            workspaceRoot = workspaceRoot,
+                            indicator = indicator,
+                            scriptSourceDirectory = scriptSourceDir,
+                            sqlModules = sqlList,
+                            legacyV1Jar = isLegacyV1
                         )
-                        return@runInRunToolWindow
-                    }
-                    UapBackgroundTasks.run(
-                        project = project,
-                        title = "正在执行出盘归档权限修复与平台格式对齐…",
-                        backgroundWork = {
-                            YprDiscArchiveNormalizer.normalizeProducedArchives(verification.producedArchives, discDir)
-                        },
-                        onSuccess = { normalizedArchives ->
-                            LocalFileSystem.getInstance().refreshAndFindFileByNioFile(outDir)?.refresh(true, true)
-                            val finalArchives = normalizedArchives.ifEmpty { verification.producedArchives }
-                            val primaryArchive = finalArchives.first()
-                            val archiveNames = finalArchives.joinToString(", ") { it.fileName.toString() }
-                            UapNotifications.notifyFileExported(
-                                project,
-                                "旗舰版 YPR 构建成功 ($discName)",
-                                "目标版本: $showVer  |  已生成: $archiveNames",
-                                primaryArchive.toFile()
+                    } else {
+                        if (sqlList.isNotEmpty()) {
+                            YprArtifactCollector.stageSqlScriptModules(sqlList, stagingDiscDir, isLegacyV1)
+                        }
+                        beList.forEach { ms ->
+                            YprArtifactCollector.stageBackendModulePackageDbScripts(ms, stagingDiscDir, isLegacyV1)
+                        }
+                        if (scriptSourceDir != null) {
+                            YprArtifactCollector.syncExternalScriptSourceToDisc(
+                                scriptSourceDir,
+                                stagingDiscDir,
+                                workspaceRoot,
+                                isLegacyV1,
+                                allowedSqlCodes
                             )
-                        },
-                        errorNotificationTitle = "YPR 出盘归档标准化失败 ($discName)"
+                        }
+                        YprArtifactCollector.prefetchDiscYmsJson(project, stagingDiscDir, selectedCodes, indicator)
+                        YprArtifactCollector.purgeDsStoreFiles(stagingDiscDir.resolve("package"))
+                        YprArtifactCollector.purgeDsStoreFiles(stagingDiscDir.resolve("scripts"))
+                    }
+
+                    // Final verification: ensure external script sources or side effects did not introduce unselected modules
+                    YprArtifactCollector.pruneUnselectedPackageDirs(
+                        discDirectory = stagingDiscDir,
+                        selectedModuleCodes = selectedCodes,
+                        knownWorkspaceModuleCodes = allKnownCodes,
+                        strictSelectedOnly = strictPatchPrune
+                    )
+
+                    // Persist newly staged selected artifacts & scoped YMS cache back to source disc without deleting unselected modules
+                    YprArtifactCollector.syncSelectedStagedArtifactsToSourceDisc(
+                        stagingDiscDir = stagingDiscDir,
+                        sourceDiscDirectory = discDir,
+                        selectedModuleCodes = selectedCodes,
+                        syncScriptsAndYmsCache = true
+                    )
+
+                    val req = YprCtlMavenResolver.YprCtlRequest(
+                        mode = mode,
+                        discDirectory = stagingDiscDir,
+                        settingsXmlPath = settingsXml,
+                        modules = selectedCodes,
+                        baselineProductSerialNum = serialNum,
+                        baselineVersion = baselineVer,
+                        localYprRepoPath = yprRepo,
+                        productCode = prodCode,
+                        productName = prodName,
+                        patchUsage = usage,
+                        showVersion = showVer
+                    )
+                    val stagingOutDir = stagingDiscDir.resolve("output")
+                    val beforeSnapshot = YprCtlMavenResolver.snapshotOutputArchives(stagingOutDir)
+                    Triple(
+                        YprCtlMavenResolver.buildJavaExecutionCommandLine(project, yprCtlJar, req),
+                        beforeSnapshot,
+                        stagingDiscDir
+                    )
+                } catch (t: Throwable) {
+                    cleanupBuildWorkspace()
+                    throw t
+                }
+            },
+            onSuccess = { (javaCmd, beforeSnapshot, stagingDiscDir) ->
+                val stagingOutDir = stagingDiscDir.resolve("output")
+                val realOutDir = discDir.resolve("output")
+                try {
+                    BipProcessConsoleRunner.runInRunToolWindow(
+                        project = project,
+                        tabTitle = "YonBIP YPR:${mode.name} ($discName / $showVer)",
+                        commandLine = javaCmd
+                    ) { exitCode ->
+                        val verification = YprCtlMavenResolver.verifyBuildOutcome(exitCode, stagingOutDir, beforeSnapshot)
+                        if (!verification.success) {
+                            cleanupBuildWorkspace()
+                            LocalFileSystem.getInstance().refreshAndFindFileByNioFile(realOutDir)?.refresh(true, true)
+                            UapNotifications.error(
+                                project,
+                                "旗舰版 YPR 构建失败 ($discName)",
+                                verification.failureReason
+                            )
+                            return@runInRunToolWindow
+                        }
+                        UapBackgroundTasks.run(
+                            project = project,
+                            title = "正在执行出盘归档权限修复与平台格式对齐…",
+                            backgroundWork = {
+                                try {
+                                    val normalizedInStaging = YprDiscArchiveNormalizer.normalizeProducedArchives(
+                                        verification.producedArchives,
+                                        stagingDiscDir
+                                    ).ifEmpty { verification.producedArchives }
+                                    YprArtifactCollector.publishProducedArchivesToSourceDisc(
+                                        producedArchivesInStaging = normalizedInStaging,
+                                        stagingDiscDir = stagingDiscDir,
+                                        sourceDiscDirectory = discDir
+                                    )
+                                } finally {
+                                    cleanupBuildWorkspace()
+                                }
+                            },
+                            onSuccess = { publishedArchives ->
+                                LocalFileSystem.getInstance().refreshAndFindFileByNioFile(realOutDir)?.refresh(true, true)
+                                val primaryArchive = publishedArchives.first()
+                                val archiveNames = publishedArchives.joinToString(", ") { it.fileName.toString() }
+                                UapNotifications.notifyFileExported(
+                                    project,
+                                    "旗舰版 YPR 构建成功 ($discName)",
+                                    "目标版本: $showVer  |  已生成: $archiveNames",
+                                    primaryArchive.toFile()
+                                )
+                            },
+                            onCanceled = { cleanupBuildWorkspace() },
+                            errorNotificationTitle = "YPR 出盘归档标准化失败 ($discName)"
+                        )
+                    }
+                } catch (e: Throwable) {
+                    cleanupBuildWorkspace()
+                    UapNotifications.error(
+                        project,
+                        "启动 YPR 制盘进程失败 ($discName)",
+                        e.message ?: e.javaClass.simpleName
                     )
                 }
             },
+            onCanceled = { cleanupBuildWorkspace() },
             errorNotificationTitle = "YPR 制品归集或构建准备失败"
         )
     }
@@ -584,7 +668,7 @@ class YprDiscCenterDialog(private val project: Project) : DialogWrapper(project,
             ymsConsoleUrl = bipSettings.effectiveYmsCloudOrigin(project).ifBlank { bipSettings.effectiveWorkbenchOrigin(project) },
             ymsConsoleEnv = state.envCode.ifBlank { "dev" },
             ymsConsoleAccessKey = state.accessKey,
-            ymsConsoleAccessSecret = BipCredentialStore.getAccessSecret(project),
+            ymsConsoleAccessSecret = "",
             authenticationMethod = "AKAS"
         )
         return cfg
@@ -593,6 +677,14 @@ class YprDiscCenterDialog(private val project: Project) : DialogWrapper(project,
     private fun loadSelectedDiscIntoForm() {
         val discName = selectedDiscName()
         if (discName.isEmpty()) return
+        selectedDiscPath()?.takeIf { it.isDirectory() }?.let { existingDiscDir ->
+            YprProductYamlModel.extractAndScrubPlaintextSecret(existingDiscDir)?.let { (legacyAk, legacySk) ->
+                if (BipCredentialStore.getAccessSecret(project).isBlank()) {
+                    val effectiveAk = legacyAk.ifBlank { BipProjectSettings.getInstance(project).state.accessKey }
+                    BipCredentialStore.setAccessSecret(project, effectiveAk, legacySk)
+                }
+            }
+        }
         val cfg = try {
             YprProductYamlModel.previewDiscConfig(workspaceRoot, discName) {
                 createDefaultProductConfig(discName)
@@ -665,9 +757,7 @@ class YprDiscCenterDialog(private val project: Project) : DialogWrapper(project,
         if (loadedConfig.ymsConfig.ymsConsoleAccessKey.isBlank()) {
             loadedConfig.ymsConfig.ymsConsoleAccessKey = bipSettings.state.accessKey.trim()
         }
-        if (loadedConfig.ymsConfig.ymsConsoleAccessSecret.isBlank()) {
-            loadedConfig.ymsConfig.ymsConsoleAccessSecret = BipCredentialStore.getAccessSecret(project).trim()
-        }
+        loadedConfig.ymsConfig.ymsConsoleAccessSecret = ""
         if (loadedConfig.ymsConfig.authenticationMethod.isBlank()) {
             loadedConfig.ymsConfig.authenticationMethod = "AKAS"
         }

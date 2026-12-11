@@ -560,11 +560,11 @@ object ChromeCdpLauncher {
         if (!formatted.isNullOrBlank()) {
             val prev = persistedSessionCookiesByProfile.put(profileKey, formatted)
             if (prev != formatted) {
-                runCatching { BipCredentialStore.setAutoSessionCookie(project, formatted) }
+                runCatching { BipCredentialStore.setAutoSessionCookie(project, formatted, workbenchOrigin) }
             }
         } else if (persistedSessionCookiesByProfile.remove(profileKey) != null) {
             // Workbench logged out while debug Chrome was running -> revoke auto-cached session cookie only
-            runCatching { BipCredentialStore.setAutoSessionCookie(project, "") }
+            runCatching { BipCredentialStore.setAutoSessionCookie(project, "", workbenchOrigin) }
         }
     }
 

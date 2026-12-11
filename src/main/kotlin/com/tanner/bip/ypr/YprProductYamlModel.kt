@@ -143,7 +143,13 @@ object YprProductYamlModel {
         var ymsConsoleAccessSecret: String = "",
         var ymsConsoleTenantId: String = "",
         var authenticationMethod: String = "AKAS"
-    )
+    ) {
+        val extraFields: MutableMap<String, Any?> = LinkedHashMap()
+
+        fun deepCopy(): YprYmsConfig = copy().also {
+            it.extraFields.putAll(extraFields)
+        }
+    }
 
     data class YprDependencyItem(
         var code: String = "",
@@ -157,7 +163,13 @@ object YprProductYamlModel {
         var subDomainName: String = "",
         var orderBy: Int = 0,
         var installFlag: Boolean = true
-    )
+    ) {
+        val extraFields: MutableMap<String, Any?> = LinkedHashMap()
+
+        fun deepCopy(): YprDependencyItem = copy().also {
+            it.extraFields.putAll(extraFields)
+        }
+    }
 
     data class YprProductConfig(
         var code: String = "",
@@ -175,6 +187,30 @@ object YprProductYamlModel {
         var mulanguage: MutableMap<String, Any> = LinkedHashMap(),
         var ymsConfig: YprYmsConfig = YprYmsConfig(),
         var dependencies: MutableList<YprDependencyItem> = mutableListOf()
+    ) {
+        val extraFields: MutableMap<String, Any?> = LinkedHashMap()
+
+        fun deepCopy(): YprProductConfig = copy(
+            mulanguage = LinkedHashMap(mulanguage),
+            ymsConfig = ymsConfig.deepCopy(),
+            dependencies = dependencies.map { it.deepCopy() }.toMutableList()
+        ).also {
+            it.extraFields.putAll(extraFields)
+        }
+    }
+
+    private val MANAGED_ROOT_KEYS = setOf(
+        "code", "name", "description", "showVersion", "productLineCode", "productLine",
+        "domainCloud", "domainCloudName", "domain", "domainName", "address",
+        "needMultilang", "mulanguage", "ymsConfig", "dependencies"
+    )
+    private val MANAGED_YMS_KEYS = setOf(
+        "ymsConsoleUrl", "ymsConsoleEnv", "ymsConsoleAccessKey", "ymsConsoleAccessSecret",
+        "ymsConsoleTenantId", "authenticationMethod"
+    )
+    private val MANAGED_DEP_KEYS = setOf(
+        "code", "name", "type", "productLine", "productLineName",
+        "domain", "domainName", "subDomain", "subDomainName", "orderBy", "installFlag"
     )
 
     /**
@@ -260,8 +296,9 @@ object YprProductYamlModel {
     }
 
     @JvmStatic
-    fun toYaml(config: YprProductConfig): String {
-        val root = LinkedHashMap<String, Any>()
+    @JvmOverloads
+    fun toYaml(config: YprProductConfig, includeSecrets: Boolean = false): String {
+        val root = LinkedHashMap<String, Any?>()
         root["code"] = config.code
         root["name"] = config.name
         root["description"] = config.description.ifBlank { config.name.ifBlank { config.code } }
@@ -278,19 +315,24 @@ object YprProductYamlModel {
             root["mulanguage"] = config.mulanguage
         }
 
-        val ymsMap = LinkedHashMap<String, Any>()
+        val ymsMap = LinkedHashMap<String, Any?>()
         ymsMap["ymsConsoleUrl"] = config.ymsConfig.ymsConsoleUrl
         ymsMap["ymsConsoleEnv"] = config.ymsConfig.ymsConsoleEnv.ifBlank { "dev" }
         ymsMap["ymsConsoleAccessKey"] = config.ymsConfig.ymsConsoleAccessKey
-        ymsMap["ymsConsoleAccessSecret"] = config.ymsConfig.ymsConsoleAccessSecret
+        ymsMap["ymsConsoleAccessSecret"] = if (includeSecrets) config.ymsConfig.ymsConsoleAccessSecret else ""
         ymsMap["ymsConsoleTenantId"] = config.ymsConfig.ymsConsoleTenantId
         if (config.ymsConfig.authenticationMethod.isNotBlank()) {
             ymsMap["authenticationMethod"] = config.ymsConfig.authenticationMethod.uppercase()
         }
+        for ((k, v) in config.ymsConfig.extraFields) {
+            if (k !in MANAGED_YMS_KEYS) {
+                ymsMap[k] = v
+            }
+        }
         root["ymsConfig"] = ymsMap
 
         val depsList = config.dependencies.mapIndexed { idx, dep ->
-            LinkedHashMap<String, Any>().apply {
+            LinkedHashMap<String, Any?>().apply {
                 put("code", dep.code)
                 put("name", dep.name.ifBlank { dep.code })
                 put("type", dep.type.ifBlank { "APPLICATION" })
@@ -302,9 +344,19 @@ object YprProductYamlModel {
                 put("subDomainName", dep.subDomainName.ifBlank { config.domainName.ifBlank { "客开产品" } })
                 put("orderBy", if (dep.orderBy != 0) dep.orderBy else idx)
                 put("installFlag", dep.installFlag)
+                for ((k, v) in dep.extraFields) {
+                    if (k !in MANAGED_DEP_KEYS) {
+                        put(k, v)
+                    }
+                }
             }
         }
         root["dependencies"] = depsList
+        for ((k, v) in config.extraFields) {
+            if (k !in MANAGED_ROOT_KEYS) {
+                root[k] = v
+            }
+        }
 
         return SafeYamlCodec.dumpMap(root)
     }
@@ -325,7 +377,13 @@ object YprProductYamlModel {
             ymsConsoleAccessSecret = ymsRaw.str("ymsConsoleAccessSecret"),
             ymsConsoleTenantId = ymsRaw.str("ymsConsoleTenantId"),
             authenticationMethod = ymsRaw.str("authenticationMethod").ifBlank { "AKAS" }
-        )
+        ).also { yc ->
+            for ((k, v) in ymsRaw) {
+                if (k !in MANAGED_YMS_KEYS) {
+                    yc.extraFields[k] = v
+                }
+            }
+        }
 
         val depsRaw = map["dependencies"] as? Iterable<*> ?: emptyList<Any>()
         val deps = mutableListOf<YprDependencyItem>()
@@ -346,7 +404,13 @@ object YprProductYamlModel {
                     subDomainName = dm.str("subDomainName"),
                     orderBy = dm.intVal("orderBy", deps.size),
                     installFlag = dm.boolVal("installFlag", true)
-                )
+                ).also { dep ->
+                    for ((k, v) in dm) {
+                        if (k !in MANAGED_DEP_KEYS) {
+                            dep.extraFields[k] = v
+                        }
+                    }
+                }
             )
         }
 
@@ -373,7 +437,13 @@ object YprProductYamlModel {
             mulanguage = rawMulang,
             ymsConfig = ymsConfig,
             dependencies = deps
-        )
+        ).also { cfg ->
+            for ((k, v) in map) {
+                if (k !in MANAGED_ROOT_KEYS) {
+                    cfg.extraFields[k] = v
+                }
+            }
+        }
     }
 
     @JvmStatic
@@ -485,7 +555,11 @@ object YprProductYamlModel {
      */
     @JvmStatic
     @JvmOverloads
-    fun toLegacyApplicationProperties(config: YprProductConfig, localYmsJsonPath: Path? = null): String {
+    fun toLegacyApplicationProperties(
+        config: YprProductConfig,
+        localYmsJsonPath: Path? = null,
+        includeSecrets: Boolean = false
+    ): String {
         val lineCode = config.productLineCode.trim().ifEmpty { "c" }
         val linePreset = YprProductLinePreset.fromCode(lineCode, config.code)
         val (majorVer, milestoneVer, innerCode) = splitVersionAndInnerCode(config.showVersion, lineCode)
@@ -498,7 +572,8 @@ object YprProductYamlModel {
                 if (config.ymsConfig.ymsConsoleUrl.isNotBlank()) {
                     appendLine("yms.console.url=${config.ymsConfig.ymsConsoleUrl.trim()}")
                     appendLine("yms.console.accessKey=${config.ymsConfig.ymsConsoleAccessKey.trim()}")
-                    appendLine("yms.console.accessSecret=${config.ymsConfig.ymsConsoleAccessSecret.trim()}")
+                    val secretVal = if (includeSecrets) config.ymsConfig.ymsConsoleAccessSecret.trim() else ""
+                    appendLine("yms.console.accessSecret=$secretVal")
                 }
             }
             // Keep yms.console.env for patch metadata while omitting yms.console.url when localYmsJsonPath is absent,
@@ -862,14 +937,40 @@ object YprProductYamlModel {
     }
 
     @JvmStatic
-    fun saveDiscConfig(discDir: Path, config: YprProductConfig): Path {
+    @JvmOverloads
+    fun saveDiscConfig(discDir: Path, config: YprProductConfig, includeSecrets: Boolean = false): Path {
         Files.createDirectories(discDir)
         val yamlPath = discDir.resolve(PRODUCT_YAML_FILE_NAME)
-        Files.writeString(yamlPath, toYaml(config), StandardCharsets.UTF_8)
+        Files.writeString(yamlPath, toYaml(config, includeSecrets = includeSecrets), StandardCharsets.UTF_8)
         val localYmsJson = discDir.resolve(LOCAL_YMS_JSON_REL).takeIf { it.isRegularFile() }
         val appPropsPath = discDir.resolve(LEGACY_APP_PROPERTIES_FILE_NAME)
-        Files.writeString(appPropsPath, toLegacyApplicationProperties(config, localYmsJson), StandardCharsets.UTF_8)
+        Files.writeString(
+            appPropsPath,
+            toLegacyApplicationProperties(config, localYmsJson, includeSecrets = includeSecrets),
+            StandardCharsets.UTF_8
+        )
         return yamlPath
+    }
+
+    /**
+     * If an existing `disks/<discName>/product.yaml` (or `application.properties`) on disk contains a plaintext
+     * `ymsConsoleAccessSecret`, extracts `(accessKey, accessSecret)` and rewrites the file without the secret.
+     */
+    @JvmStatic
+    fun extractAndScrubPlaintextSecret(discDir: Path): Pair<String, String>? {
+        if (!discDir.isDirectory()) return null
+        val yamlPath = discDir.resolve(PRODUCT_YAML_FILE_NAME)
+        val appPropsPath = discDir.resolve(LEGACY_APP_PROPERTIES_FILE_NAME)
+        if (!yamlPath.isRegularFile() && !appPropsPath.isRegularFile()) return null
+
+        val loaded = runCatching { loadDiscConfig(discDir) }.getOrNull() ?: return null
+        val plainSecret = loaded.ymsConfig.ymsConsoleAccessSecret.trim()
+        if (plainSecret.isEmpty()) return null
+
+        val plainKey = loaded.ymsConfig.ymsConsoleAccessKey.trim()
+        loaded.ymsConfig.ymsConsoleAccessSecret = ""
+        saveDiscConfig(discDir, loaded, includeSecrets = false)
+        return plainKey to plainSecret
     }
 
     @JvmStatic

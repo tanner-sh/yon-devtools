@@ -184,9 +184,14 @@ object BipFrontendDepsService {
     fun buildNpmInstallCommandLine(
         feProject: BipFrontendProjectScanner.FeProjectInfo,
         project: Project? = null,
-        registryUrl: String? = null
+        registryUrl: String? = null,
+        skipSslVerifyOverride: Boolean? = null,
+        extraCaCertsOverride: String? = null
     ): GeneralCommandLine {
-        val configuredDir = project?.let { BipProjectSettings.getInstance(it).state.nodeBinDirectoryPath }
+        val state = project?.let { BipProjectSettings.getInstance(it).state }
+        val configuredDir = state?.nodeBinDirectoryPath
+        val skipSsl = skipSslVerifyOverride ?: (state?.npmSkipSslVerify == true)
+        val extraCa = resolveEffectiveNodeExtraCaCerts(extraCaCertsOverride ?: state?.nodeExtraCaCertsPath)
         val npmExe = resolveNpmExecutable(configuredDir)
         val cleanRegistry = registryUrl?.trim().orEmpty()
         val args = buildList {
@@ -194,10 +199,23 @@ object BipFrontendDepsService {
             if (cleanRegistry.isNotEmpty()) {
                 add("--registry=$cleanRegistry")
             }
-            add("--strict-ssl=false")
+            if (!extraCa.isNullOrEmpty()) {
+                add("--cafile=$extraCa")
+            }
+            if (skipSsl) {
+                add("--strict-ssl=false")
+            }
             add("--legacy-peer-deps")
         }
-        return createIsolatedNodeCommandLine(npmExe, feProject.directory, args, configuredDir, cleanRegistry)
+        return createIsolatedNodeCommandLine(
+            executable = npmExe,
+            workingDir = feProject.directory,
+            args = args,
+            configuredNodeDir = configuredDir,
+            registryUrl = cleanRegistry,
+            skipSslVerify = skipSsl,
+            extraCaCertsPath = extraCa
+        )
     }
 
     @JvmStatic
@@ -208,9 +226,14 @@ object BipFrontendDepsService {
         scriptName: String,
         extraArgs: List<String> = emptyList(),
         project: Project? = null,
-        registryUrl: String? = null
+        registryUrl: String? = null,
+        skipSslVerifyOverride: Boolean? = null,
+        extraCaCertsOverride: String? = null
     ): GeneralCommandLine {
-        val configuredDir = project?.let { BipProjectSettings.getInstance(it).state.nodeBinDirectoryPath }
+        val state = project?.let { BipProjectSettings.getInstance(it).state }
+        val configuredDir = state?.nodeBinDirectoryPath
+        val skipSsl = skipSslVerifyOverride ?: (state?.npmSkipSslVerify == true)
+        val extraCa = resolveEffectiveNodeExtraCaCerts(extraCaCertsOverride ?: state?.nodeExtraCaCertsPath)
         val npmExe = resolveNpmExecutable(configuredDir)
         val args = buildList {
             add("run")
@@ -220,7 +243,29 @@ object BipFrontendDepsService {
                 addAll(extraArgs)
             }
         }
-        return createIsolatedNodeCommandLine(npmExe, feDirectory, args, configuredDir, registryUrl?.trim())
+        return createIsolatedNodeCommandLine(
+            executable = npmExe,
+            workingDir = feDirectory,
+            args = args,
+            configuredNodeDir = configuredDir,
+            registryUrl = registryUrl?.trim(),
+            skipSslVerify = skipSsl,
+            extraCaCertsPath = extraCa
+        )
+    }
+
+    @JvmStatic
+    fun resolveEffectiveNodeExtraCaCerts(configuredCaPath: String? = null): String? {
+        val explicit = configuredCaPath?.trim().orEmpty()
+        if (explicit.isNotEmpty()) {
+            return explicit
+        }
+        val fromEnvUtil = EnvironmentUtil.getValue("NODE_EXTRA_CA_CERTS")?.trim().orEmpty()
+        if (fromEnvUtil.isNotEmpty()) {
+            return fromEnvUtil
+        }
+        val fromSysEnv = System.getenv("NODE_EXTRA_CA_CERTS")?.trim().orEmpty()
+        return fromSysEnv.takeIf { it.isNotEmpty() }
     }
 
     @JvmStatic
@@ -242,7 +287,9 @@ object BipFrontendDepsService {
         workingDir: Path,
         args: List<String>,
         configuredNodeDir: String? = null,
-        registryUrl: String? = null
+        registryUrl: String? = null,
+        skipSslVerify: Boolean = false,
+        extraCaCertsPath: String? = null
     ): GeneralCommandLine {
         val pathSegments = LinkedHashSet<String>()
         // Ensure BOTH npm's bin directory and node's bin directory are at the front of PATH
@@ -263,7 +310,15 @@ object BipFrontendDepsService {
             .withWorkDirectory(workingDir.toFile())
             .withParameters(args)
             .withEnvironment("PATH", mergedPath)
-            .withEnvironment("NODE_TLS_REJECT_UNAUTHORIZED", "0")
+        val effectiveCa = resolveEffectiveNodeExtraCaCerts(extraCaCertsPath)
+        if (!effectiveCa.isNullOrEmpty()) {
+            cmd.withEnvironment("NODE_EXTRA_CA_CERTS", effectiveCa)
+            cmd.withEnvironment("npm_config_cafile", effectiveCa)
+        }
+        if (skipSslVerify) {
+            cmd.withEnvironment("NODE_TLS_REJECT_UNAUTHORIZED", "0")
+            cmd.withEnvironment("npm_config_strict_ssl", "false")
+        }
         val cleanRegistry = registryUrl?.trim().orEmpty()
         if (cleanRegistry.isNotEmpty()) {
             cmd.withEnvironment("npm_config_registry", cleanRegistry)

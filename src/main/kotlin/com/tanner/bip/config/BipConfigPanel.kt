@@ -6,6 +6,7 @@ import com.intellij.openapi.options.ConfigurationException
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.ui.MessageType
 import com.intellij.ui.DocumentAdapter
+import com.intellij.ui.components.JBCheckBox
 import com.intellij.ui.components.JBLabel
 import com.intellij.ui.components.JBPasswordField
 import com.intellij.ui.components.JBTextField
@@ -83,6 +84,15 @@ class BipConfigPanel(private val project: Project) : Disposable {
     }
     val npmRegistryField = JBTextField().apply {
         emptyText.text = "选填，留空自动探测：公网可达优先用 repo.yyrd.com 全量源，纯内网离线自动回退私有云源"
+    }
+    val nodeExtraCaField = UapUiComponents.createFileBrowseField(
+        project = project,
+        chooserTitle = "选择企业根 CA 证书文件 (PEM/CRT)",
+        emptyText = "选填，为 Node.js / npm 指定受信任企业 CA (NODE_EXTRA_CA_CERTS)",
+        allowedExtensions = setOf("pem", "crt", "cer")
+    )
+    val npmSkipSslCheck = JBCheckBox("内网自签私服跳过 npm / Node TLS 证书校验").apply {
+        toolTipText = "默认关闭（保留 TLS 校验）。仅在内网私服使用未导入的自签证书且未提供企业 CA 文件时按需开启"
     }
     val nodeDirBrowseField = UapUiComponents.createDirectoryBrowseField(
         project = project,
@@ -184,6 +194,12 @@ class BipConfigPanel(private val project: Project) : Disposable {
                 row("前端 npm 私服源：") {
                     cell(npmRegistryField).align(AlignX.FILL)
                 }
+                row("Node 企业 CA：") {
+                    cell(nodeExtraCaField).align(AlignX.FILL)
+                }
+                row("") {
+                    cell(npmSkipSslCheck)
+                }
                 row("Node.js 目录：") {
                     cell(nodeDirBrowseField).align(AlignX.FILL)
                 }
@@ -228,6 +244,11 @@ class BipConfigPanel(private val project: Project) : Disposable {
             }
         }
         allTextComponents().forEach { it.document.addDocumentListener(adapter) }
+        npmSkipSslCheck.addActionListener {
+            if (!suppressModifyTracking) {
+                dirty = true
+            }
+        }
 
         testConnBtn.addActionListener {
             runConnectionTest()
@@ -278,6 +299,7 @@ class BipConfigPanel(private val project: Project) : Disposable {
         mavenRepoUserField,
         mavenRepoPassField,
         npmRegistryField,
+        nodeExtraCaField.textField,
         nodeDirBrowseField.textField,
         chromePathBrowseField.textField,
         yprCtlVersionField,
@@ -347,6 +369,12 @@ class BipConfigPanel(private val project: Project) : Disposable {
         }
 
         val settings = BipProjectSettings.getInstance(project).state
+        val previousOrigin = BipEndpointResolver.normalizeOrigin(settings.workbenchUrl).lowercase()
+        val newOrigin = BipEndpointResolver.normalizeOrigin(workbenchUrlField.text.trim()).lowercase()
+        if (previousOrigin.isNotEmpty() && previousOrigin != newOrigin) {
+            // Workbench platform origin changed -> purge cached auto session cookie from the old origin
+            BipCredentialStore.setAutoSessionCookie(project, "")
+        }
         settings.workbenchUrl = workbenchUrlField.text.trim()
         settings.ymsCloudUrl = ymsCloudUrlField.text.trim()
         settings.yprUrl = yprUrlField.text.trim()
@@ -361,6 +389,8 @@ class BipConfigPanel(private val project: Project) : Disposable {
         settings.externalRdbgaEntries = externalRdbgaField.text.trim()
         settings.mavenRepoDomain = mavenRepoDomainField.text.trim()
         settings.npmRegistryUrl = npmRegistryField.text.trim()
+        settings.nodeExtraCaCertsPath = nodeExtraCaField.text.trim()
+        settings.npmSkipSslVerify = npmSkipSslCheck.isSelected
         settings.nodeBinDirectoryPath = nodeDirBrowseField.text.trim()
         settings.chromeExecutablePath = chromePathBrowseField.text.trim()
         settings.yprCtlVersion = yprCtlVersionField.text.trim().ifBlank { BipProjectSettings.DEFAULT_YPR_CTL_VERSION }
@@ -372,7 +402,11 @@ class BipConfigPanel(private val project: Project) : Disposable {
             mavenRepoUserField.text.trim(),
             String(mavenRepoPassField.password)
         )
-        BipCredentialStore.setManualSessionCookie(project, String(manualCookieField.password).trim())
+        BipCredentialStore.setManualSessionCookie(
+            project,
+            String(manualCookieField.password).trim(),
+            settings.workbenchUrl
+        )
         refreshAutoCookieStatus()
 
         dirty = false
@@ -411,11 +445,14 @@ class BipConfigPanel(private val project: Project) : Disposable {
             mavenRepoUserField.text = repoCreds?.first.orEmpty()
             mavenRepoPassField.text = repoCreds?.second.orEmpty()
             npmRegistryField.text = s.npmRegistryUrl
+            nodeExtraCaField.text = s.nodeExtraCaCertsPath
+            npmSkipSslCheck.isSelected = s.npmSkipSslVerify
             nodeDirBrowseField.text = s.nodeBinDirectoryPath
             chromePathBrowseField.text = s.chromeExecutablePath
             yprCtlVersionField.text = s.yprCtlVersion.ifBlank { BipProjectSettings.DEFAULT_YPR_CTL_VERSION }
             yprCtlCustomJarField.text = s.yprCtlCustomJarPath
-            manualCookieField.text = BipCredentialStore.getManualSessionCookie(project)
+            val currentOrigin = settings.effectiveWorkbenchOrigin(project)
+            manualCookieField.text = BipCredentialStore.getManualSessionCookie(project, currentOrigin)
             refreshAutoCookieStatus()
             dirty = false
         } finally {
@@ -424,7 +461,9 @@ class BipConfigPanel(private val project: Project) : Disposable {
     }
 
     private fun refreshAutoCookieStatus() {
-        val hasAuto = BipCredentialStore.getAutoSessionCookie(project).isNotBlank()
+        val currentOrigin = workbenchUrlField.text.trim()
+            .ifBlank { BipProjectSettings.getInstance(project).effectiveWorkbenchOrigin(project) }
+        val hasAuto = BipCredentialStore.getAutoSessionCookie(project, currentOrigin).isNotBlank()
         clearAutoCookieBtn.isEnabled = hasAuto
         autoCookieStatusLabel.text = if (hasAuto) {
             "联调浏览器会话状态：已自动捕获工作台登录态 (yht_access_token)，关闭浏览器后仍可直接下载脚本"

@@ -122,7 +122,9 @@ object YprDiscArchiveNormalizer {
             )
 
             val targetArchive = parentDir.resolve("$canonicalPkgName.tar.gz")
-            val tmpOutArchive = parentDir.resolve(".$canonicalPkgName.tar.gz.tmp")
+            val tmpOutArchive = parentDir.resolve(
+                ".$canonicalPkgName.${java.util.UUID.randomUUID().toString().take(8)}.tar.gz.tmp"
+            )
             try {
                 writeDirectoryToTarGz(workingBuildDir, canonicalPkgName, tmpOutArchive)
                 Files.move(tmpOutArchive, targetArchive, StandardCopyOption.REPLACE_EXISTING)
@@ -342,10 +344,16 @@ object YprDiscArchiveNormalizer {
         // Flatten accidentally nested `resources/db/<code>/db/...` -> `resources/db/...`
         flattenNestedDbDirectoryIfNeeded(resourcesDir.resolve("db"), code)
 
-        // Inject `resources/conf/yms.json` (`[{"treeVo": ...}]`) if prefetched and not already present
+        // Inject `resources/conf/yms.json` (`[{"treeVo": ...}]`) if prefetched for matching environment scope and not already present
         val targetConfYms = resourcesDir.resolve("conf/yms.json")
         val cachedAppYms = ymsAppsCacheDir.resolve("$code.json")
-        if (!targetConfYms.isRegularFile() && cachedAppYms.isRegularFile()) {
+        val scopeCompatible = YprArtifactCollector.isYmsAppsCacheScopeCompatible(
+            ymsAppsCacheDir,
+            productConfig.ymsConfig.ymsConsoleUrl,
+            productConfig.ymsConfig.ymsConsoleEnv,
+            productConfig.ymsConfig.ymsConsoleTenantId
+        )
+        if (!targetConfYms.isRegularFile() && cachedAppYms.isRegularFile() && scopeCompatible) {
             Files.createDirectories(targetConfYms.parent)
             Files.copy(cachedAppYms, targetConfYms, StandardCopyOption.REPLACE_EXISTING)
         }

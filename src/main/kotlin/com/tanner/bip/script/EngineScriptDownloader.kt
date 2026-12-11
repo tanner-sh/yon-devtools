@@ -185,20 +185,95 @@ object EngineScriptDownloader {
             extraHeaders = mapOf("Content-Type" to "application/zip")
         )
         validateZipResponseOrThrow(response)
-        if (cleanExistingTarget) {
-            cleanEngineScriptDirectorySafely(targetDirectory, YonDevToolsPaths.projectRoot(project))
-        }
-        val count = extractZipSafely(response.body, targetDirectory, projectCode)
+        val count = extractAndReplaceTargetSafely(
+            zipBytes = response.body,
+            targetDirectory = targetDirectory,
+            workspaceRoot = YonDevToolsPaths.projectRoot(project),
+            projectCode = projectCode,
+            cleanExistingTarget = cleanExistingTarget
+        )
         LocalFileSystem.getInstance().refreshAndFindFileByNioFile(targetDirectory)?.refresh(true, true)
         return count
+    }
+
+    /**
+     * Validates archive integrity and extracts all entries into an isolated sibling temporary directory BEFORE
+     * touching [targetDirectory], guaranteeing that truncated/corrupt responses or Zip-Slip errors never wipe out
+     * or partially overwrite the user's existing engine script directory.
+     */
+    @JvmStatic
+    @JvmOverloads
+    @Throws(BusinessException::class)
+    fun extractAndReplaceTargetSafely(
+        zipBytes: ByteArray,
+        targetDirectory: Path,
+        workspaceRoot: Path? = null,
+        projectCode: String? = null,
+        cleanExistingTarget: Boolean = false
+    ): Int {
+        validateCompleteZipArchiveOrThrow(zipBytes)
+        val normalizedTarget = targetDirectory.toAbsolutePath().normalize()
+        if (cleanExistingTarget) {
+            verifySafeToCleanEngineScriptDirectory(normalizedTarget, workspaceRoot)
+        }
+
+        val stagingParent = normalizedTarget.parent
+            ?: throw BusinessException("无效的目标目录: $targetDirectory")
+        Files.createDirectories(stagingParent)
+        val tempExtractDir = Files.createTempDirectory(
+            stagingParent,
+            ".${normalizedTarget.fileName}-extract-"
+        )
+        var backupDir: Path? = null
+        try {
+            val count = extractZipSafely(zipBytes, tempExtractDir, projectCode)
+            if (cleanExistingTarget) {
+                if (normalizedTarget.exists()) {
+                    val candidateBackup = stagingParent.resolve(
+                        ".${normalizedTarget.fileName}-bak-${System.nanoTime()}"
+                    )
+                    Files.move(normalizedTarget, candidateBackup, StandardCopyOption.REPLACE_EXISTING)
+                    backupDir = candidateBackup
+                }
+                try {
+                    Files.move(tempExtractDir, normalizedTarget, StandardCopyOption.REPLACE_EXISTING)
+                } catch (moveErr: Exception) {
+                    // Roll back previous directory if final swap failed
+                    if (backupDir != null && backupDir.exists() && !normalizedTarget.exists()) {
+                        runCatching { Files.move(backupDir, normalizedTarget, StandardCopyOption.REPLACE_EXISTING) }
+                    }
+                    throw BusinessException("替换脚本目录失败: ${moveErr.message}", moveErr)
+                }
+                backupDir?.let { YonDevToolsPaths.deleteRecursivelyQuietly(it) }
+            } else {
+                Files.createDirectories(normalizedTarget)
+                mergeExtractedDirectory(tempExtractDir, normalizedTarget)
+            }
+            return count
+        } finally {
+            if (tempExtractDir.exists()) {
+                YonDevToolsPaths.deleteRecursivelyQuietly(tempExtractDir)
+            }
+        }
     }
 
     @JvmStatic
     @Throws(BusinessException::class)
     fun cleanEngineScriptDirectorySafely(targetDirectory: Path, workspaceRoot: Path?) {
         if (!targetDirectory.exists()) return
-        val realOrNormTarget = runCatching { targetDirectory.toRealPath() }
-            .getOrElse { targetDirectory.toAbsolutePath().normalize() }
+        val realOrNormTarget = verifySafeToCleanEngineScriptDirectory(targetDirectory, workspaceRoot)
+        YonDevToolsPaths.deleteRecursivelyQuietly(realOrNormTarget)
+    }
+
+    @JvmStatic
+    @Throws(BusinessException::class)
+    fun verifySafeToCleanEngineScriptDirectory(targetDirectory: Path, workspaceRoot: Path?): Path {
+        val realOrNormTarget = if (targetDirectory.exists()) {
+            runCatching { targetDirectory.toRealPath() }
+                .getOrElse { targetDirectory.toAbsolutePath().normalize() }
+        } else {
+            targetDirectory.toAbsolutePath().normalize()
+        }
         if (workspaceRoot != null) {
             val realOrNormRoot = runCatching { workspaceRoot.toRealPath() }
                 .getOrElse { workspaceRoot.toAbsolutePath().normalize() }
@@ -206,19 +281,46 @@ object EngineScriptDownloader {
                 throw BusinessException("拒绝清理工程根目录或其上级目录: $targetDirectory")
             }
         }
-        if (realOrNormTarget.resolve(".git").exists() ||
-            realOrNormTarget.resolve("pom.xml").exists() ||
-            realOrNormTarget.resolve("package.json").exists()
+        if (realOrNormTarget.exists() && (
+                realOrNormTarget.resolve(".git").exists() ||
+                    realOrNormTarget.resolve("pom.xml").exists() ||
+                    realOrNormTarget.resolve("package.json").exists()
+                )
         ) {
             throw BusinessException("目标目录包含源码工程标识 (.git / pom.xml / package.json)，已中止自动清理: $targetDirectory")
         }
-        YonDevToolsPaths.deleteRecursivelyQuietly(realOrNormTarget)
+        return realOrNormTarget
+    }
+
+    private fun mergeExtractedDirectory(sourceDir: Path, targetDir: Path) {
+        Files.walkFileTree(sourceDir, object : java.nio.file.SimpleFileVisitor<Path>() {
+            override fun preVisitDirectory(
+                dir: Path,
+                attrs: java.nio.file.attribute.BasicFileAttributes
+            ): java.nio.file.FileVisitResult {
+                val rel = sourceDir.relativize(dir)
+                Files.createDirectories(targetDir.resolve(rel))
+                return java.nio.file.FileVisitResult.CONTINUE
+            }
+
+            override fun visitFile(
+                file: Path,
+                attrs: java.nio.file.attribute.BasicFileAttributes
+            ): java.nio.file.FileVisitResult {
+                val rel = sourceDir.relativize(file)
+                val dest = targetDir.resolve(rel)
+                Files.createDirectories(dest.parent)
+                Files.move(file, dest, StandardCopyOption.REPLACE_EXISTING)
+                return java.nio.file.FileVisitResult.CONTINUE
+            }
+        })
     }
 
     @JvmStatic
     @Throws(BusinessException::class)
     fun validateZipResponseOrThrow(response: BipHttpClient.BinaryResponse) {
         if (response.statusCode in 200..299 && isZipBytes(response.body)) {
+            validateCompleteZipArchiveOrThrow(response.body)
             return
         }
         val bodyText = response.bodyAsUtf8().trim()
@@ -235,6 +337,60 @@ object EngineScriptDownloader {
             throw BusinessException("下载平台脚本失败 (HTTP ${response.statusCode}): ${bodyText.take(240)}")
         }
         throw BusinessException("平台未返回有效的 ZIP 脚本包: ${bodyText.take(240).ifEmpty { "空响应" }}")
+    }
+
+    /**
+     * Verifies both the central directory EOCD trailer (`PK\x05\x06`) and full stream decompression via `ZipFile`,
+     * catching truncated HTTP responses and corrupted DEFLATE entries before any target files are modified.
+     */
+    @JvmStatic
+    @Throws(BusinessException::class)
+    fun validateCompleteZipArchiveOrThrow(zipBytes: ByteArray) {
+        if (!isZipBytes(zipBytes) || !hasZipEndOfCentralDirectory(zipBytes)) {
+            throw BusinessException("下载的脚本 ZIP 归档不完整或已被截断（缺少中央目录结束记录 EOCD）")
+        }
+        val probeFile = Files.createTempFile("yon-script-verify-", ".zip")
+        try {
+            Files.write(probeFile, zipBytes)
+            java.util.zip.ZipFile(probeFile.toFile(), StandardCharsets.UTF_8).use { zf ->
+                val entries = zf.entries()
+                val buf = ByteArray(8192)
+                while (entries.hasMoreElements()) {
+                    val entry = entries.nextElement()
+                    if (!entry.isDirectory) {
+                        zf.getInputStream(entry).use { stream ->
+                            while (stream.read(buf) >= 0) {
+                                // drain entry to verify CRC and DEFLATE stream integrity
+                            }
+                        }
+                    }
+                }
+            }
+        } catch (e: BusinessException) {
+            throw e
+        } catch (e: Exception) {
+            throw BusinessException("脚本 ZIP 归档损坏或校验失败: ${e.message ?: e.javaClass.simpleName}", e)
+        } finally {
+            runCatching { Files.deleteIfExists(probeFile) }
+        }
+    }
+
+    internal fun hasZipEndOfCentralDirectory(bytes: ByteArray): Boolean {
+        if (bytes.size < 22) return false
+        val minOffset = maxOf(0, bytes.size - 65557)
+        for (i in (bytes.size - 22) downTo minOffset) {
+            if ((bytes[i].toInt() and 0xFF) == 0x50 &&
+                (bytes[i + 1].toInt() and 0xFF) == 0x4B &&
+                (bytes[i + 2].toInt() and 0xFF) == 0x05 &&
+                (bytes[i + 3].toInt() and 0xFF) == 0x06
+            ) {
+                val commentLen = ((bytes[i + 20].toInt() and 0xFF)) or ((bytes[i + 21].toInt() and 0xFF) shl 8)
+                if (i + 22 + commentLen <= bytes.size) {
+                    return true
+                }
+            }
+        }
+        return false
     }
 
     @JvmStatic

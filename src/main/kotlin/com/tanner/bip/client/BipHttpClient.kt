@@ -36,16 +36,26 @@ object BipHttpClient {
     @Volatile
     var cdpCookieResolver: ((Project, String) -> String?)? = ChromeCdpLauncher::extractCookiesForOrigin
 
+    private const val MAX_REDIRECT_HOPS = 5
+    private val SENSITIVE_AUTH_HEADERS = setOf(
+        YycTokenSigner.HEADER_YYC_TOKEN.lowercase(),
+        "cookie",
+        "authorization",
+        "proxy-authorization"
+    )
+
     private fun currentClient(): HttpClient {
         val sslContext = resolvePlatformSslContext()
         val cached = cachedClientPair
         if (cached != null && cached.first === sslContext) {
             return cached.second
         }
+        // Redirects are handled explicitly so custom YYCToken / Cookie headers are NEVER leaked across origins
+        // and same-origin redirects re-sign YYCToken for the target URI.
         val built = HttpClient.newBuilder()
             .sslContext(sslContext)
             .connectTimeout(Duration.ofSeconds(15))
-            .followRedirects(HttpClient.Redirect.NORMAL)
+            .followRedirects(HttpClient.Redirect.NEVER)
             .build()
         cachedClientPair = sslContext to built
         return built
@@ -74,16 +84,19 @@ object BipHttpClient {
         extraHeaders: Map<String, String> = emptyMap()
     ): String {
         val translatedUrl = BipEndpointResolver.translateEndpointUrl(rawUrl, BipEndpointResolver.AuthMode.AK_SK)
-        val uri = URI.create(translatedUrl)
-        val token = YycTokenSigner.signUri(accessKey, accessSecret, uri)
-        val reqBuilder = HttpRequest.newBuilder(uri)
-            .timeout(Duration.ofSeconds(60))
-            .GET()
-            .header("Content-Type", "application/json")
-            .header(YycTokenSigner.HEADER_YYC_TOKEN, token)
-        extraHeaders.forEach { (k, v) -> reqBuilder.header(k, v) }
-
-        val resp = sendSafely(reqBuilder.build(), HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8))
+        val initialUri = URI.create(translatedUrl)
+        val resp = executeWithControlledRedirects(
+            initialUri = initialUri,
+            method = "GET",
+            bodyBytes = null,
+            timeout = Duration.ofSeconds(60),
+            baseHeaders = extraHeaders + ("Content-Type" to "application/json"),
+            perHopAuthHeaders = { hopUri ->
+                mapOf(YycTokenSigner.HEADER_YYC_TOKEN to YycTokenSigner.signUri(accessKey, accessSecret, hopUri))
+            },
+            allowCrossOriginWithoutAuth = false,
+            handler = HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8)
+        )
         if (resp.statusCode() !in 200..299) {
             throw BusinessException("请求平台接口失败 (HTTP ${resp.statusCode()}): ${resp.body().take(300)}")
         }
@@ -114,16 +127,19 @@ object BipHttpClient {
         extraHeaders: Map<String, String> = emptyMap()
     ): String {
         val translatedUrl = BipEndpointResolver.translateEndpointUrl(rawUrl, BipEndpointResolver.AuthMode.AK_SK)
-        val uri = URI.create(translatedUrl)
-        val token = YycTokenSigner.signUri(accessKey, accessSecret, uri)
-        val reqBuilder = HttpRequest.newBuilder(uri)
-            .timeout(Duration.ofSeconds(60))
-            .POST(HttpRequest.BodyPublishers.ofString(jsonBody, StandardCharsets.UTF_8))
-            .header("Content-Type", "application/json")
-            .header(YycTokenSigner.HEADER_YYC_TOKEN, token)
-        extraHeaders.forEach { (k, v) -> reqBuilder.header(k, v) }
-
-        val resp = sendSafely(reqBuilder.build(), HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8))
+        val initialUri = URI.create(translatedUrl)
+        val resp = executeWithControlledRedirects(
+            initialUri = initialUri,
+            method = "POST",
+            bodyBytes = jsonBody.toByteArray(StandardCharsets.UTF_8),
+            timeout = Duration.ofSeconds(60),
+            baseHeaders = extraHeaders + ("Content-Type" to "application/json"),
+            perHopAuthHeaders = { hopUri ->
+                mapOf(YycTokenSigner.HEADER_YYC_TOKEN to YycTokenSigner.signUri(accessKey, accessSecret, hopUri))
+            },
+            allowCrossOriginWithoutAuth = false,
+            handler = HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8)
+        )
         if (resp.statusCode() !in 200..299) {
             throw BusinessException("请求平台接口失败 (HTTP ${resp.statusCode()}): ${resp.body().take(300)}")
         }
@@ -142,15 +158,19 @@ object BipHttpClient {
         }
         val (ak, sk) = requireAkSk(project)
         val translatedUrl = BipEndpointResolver.translateEndpointUrl(rawUrl, BipEndpointResolver.AuthMode.AK_SK)
-        val uri = URI.create(translatedUrl)
-        val token = YycTokenSigner.signUri(ak, sk, uri)
-        val reqBuilder = HttpRequest.newBuilder(uri)
-            .timeout(Duration.ofMinutes(3))
-            .GET()
-            .header(YycTokenSigner.HEADER_YYC_TOKEN, token)
-        extraHeaders.forEach { (k, v) -> reqBuilder.header(k, v) }
-
-        val resp = sendSafely(reqBuilder.build(), HttpResponse.BodyHandlers.ofByteArray())
+        val initialUri = URI.create(translatedUrl)
+        val resp = executeWithControlledRedirects(
+            initialUri = initialUri,
+            method = "GET",
+            bodyBytes = null,
+            timeout = Duration.ofMinutes(3),
+            baseHeaders = extraHeaders,
+            perHopAuthHeaders = { hopUri ->
+                mapOf(YycTokenSigner.HEADER_YYC_TOKEN to YycTokenSigner.signUri(ak, sk, hopUri))
+            },
+            allowCrossOriginWithoutAuth = false,
+            handler = HttpResponse.BodyHandlers.ofByteArray()
+        )
         val contentType = resp.headers().firstValue("content-type").orElse("")
         return BinaryResponse(resp.statusCode(), contentType, resp.body())
     }
@@ -164,15 +184,21 @@ object BipHttpClient {
         originUrl: String,
         extraHeaders: Map<String, String> = emptyMap()
     ): BinaryResponse {
-        val cookie = resolveCookieOrThrow(project, originUrl)
         val translated = BipEndpointResolver.translateEndpointUrl(rawUrl, BipEndpointResolver.AuthMode.COOKIE)
-        val reqBuilder = HttpRequest.newBuilder(URI.create(translated))
-            .timeout(Duration.ofMinutes(3))
-            .GET()
-            .header("Cookie", cookie)
-            .header("Origin", BipEndpointResolver.normalizeOrigin(originUrl))
-        extraHeaders.forEach { (k, v) -> reqBuilder.header(k, v) }
-        val resp = sendSafely(reqBuilder.build(), HttpResponse.BodyHandlers.ofByteArray())
+        val targetUri = URI.create(translated)
+        requireCookieTargetMatchesOrigin(targetUri, originUrl)
+        val cookie = resolveCookieOrThrow(project, originUrl)
+        val normalizedOrigin = BipEndpointResolver.normalizeOrigin(originUrl)
+        val resp = executeWithControlledRedirects(
+            initialUri = targetUri,
+            method = "GET",
+            bodyBytes = null,
+            timeout = Duration.ofMinutes(3),
+            baseHeaders = extraHeaders + ("Origin" to normalizedOrigin),
+            perHopAuthHeaders = { mapOf("Cookie" to cookie) },
+            allowCrossOriginWithoutAuth = false,
+            handler = HttpResponse.BodyHandlers.ofByteArray()
+        )
         val contentType = resp.headers().firstValue("content-type").orElse("")
         return BinaryResponse(resp.statusCode(), contentType, resp.body())
     }
@@ -185,16 +211,24 @@ object BipHttpClient {
         jsonBody: String,
         originUrl: String
     ): BinaryResponse {
-        val cookie = resolveCookieOrThrow(project, originUrl)
         val translated = BipEndpointResolver.translateEndpointUrl(rawUrl, BipEndpointResolver.AuthMode.COOKIE)
-        val req = HttpRequest.newBuilder(URI.create(translated))
-            .timeout(Duration.ofMinutes(5))
-            .POST(HttpRequest.BodyPublishers.ofString(jsonBody, StandardCharsets.UTF_8))
-            .header("Content-Type", "application/json")
-            .header("Cookie", cookie)
-            .header("Origin", BipEndpointResolver.normalizeOrigin(originUrl))
-            .build()
-        val resp = sendSafely(req, HttpResponse.BodyHandlers.ofByteArray())
+        val targetUri = URI.create(translated)
+        requireCookieTargetMatchesOrigin(targetUri, originUrl)
+        val cookie = resolveCookieOrThrow(project, originUrl)
+        val normalizedOrigin = BipEndpointResolver.normalizeOrigin(originUrl)
+        val resp = executeWithControlledRedirects(
+            initialUri = targetUri,
+            method = "POST",
+            bodyBytes = jsonBody.toByteArray(StandardCharsets.UTF_8),
+            timeout = Duration.ofMinutes(5),
+            baseHeaders = mapOf(
+                "Content-Type" to "application/json",
+                "Origin" to normalizedOrigin
+            ),
+            perHopAuthHeaders = { mapOf("Cookie" to cookie) },
+            allowCrossOriginWithoutAuth = false,
+            handler = HttpResponse.BodyHandlers.ofByteArray()
+        )
         val contentType = resp.headers().firstValue("content-type").orElse("")
         return BinaryResponse(resp.statusCode(), contentType, resp.body())
     }
@@ -206,9 +240,18 @@ object BipHttpClient {
         headers: Map<String, String>,
         targetFile: Path
     ) {
-        val reqBuilder = HttpRequest.newBuilder(uri).timeout(Duration.ofMinutes(5)).GET()
-        headers.forEach { (k, v) -> reqBuilder.header(k, v) }
-        val resp = sendSafely(reqBuilder.build(), HttpResponse.BodyHandlers.ofInputStream())
+        val authHeaders = headers.filterKeys { it.lowercase() in SENSITIVE_AUTH_HEADERS }
+        val nonAuthHeaders = headers.filterKeys { it.lowercase() !in SENSITIVE_AUTH_HEADERS }
+        val resp = executeWithControlledRedirects(
+            initialUri = uri,
+            method = "GET",
+            bodyBytes = null,
+            timeout = Duration.ofMinutes(5),
+            baseHeaders = nonAuthHeaders,
+            perHopAuthHeaders = { authHeaders },
+            allowCrossOriginWithoutAuth = true,
+            handler = HttpResponse.BodyHandlers.ofInputStream()
+        )
         if (resp.statusCode() !in 200..299) {
             throw BusinessException("下载文件失败 (HTTP ${resp.statusCode()}): $uri")
         }
@@ -221,29 +264,147 @@ object BipHttpClient {
     @JvmStatic
     @Throws(BusinessException::class)
     fun resolveCookieOrThrow(project: Project, originUrl: String): String {
-        val fromCdp = cdpCookieResolver?.invoke(project, originUrl)
+        val normalizedOrigin = BipEndpointResolver.normalizeOrigin(originUrl)
+        val fromCdp = cdpCookieResolver?.invoke(project, normalizedOrigin)
             ?.let(::normalizeSessionCookieHeader)
             .orEmpty()
         if (fromCdp.isNotEmpty()) {
-            BipCredentialStore.setAutoSessionCookie(project, fromCdp)
+            BipCredentialStore.setAutoSessionCookie(project, fromCdp, normalizedOrigin)
             return fromCdp
         }
-        val rawManual = BipCredentialStore.getManualSessionCookie(project).trim()
+        val rawManual = BipCredentialStore.getManualSessionCookie(project, normalizedOrigin).trim()
         val normalizedManual = normalizeSessionCookieHeader(rawManual)
         if (!normalizedManual.isNullOrEmpty()) {
             return normalizedManual
         }
-        val rawAuto = BipCredentialStore.getAutoSessionCookie(project).trim()
+        val rawAuto = BipCredentialStore.getAutoSessionCookie(project, normalizedOrigin).trim()
         val normalizedAuto = normalizeSessionCookieHeader(rawAuto)
         if (!normalizedAuto.isNullOrEmpty()) {
             return normalizedAuto
         }
         if (rawAuto.isNotEmpty()) {
-            BipCredentialStore.setAutoSessionCookie(project, "")
+            BipCredentialStore.setAutoSessionCookie(project, "", normalizedOrigin)
         }
         throw BusinessException(
-            "该接口需要工作台登录会话 Cookie (yht_access_token)。请先通过「打开联调工作台 (Chrome)」登录一次，或在旗舰版高级设置中填入会话 Cookie。"
+            "该接口需要当前工作台 ($normalizedOrigin) 的登录会话 Cookie (yht_access_token)。请先通过「打开联调工作台 (Chrome)」登录当前平台，或在旗舰版高级设置中更新当前平台的会话 Cookie。"
         )
+    }
+
+    @JvmStatic
+    @Throws(BusinessException::class)
+    fun requireCookieTargetMatchesOrigin(targetUri: URI, originUrl: String) {
+        val expectedOrigin = BipEndpointResolver.normalizeOrigin(originUrl).lowercase()
+        val actualOrigin = BipEndpointResolver.normalizeOrigin(targetUri.toString()).lowercase()
+        if (expectedOrigin.isEmpty() || actualOrigin.isEmpty() || expectedOrigin != actualOrigin) {
+            throw BusinessException("拒绝跨源发送工作台会话 Cookie：请求目标 ($actualOrigin) 与登录来源 ($expectedOrigin) 不一致")
+        }
+    }
+
+    @JvmStatic
+    fun isSameOriginAndNoSchemeDowngrade(sourceUri: URI, targetUri: URI): Boolean {
+        val srcScheme = sourceUri.scheme?.lowercase().orEmpty()
+        val dstScheme = targetUri.scheme?.lowercase().orEmpty()
+        if (srcScheme == "https" && dstScheme == "http") {
+            return false
+        }
+        val srcOrigin = BipEndpointResolver.normalizeOrigin(sourceUri.toString()).lowercase()
+        val dstOrigin = BipEndpointResolver.normalizeOrigin(targetUri.toString()).lowercase()
+        return srcOrigin.isNotEmpty() && srcOrigin == dstOrigin
+    }
+
+    internal fun <T> executeWithControlledRedirects(
+        initialUri: URI,
+        method: String,
+        bodyBytes: ByteArray?,
+        timeout: Duration,
+        baseHeaders: Map<String, String>,
+        perHopAuthHeaders: (URI) -> Map<String, String>,
+        allowCrossOriginWithoutAuth: Boolean,
+        handler: HttpResponse.BodyHandler<T>
+    ): HttpResponse<T> {
+        var currentUri = initialUri
+        var currentMethod = method.uppercase()
+        var currentBody = bodyBytes
+        var crossedOrigin = false
+
+        for (hop in 0..MAX_REDIRECT_HOPS) {
+            val builder = HttpRequest.newBuilder(currentUri).timeout(timeout)
+            when (currentMethod) {
+                "GET" -> builder.GET()
+                "HEAD" -> builder.method("HEAD", HttpRequest.BodyPublishers.noBody())
+                else -> {
+                    val publisher = if (currentBody != null) {
+                        HttpRequest.BodyPublishers.ofByteArray(currentBody)
+                    } else {
+                        HttpRequest.BodyPublishers.noBody()
+                    }
+                    builder.method(currentMethod, publisher)
+                }
+            }
+            for ((k, v) in baseHeaders) {
+                if (crossedOrigin && k.lowercase() in SENSITIVE_AUTH_HEADERS) continue
+                if (currentMethod == "GET" && k.equals("Content-Type", ignoreCase = true) && currentBody == null) {
+                    if (hop > 0) continue
+                }
+                builder.header(k, v)
+            }
+            if (!crossedOrigin) {
+                for ((k, v) in perHopAuthHeaders(currentUri)) {
+                    if (v.isNotEmpty()) {
+                        builder.header(k, v)
+                    }
+                }
+            }
+
+            val resp = sendSafely(builder.build(), handler)
+            val code = resp.statusCode()
+            if (code !in setOf(301, 302, 303, 307, 308)) {
+                return resp
+            }
+            val location = resp.headers().firstValue("location").orElse("").trim()
+            if (location.isEmpty()) {
+                return resp
+            }
+            if (hop == MAX_REDIRECT_HOPS) {
+                throw BusinessException("请求重定向次数过多 (> $MAX_REDIRECT_HOPS): $initialUri")
+            }
+
+            // Close any InputStream body on intermediate redirect hop so sockets don't leak
+            val bodyObj = resp.body()
+            if (bodyObj is InputStream) {
+                runCatching { bodyObj.close() }
+            }
+
+            val nextUri = try {
+                currentUri.resolve(location)
+            } catch (e: Exception) {
+                throw BusinessException("非法的重定向目标地址 ($location): ${e.message}")
+            }
+
+            val sameOrigin = isSameOriginAndNoSchemeDowngrade(currentUri, nextUri)
+            if (!sameOrigin) {
+                val hasAuth = perHopAuthHeaders(currentUri).any { it.value.isNotBlank() } ||
+                    baseHeaders.any { it.key.lowercase() in SENSITIVE_AUTH_HEADERS && it.value.isNotBlank() }
+                if (hasAuth && !allowCrossOriginWithoutAuth) {
+                    throw BusinessException(
+                        "平台接口返回跨源或协议降级重定向 ($currentUri -> $nextUri)，已阻止携带鉴权凭证转发"
+                    )
+                }
+                if (currentUri.scheme.equals("https", ignoreCase = true) &&
+                    nextUri.scheme.equals("http", ignoreCase = true)
+                ) {
+                    throw BusinessException("拒绝从 HTTPS 降级重定向至明文 HTTP ($currentUri -> $nextUri)")
+                }
+                crossedOrigin = true
+            }
+
+            if (code == 303 || ((code == 301 || code == 302) && currentMethod == "POST")) {
+                currentMethod = "GET"
+                currentBody = null
+            }
+            currentUri = nextUri
+        }
+        throw BusinessException("请求重定向超出上限: $initialUri")
     }
 
     /**
