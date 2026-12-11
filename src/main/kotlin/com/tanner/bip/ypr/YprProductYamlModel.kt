@@ -793,6 +793,29 @@ object YprProductYamlModel {
         }.getOrDefault(emptyList())
     }
 
+    @JvmStatic
+    fun sanitizeDiscName(rawName: String?): String {
+        val replaced = rawName?.trim().orEmpty().replace(Regex("[^a-zA-Z0-9._-]"), "-").trim('-')
+        if (replaced.isEmpty() || replaced == "." || replaced == ".." || !BipSqlModuleScanner.isValidSinglePathSegment(replaced)) {
+            return ""
+        }
+        return replaced
+    }
+
+    @JvmStatic
+    fun resolveSafeDiscDirectory(workspaceRoot: Path, discName: String): Path {
+        val cleanName = discName.trim().ifEmpty { "default-disc" }
+        if (!BipSqlModuleScanner.isValidSinglePathSegment(cleanName)) {
+            throw IllegalArgumentException("非法的产品盘目录名称（禁止包含路径分隔符或 '..'）: '$discName'")
+        }
+        val disksRoot = workspaceRoot.toAbsolutePath().normalize().resolve(DISKS_ROOT_DIR_NAME).normalize()
+        val resolved = disksRoot.resolve(cleanName).normalize()
+        if (resolved.parent != disksRoot) {
+            throw IllegalArgumentException("产品盘路径越出 disks/ 目录: '$discName'")
+        }
+        return resolved
+    }
+
     /**
      * Loads an existing disc configuration if [discName] exists under `disks/`, or previews
      * legacy root `disk/application.properties` / [defaultConfigSupplier] in memory WITHOUT
@@ -805,7 +828,7 @@ object YprProductYamlModel {
         defaultConfigSupplier: (() -> YprProductConfig)? = null
     ): YprProductConfig {
         val cleanName = discName.trim().ifEmpty { "default-disc" }
-        val discDir = workspaceRoot.resolve(DISKS_ROOT_DIR_NAME).resolve(cleanName)
+        val discDir = resolveSafeDiscDirectory(workspaceRoot, cleanName)
         if (discDir.isDirectory()) {
             return loadDiscConfig(discDir)
         }
@@ -826,7 +849,7 @@ object YprProductYamlModel {
         secretPersister: ((String, String) -> Boolean)? = null
     ): Path {
         val cleanName = discName.trim().ifEmpty { "default-disc" }
-        val discDir = workspaceRoot.resolve(DISKS_ROOT_DIR_NAME).resolve(cleanName)
+        val discDir = resolveSafeDiscDirectory(workspaceRoot, cleanName)
         Files.createDirectories(discDir.resolve("package"))
         Files.createDirectories(discDir.resolve("scripts"))
         Files.createDirectories(discDir.resolve("products"))
@@ -858,12 +881,20 @@ object YprProductYamlModel {
             }
             val migratedAk = initialConfig.ymsConfig.ymsConsoleAccessKey.trim()
             val migratedSk = initialConfig.ymsConfig.ymsConsoleAccessSecret.trim()
+            var migratedAndPersisted = false
             if (migratedSk.isNotEmpty() && secretPersister != null) {
                 if (secretPersister.invoke(migratedAk, migratedSk)) {
+                    migratedAndPersisted = true
                     migratedSourcePropsFile?.let { scrubPlaintextSecretsInPropertiesFile(it) }
                 }
             }
-            saveDiscConfig(discDir, initialConfig)
+            val preserveExistingAppPropsOnFailure =
+                migratedSk.isNotEmpty() && !migratedAndPersisted && migratedSourcePropsFile == appPropsInDisc
+            if (preserveExistingAppPropsOnFailure) {
+                Files.writeString(yamlPath, toYaml(initialConfig, includeSecrets = false), StandardCharsets.UTF_8)
+            } else {
+                saveDiscConfig(discDir, initialConfig)
+            }
         }
         if (secretPersister != null) {
             migrateAndScrubAllPlaintextSecrets(discDir, secretPersister)

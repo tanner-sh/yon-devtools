@@ -232,6 +232,9 @@ object EngineScriptDownloader {
                 projectCode = projectCode,
                 logicalTargetDirectory = normalizedTarget
             )
+            if (count <= 0) {
+                throw BusinessException("下载的平台脚本 ZIP 包为空 (0 个脚本文件)，已中止替换以保护本地已有脚本")
+            }
             if (cleanExistingTarget) {
                 if (normalizedTarget.exists()) {
                     val candidateBackup = stagingParent.resolve(

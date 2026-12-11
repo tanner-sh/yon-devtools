@@ -14,6 +14,8 @@ import java.net.URLEncoder
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.nio.file.Path
+import java.security.MessageDigest
+import java.util.HexFormat
 
 /**
  * Exports platform metadata components (`0270_iuap_metadata`), UIMeta bill Mongo zips (`exportMongoZip`),
@@ -109,18 +111,43 @@ object PlatformWebScriptExporter {
         Files.createDirectories(metadataDir)
 
         val savedFiles = mutableListOf<Path>()
+        val usedFileNamesLower = HashSet<String>()
         for (uri in cleanUris) {
             val url = buildMetadataComponentUrl(origin, uri, secret)
             val resp = BipHttpClient.getBytesWithCookie(project, url, origin)
             validateMetadataResponseOrThrow(uri, resp)
             val ext = sniffMetadataFileExtension(resp)
-            val baseName = sanitizeFileName(uri)
-            val filePath = metadataDir.resolve("$baseName.$ext")
+            val uniqueFileName = allocateUniqueMetadataFileName(uri, ext, usedFileNamesLower)
+            val filePath = metadataDir.resolve(uniqueFileName)
             Files.write(filePath, resp.body)
             savedFiles.add(filePath)
         }
         refreshVfs(metadataDir)
         return savedFiles
+    }
+
+    @JvmStatic
+    fun allocateUniqueMetadataFileName(
+        componentUri: String,
+        extension: String,
+        usedFileNamesLower: MutableSet<String>
+    ): String {
+        val baseName = sanitizeFileName(componentUri)
+        val cleanExt = extension.trim().trimStart('.').ifEmpty { "dat" }
+        val primary = "$baseName.$cleanExt"
+        if (usedFileNamesLower.add(primary.lowercase())) {
+            return primary
+        }
+        val digestHex = HexFormat.of().formatHex(
+            MessageDigest.getInstance("SHA-256").digest(componentUri.toByteArray(StandardCharsets.UTF_8))
+        )
+        for (len in listOf(8, 16, 32, 64)) {
+            val candidate = "${baseName}_${digestHex.take(len)}.$cleanExt"
+            if (usedFileNamesLower.add(candidate.lowercase())) {
+                return candidate
+            }
+        }
+        return "${baseName}_$digestHex.$cleanExt"
     }
 
     @JvmStatic

@@ -31,14 +31,20 @@ class SyncYmsConfigAction : AbstractAnAction(), DumbAware {
                 } else {
                     deployed
                 }
-                YmsConfigSyncService.syncAllToYmsHome(project, ymsHome, active)
+                YmsConfigSyncService.syncAllToYmsHome(
+                    project = project,
+                    ymsHome = ymsHome,
+                    localModules = active,
+                    forceRefreshCacerts = true
+                )
             },
             onSuccess = { summary ->
                 summary.warnings.forEach { w -> UapNotifications.warn(project, "配置同步提示", w) }
+                val cacertsSuffix = if (summary.cacertsUpdated) " 及 cacerts 信任库" else "（cacerts 信任库沿用现有文件）"
                 UapNotifications.notifyFileExported(
                     project,
                     "YMS 平台配置同步完成",
-                    "已更新 ${summary.writtenFiles.joinToString(", ")} 及 cacerts 信任库",
+                    "已更新 ${summary.writtenFiles.joinToString(", ")}$cacertsSuffix",
                     summary.configDir.toFile()
                 )
             },

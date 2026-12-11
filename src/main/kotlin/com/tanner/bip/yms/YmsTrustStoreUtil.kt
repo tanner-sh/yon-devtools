@@ -19,17 +19,33 @@ object YmsTrustStoreUtil {
     private const val DEFAULT_TRUSTSTORE_PASSWORD = "changeit"
 
     @JvmStatic
+    @JvmOverloads
     @Throws(BusinessException::class)
     fun ensureYmsHomeCacerts(
         project: Project,
         ymsHome: Path,
         httpsOrigins: List<String>,
         forceRefresh: Boolean = false
-    ): Path {
+    ): Path = ensureYmsHomeCacertsWithStatus(project, ymsHome, httpsOrigins, forceRefresh).first
+
+    /**
+     * Returns `(cacertsPath, updatedOnDisk)`.
+     * When [forceRefresh] is `true` (e.g. manual user sync), rebuilds `cacerts` from the project JDK truststore and
+     * live server certificates—preserving an existing `cacerts` intact if all configured HTTPS endpoints are unreachable.
+     */
+    @JvmStatic
+    @Throws(BusinessException::class)
+    fun ensureYmsHomeCacertsWithStatus(
+        project: Project,
+        ymsHome: Path,
+        httpsOrigins: List<String>,
+        forceRefresh: Boolean = false
+    ): Pair<Path, Boolean> {
         Files.createDirectories(ymsHome)
         val targetCacerts = ymsHome.resolve("cacerts")
-        if (targetCacerts.isRegularFile() && !forceRefresh) {
-            return targetCacerts
+        val targetExisted = targetCacerts.isRegularFile()
+        if (targetExisted && !forceRefresh) {
+            return targetCacerts to false
         }
 
         val jdkHome = BipMavenRunner.resolveProjectJavaHome(project)
@@ -40,6 +56,11 @@ object YmsTrustStoreUtil {
             jdkHome.resolve("jre/lib/security/cacerts")
         ).firstOrNull { it.isRegularFile() }
             ?: throw BusinessException("在 JDK 目录 ($jdkHome) 下未找到标准 lib/security/cacerts 文件")
+
+        val distinctHttpsOrigins = httpsOrigins
+            .map { it.trim() }
+            .filter { it.startsWith("https://", ignoreCase = true) }
+            .distinct()
 
         val tempFile = YonDevToolsPaths.createTempCacertsFile()
         try {
@@ -52,8 +73,7 @@ object YmsTrustStoreUtil {
 
             val sslContext = BipHttpClient.resolvePlatformSslContext()
             var importedAny = false
-            for (origin in httpsOrigins.distinct()) {
-                if (!origin.startsWith("https://", ignoreCase = true)) continue
+            for (origin in distinctHttpsOrigins) {
                 val uri = runCatching { URI.create(origin) }.getOrNull() ?: continue
                 val host = uri.host ?: continue
                 val port = if (uri.port > 0) uri.port else 443
@@ -65,16 +85,21 @@ object YmsTrustStoreUtil {
                 }
             }
 
+            if (targetExisted && distinctHttpsOrigins.isNotEmpty() && !importedAny) {
+                // Offline or handshake failed during manual refresh -> keep existing cacerts rather than wiping imported certs
+                return targetCacerts to false
+            }
+
             if (importedAny) {
                 Files.newOutputStream(tempFile).use { out ->
                     keyStore.store(out, passwordChars)
                 }
             }
             Files.move(tempFile, targetCacerts, StandardCopyOption.REPLACE_EXISTING)
+            return targetCacerts to true
         } finally {
             Files.deleteIfExists(tempFile)
         }
-        return targetCacerts
     }
 
     private fun fetchServerCertificates(

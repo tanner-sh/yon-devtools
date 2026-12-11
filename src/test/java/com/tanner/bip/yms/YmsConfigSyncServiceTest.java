@@ -155,4 +155,65 @@ public class YmsConfigSyncServiceTest {
         Assert.assertEquals("/", ms.getContextPath());
         Assert.assertEquals(beParent, ms.getRootParentPomDir());
     }
+
+    @Test
+    public void offlineIpNodeMappingUsesCleanRemoteSnapshotAndStripsStaleLocalRoutesOnLegacyFallback() throws Exception {
+        Path configDir = Files.createDirectories(temp.newFolder("yms-offline-cfg").toPath());
+
+        // 1. Legacy fallback (before .ip_node_mapping.remote.json existed): strips stale local 192.168.3.8:62871 routes
+        Files.writeString(
+                configDir.resolve("ip_node_mapping.json"),
+                """
+                {
+                  "mod-previously-checked": {
+                    "context": "/mod-prev",
+                    "ip_nodes": ["192.168.3.8:62871"]
+                  },
+                  "iuap-auth": {
+                    "context": "/iuap-auth",
+                    "ip_nodes": ["10.99.0.2:30080"]
+                  }
+                }
+                """,
+                StandardCharsets.UTF_8
+        );
+        JsonObject legacyBase = YmsConfigSyncService.resolveOfflineBaseIpNodeMapping(configDir, "192.168.3.8", 62871);
+        Assert.assertNotNull(legacyBase);
+        Assert.assertFalse("Unchecked module with stale local route must be stripped on legacy fallback",
+                legacyBase.has("mod-previously-checked"));
+        Assert.assertTrue(legacyBase.has("iuap-auth"));
+
+        // 2. Clean remote snapshot (.ip_node_mapping.remote.json) restores remote cluster IP when module is unchecked!
+        Files.writeString(
+                configDir.resolve(".ip_node_mapping.remote.json"),
+                """
+                {
+                  "mod-previously-checked": {
+                    "context": "/mod-prev",
+                    "ip_nodes": ["10.88.0.15:30080"]
+                  },
+                  "mod-currently-checked": {
+                    "context": "/mod-curr",
+                    "ip_nodes": ["10.88.0.16:30080"]
+                  }
+                }
+                """,
+                StandardCharsets.UTF_8
+        );
+        JsonObject snapshotBase = YmsConfigSyncService.resolveOfflineBaseIpNodeMapping(configDir, "192.168.3.8", 62871);
+        Assert.assertNotNull(snapshotBase);
+        JsonObject reapplied = YmsConfigSyncService.applyLocalModuleMappings(
+                snapshotBase,
+                Collections.singletonList(new RdbgaCodec.RdbgaItem("mod-currently-checked", "/mod-curr", "192.168.3.8", 62871))
+        );
+        Assert.assertEquals(
+                "Unchecked module must revert to remote cluster node rather than keeping stale local IP",
+                "10.88.0.15:30080",
+                reapplied.getAsJsonObject("mod-previously-checked").getAsJsonArray("ip_nodes").get(0).getAsString()
+        );
+        Assert.assertEquals(
+                "192.168.3.8:62871",
+                reapplied.getAsJsonObject("mod-currently-checked").getAsJsonArray("ip_nodes").get(0).getAsString()
+        );
+    }
 }

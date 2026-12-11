@@ -492,5 +492,43 @@ public class YprProductYamlModelTest {
         assertEquals("sk-root-only", rootPersisted.get("ak-root-only"));
         assertFalse(Files.readString(newDiscFromRoot.resolve("product.yaml"), StandardCharsets.UTF_8).contains("sk-root-only"));
         assertFalse(Files.readString(rootMigrateWs.resolve("disk/application.properties"), StandardCharsets.UTF_8).contains("sk-root-only"));
+
+        // Disc name traversal ("..", ".", "../escape") MUST be rejected and never write product.yaml outside disks/
+        assertEquals("", YprProductYamlModel.sanitizeDiscName(".."));
+        assertEquals("", YprProductYamlModel.sanitizeDiscName("."));
+        assertEquals("c-valid_1.0", YprProductYamlModel.sanitizeDiscName("c-valid_1.0"));
+        Path traversalWs = tempFolder.newFolder("ws-disc-traversal").toPath();
+        org.junit.Assert.assertThrows(
+                IllegalArgumentException.class,
+                () -> YprProductYamlModel.resolveSafeDiscDirectory(traversalWs, "..")
+        );
+        org.junit.Assert.assertThrows(
+                IllegalArgumentException.class,
+                () -> YprProductYamlModel.ensureDiscLayout(traversalWs, "..", null)
+        );
+        org.junit.Assert.assertThrows(
+                IllegalArgumentException.class,
+                () -> YprProductYamlModel.previewDiscConfig(traversalWs, "../outside", null)
+        );
+        assertFalse("product.yaml must never be created in workspace root via '..' disc name",
+                Files.exists(traversalWs.resolve("product.yaml")));
+
+        // When legacy secret exists ONLY in disks/<disc>/application.properties (no product.yaml yet)
+        // and PasswordSafe persistence fails (`false`), ensureDiscLayout MUST NOT overwrite application.properties and lose the secret!
+        Path failedMigWs = tempFolder.newFolder("ws-failed-app-props-mig").toPath();
+        Path preExistingDisc = Files.createDirectories(failedMigWs.resolve("disks/c-only-app-props"));
+        Files.writeString(
+                preExistingDisc.resolve("application.properties"),
+                "productCode=c-only-app-props\nshowVersion=c.5.0.2507\nyms.console.accessKey=ak-precious\nyms.console.accessSecret=sk-precious-only-copy\n",
+                StandardCharsets.UTF_8
+        );
+        YprProductYamlModel.ensureDiscLayout(failedMigWs, "c-only-app-props", null, (ak, sk) -> false);
+        assertTrue(Files.isRegularFile(preExistingDisc.resolve("product.yaml")));
+        assertFalse("product.yaml still omits plaintext secret",
+                Files.readString(preExistingDisc.resolve("product.yaml"), StandardCharsets.UTF_8).contains("sk-precious-only-copy"));
+        assertTrue(
+                "Original application.properties MUST retain its secret when PasswordSafe store fails!",
+                Files.readString(preExistingDisc.resolve("application.properties"), StandardCharsets.UTF_8).contains("sk-precious-only-copy")
+        );
     }
 }

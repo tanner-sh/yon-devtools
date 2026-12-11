@@ -257,6 +257,24 @@ public class EngineScriptDownloaderTest {
                 Files.isRegularFile(customTarget.resolve("module.xml")));
         assertTrue(Files.isRegularFile(customTarget.resolve("scripts/db/DBDescribe.xml")));
         assertFalse(Files.exists(customTarget.resolve("custom-team-scripts")));
+
+        // Valid empty ZIP (0 files) MUST throw BusinessException and leave existing target directory intact!
+        byte[] emptyValidZip = createZip();
+        try {
+            EngineScriptDownloader.extractAndReplaceTargetSafely(
+                    emptyValidZip,
+                    customTarget,
+                    ws,
+                    "totally-different-pkg",
+                    true
+            );
+            fail("Empty ZIP with 0 extracted files must be rejected");
+        } catch (BusinessException expected) {
+            assertTrue("Existing module.xml must survive empty ZIP response!",
+                    Files.isRegularFile(customTarget.resolve("module.xml")));
+            assertTrue("Existing DBDescribe.xml must survive empty ZIP response!",
+                    Files.isRegularFile(customTarget.resolve("scripts/db/DBDescribe.xml")));
+        }
     }
 
     private byte[] createZip(String... pathAndContentPairs) throws Exception {

@@ -20,6 +20,28 @@ object YmsHomeDeployService {
 
     const val LIBRARY_PROJECTS_LIST_FILE: String = ".libraryProjects.list"
     const val YMS_BOOTSTRAP_JAR: String = "yms.jar"
+    private val YMS_SPECIFIC_CONFIG_FILES = listOf(
+        "yonbip_config.json",
+        "yms_middleware.json",
+        "ip_node_mapping.json",
+        ".ip_node_mapping.remote.json",
+        "module_config.json"
+    )
+    private val SCOPED_YMS_HOME_RUNTIME_ENTRIES = setOf(
+        YMS_BOOTSTRAP_JAR,
+        LIBRARY_PROJECTS_LIST_FILE,
+        "cacerts",
+        "modules",
+        "external",
+        "workarea",
+        "config",
+        "logs",
+        "temp",
+        "tmp",
+        "bin",
+        "lib",
+        "conf"
+    )
 
     data class DeployedYmsModule(
         val name: String,
@@ -226,19 +248,30 @@ object YmsHomeDeployService {
         if (children.isEmpty()) {
             return
         }
-        val defaultYmsDirName = realTarget.fileName?.toString() == "yms-home"
-        val hasYmsMarkers = realTarget.resolve(YMS_BOOTSTRAP_JAR).isRegularFile() ||
+        val hasSpecificYmsConfig = YMS_SPECIFIC_CONFIG_FILES.any {
+            realTarget.resolve("config").resolve(it).isRegularFile()
+        }
+        val hasStrongYmsMarkers = realTarget.resolve(YMS_BOOTSTRAP_JAR).isRegularFile() ||
             realTarget.resolve(LIBRARY_PROJECTS_LIST_FILE).isRegularFile() ||
-            realTarget.resolve("modules").isDirectory() ||
             realTarget.resolve("workarea").isDirectory() ||
-            realTarget.resolve("cacerts").isRegularFile() ||
-            realTarget.resolve("config").isDirectory()
-        if (!defaultYmsDirName && !hasYmsMarkers) {
-            throw BusinessException("目标目录未检测到任何 YMS Home 特征文件，为防止误删数据已中止清理: $realTarget")
+            hasSpecificYmsConfig ||
+            scanDeployedModules(realTarget).isNotEmpty()
+        val isDedicatedYmsHomeDir = realTarget.fileName?.toString() == "yms-home" && (
+            hasStrongYmsMarkers ||
+                realTarget.resolve("modules").isDirectory() ||
+                realTarget.resolve("cacerts").isRegularFile() ||
+                realTarget.resolve("external").isDirectory()
+            )
+        if (!hasStrongYmsMarkers && !isDedicatedYmsHomeDir) {
+            throw BusinessException("目标目录未检测到可靠的 YMS Home 特征文件 (如 yms.jar / .libraryProjects.list / workarea / yonbip_config.json)，为防止误删数据已中止清理: $realTarget")
         }
 
+        // Scope cleanup strictly to known YMS runtime artifacts so unrelated user files are never deleted
         for (child in children) {
-            deleteRecursively(child)
+            val childName = child.fileName?.toString().orEmpty()
+            if (childName in SCOPED_YMS_HOME_RUNTIME_ENTRIES) {
+                deleteRecursively(child)
+            }
         }
     }
 

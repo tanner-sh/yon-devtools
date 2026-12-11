@@ -671,7 +671,15 @@ class YprDiscCenterDialog(private val project: Project) : DialogWrapper(project,
             Messages.getQuestionIcon()
         )?.trim().orEmpty()
         if (rawName.isEmpty()) return
-        val safeName = rawName.replace(Regex("[^a-zA-Z0-9._-]"), "-")
+        val safeName = YprProductYamlModel.sanitizeDiscName(rawName)
+        if (safeName.isEmpty()) {
+            Messages.showWarningDialog(
+                project,
+                "产品盘目录名称不合法（禁止为 '.' 或 '..'，且只能包含字母、数字、点、下划线与连字符）。",
+                "无效的产品盘名称"
+            )
+            return
+        }
         YprProductYamlModel.ensureDiscLayout(
             workspaceRoot = workspaceRoot,
             discName = safeName,
@@ -691,7 +699,7 @@ class YprDiscCenterDialog(private val project: Project) : DialogWrapper(project,
     private fun selectedDiscPath(): Path? {
         val name = selectedDiscName()
         if (name.isEmpty()) return null
-        return YonDevToolsPaths.disksRootDir(workspaceRoot).resolve(name)
+        return runCatching { YprProductYamlModel.resolveSafeDiscDirectory(workspaceRoot, name) }.getOrNull()
     }
 
     private fun materializeCurrentDiscDirectory(): Path? {

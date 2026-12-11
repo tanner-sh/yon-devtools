@@ -382,15 +382,17 @@ object YprArtifactCollector {
         legacyV1Jar: Boolean
     ) {
         val safeModDir = resolveSafePackageModuleDir(discDirectory, ms.moduleName)
-        val pkgDbRoot = safeModDir.resolve("db")
-        YonDevToolsPaths.deleteRecursivelyQuietly(pkgDbRoot)
-
         val moduleScriptsDir = listOf(
             ms.moduleDir.resolve("scripts"),
             ms.rootParentPomDir.resolve("scripts")
         ).firstOrNull {
             it.resolve("db/DBDescribe.xml").isRegularFile() || it.resolve("DBDescribe.xml").isRegularFile()
         } ?: return
+
+        // Only replace package/<mod>/db when a valid DBDescribe.xml script source exists in workspace;
+        // otherwise preserve any pre-existing db scripts already staged inside package/<mod>/db!
+        val pkgDbRoot = safeModDir.resolve("db")
+        YonDevToolsPaths.deleteRecursivelyQuietly(pkgDbRoot)
 
         if (legacyV1Jar) {
             // v1 copies `package/<mod>/db/*` directly into `Application/<mod>/.../resources/db/*`
@@ -617,13 +619,14 @@ object YprArtifactCollector {
         applicationCodes: List<String>,
         indicator: ProgressIndicator? = null
     ): Path? {
-        // Purge any stale legacy setup/yms.json from older plugin runs
+        // Purge any stale legacy setup/yms.json from older plugin runs without wiping runtime secrets in ephemeral staging dirs
         val staleRootYms = discDirectory.resolve(YprProductYamlModel.LOCAL_YMS_JSON_REL)
         if (staleRootYms.isRegularFile()) {
             runCatching { Files.deleteIfExists(staleRootYms) }
             runCatching {
                 val cfg = YprProductYamlModel.loadDiscConfig(discDirectory)
-                YprProductYamlModel.saveDiscConfig(discDirectory, cfg)
+                val preserveRuntimeSecret = cfg.ymsConfig.ymsConsoleAccessSecret.isNotBlank()
+                YprProductYamlModel.saveDiscConfig(discDirectory, cfg, includeSecrets = preserveRuntimeSecret)
             }
         }
 

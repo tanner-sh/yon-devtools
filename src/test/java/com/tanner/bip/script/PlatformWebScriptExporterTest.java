@@ -71,4 +71,19 @@ public class PlatformWebScriptExporterTest {
             assertTrue(ex.getMessage().contains("yht_access_token 已过期"));
         }
     }
+
+    @Test
+    public void disambiguatesCollidingSanitizedMetadataComponentFileNames() {
+        java.util.Set<String> used = new java.util.HashSet<>();
+        String first = PlatformWebScriptExporter.allocateUniqueMetadataFileName("fi/voucher", "xml", used);
+        String second = PlatformWebScriptExporter.allocateUniqueMetadataFileName("fi:voucher", "xml", used);
+        String third = PlatformWebScriptExporter.allocateUniqueMetadataFileName("fi?voucher", "xml", used);
+
+        assertEquals("fi_voucher.xml", first);
+        org.junit.Assert.assertNotEquals("Colliding sanitized URIs must not overwrite the first output file", first, second);
+        org.junit.Assert.assertNotEquals(second, third);
+        assertTrue(second.startsWith("fi_voucher_") && second.endsWith(".xml"));
+        assertTrue(third.startsWith("fi_voucher_") && third.endsWith(".xml"));
+        assertEquals(3, used.size());
+    }
 }

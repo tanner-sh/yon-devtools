@@ -23,6 +23,7 @@ import kotlin.io.path.isRegularFile
 object YmsConfigSyncService {
 
     const val IP_NODE_MAPPING_FILE: String = "ip_node_mapping.json"
+    const val REMOTE_IP_NODE_MAPPING_SNAPSHOT_FILE: String = ".ip_node_mapping.remote.json"
     private val REQUIRED_CORE_CONFIGS = listOf(
         "module_config.json",
         "yms_middleware.json",
@@ -35,15 +36,18 @@ object YmsConfigSyncService {
         val configDir: Path,
         val writtenFiles: List<String>,
         val usedCachedFallback: Boolean,
-        val warnings: List<String>
+        val warnings: List<String>,
+        val cacertsUpdated: Boolean = false
     )
 
     @JvmStatic
+    @JvmOverloads
     @Throws(BusinessException::class)
     fun syncAllToYmsHome(
         project: Project,
         ymsHome: Path,
-        localModules: List<YmsHomeDeployService.DeployedYmsModule>
+        localModules: List<YmsHomeDeployService.DeployedYmsModule>,
+        forceRefreshCacerts: Boolean = false
     ): SyncSummary {
         val settings = BipProjectSettings.getInstance(project)
         settings.hydrateFromVsCodeIfMissing(project)
@@ -63,19 +67,22 @@ object YmsConfigSyncService {
         val bindIp = BipNetworkUtil.resolveLocalBindIpv4(state.serverBindAddress, state.serverBindAddressPattern)
         val port = state.serverPort
 
-        // 1. Pull & patch ip_node_mapping.json
+        // 1. Pull & patch ip_node_mapping.json (persisting a clean remote baseline snapshot so offline runs
+        //    never retain stale local routes from previously checked modules that have since been unchecked!)
         val mappingFile = configDir.resolve(IP_NODE_MAPPING_FILE)
+        val remoteSnapshotFile = configDir.resolve(REMOTE_IP_NODE_MAPPING_SNAPSHOT_FILE)
         val baseMappingObj: JsonObject = try {
             val mappingUrl = BipEndpointResolver.buildIpNodeMappingUrl(ymsCloudOrigin, envCode)
             val rawMapping = BipHttpClient.getWithAkSk(project, mappingUrl)
-            extractIpNodeMappingData(rawMapping)
+            val cleanRemote = extractIpNodeMappingData(rawMapping)
+            Files.writeString(remoteSnapshotFile, PRETTY_GSON.toJson(cleanRemote), StandardCharsets.UTF_8)
+            cleanRemote
         } catch (e: Exception) {
-            if (mappingFile.isRegularFile()) {
+            val cachedBaseline = resolveOfflineBaseIpNodeMapping(configDir, bindIp, port)
+            if (cachedBaseline != null) {
                 fallbackUsed = true
-                warnings.add("拉取远端 ip_node_mapping.json 失败 (${e.message})，已沿用本地缓存并更新本机路由")
-                runCatching {
-                    JsonParser.parseString(Files.readString(mappingFile, StandardCharsets.UTF_8)).asJsonObject
-                }.getOrDefault(JsonObject())
+                warnings.add("拉取远端 ip_node_mapping.json 失败 (${e.message})，已基于缓存基准更新当前勾选的本机路由")
+                cachedBaseline
             } else {
                 throw BusinessException("拉取 ip_node_mapping.json 失败: ${e.message}")
             }
@@ -126,18 +133,54 @@ object YmsConfigSyncService {
         }
 
         // 4. Ensure <ymsHome>/cacerts includes workbench & ymsCloud certificates
-        YmsTrustStoreUtil.ensureYmsHomeCacerts(
+        val cacertsOutcome = YmsTrustStoreUtil.ensureYmsHomeCacertsWithStatus(
             project = project,
             ymsHome = ymsHome,
-            httpsOrigins = listOf(settings.effectiveWorkbenchOrigin(project), ymsCloudOrigin)
+            httpsOrigins = listOf(settings.effectiveWorkbenchOrigin(project), ymsCloudOrigin),
+            forceRefresh = forceRefreshCacerts
         )
+        if (forceRefreshCacerts && !cacertsOutcome.second) {
+            warnings.add("未能从远端 HTTPS 端点拉取新证书，已保留现有 cacerts 信任库")
+        }
 
         return SyncSummary(
             configDir = configDir,
             writtenFiles = written.distinct(),
             usedCachedFallback = fallbackUsed,
-            warnings = warnings
+            warnings = warnings,
+            cacertsUpdated = cacertsOutcome.second
         )
+    }
+
+    @JvmStatic
+    fun resolveOfflineBaseIpNodeMapping(
+        configDir: Path,
+        localBindIp: String? = null,
+        localPort: Int? = null
+    ): JsonObject? {
+        val remoteSnapshot = configDir.resolve(REMOTE_IP_NODE_MAPPING_SNAPSHOT_FILE)
+        if (remoteSnapshot.isRegularFile()) {
+            return runCatching {
+                JsonParser.parseString(Files.readString(remoteSnapshot, StandardCharsets.UTF_8)).asJsonObject
+            }.getOrDefault(JsonObject())
+        }
+        val mappingFile = configDir.resolve(IP_NODE_MAPPING_FILE)
+        if (!mappingFile.isRegularFile()) return null
+        val loaded = runCatching {
+            JsonParser.parseString(Files.readString(mappingFile, StandardCharsets.UTF_8)).asJsonObject
+        }.getOrNull() ?: return JsonObject()
+        // Legacy fallback when .ip_node_mapping.remote.json did not exist yet: strip stale entries pointing to localBindIp:localPort
+        val localEndpoint = if (!localBindIp.isNullOrBlank() && localPort != null) "${localBindIp.trim()}:$localPort" else null
+        if (localEndpoint != null) {
+            val toRemove = loaded.entrySet()
+                .filter { (_, v) ->
+                    val nodes = (v as? JsonObject)?.getAsJsonArray("ip_nodes")
+                    nodes != null && nodes.size() == 1 && nodes[0].asString == localEndpoint
+                }
+                .map { it.key }
+            toRemove.forEach(loaded::remove)
+        }
+        return loaded
     }
 
     @JvmStatic

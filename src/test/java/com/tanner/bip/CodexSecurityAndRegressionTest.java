@@ -321,6 +321,40 @@ public class CodexSecurityAndRegressionTest {
         }
     }
 
+    @Test
+    public void refusesCleaningOrdinaryConfigDirectoryAndScopesYmsHomeDeletionToRuntimeArtifacts() throws Exception {
+        Path projectRoot = tempFolder.newFolder("proj-root").toPath();
+
+        // 1. Ordinary directory containing only a generic `config/` subdirectory MUST be rejected!
+        Path ordinaryDir = tempFolder.newFolder("ordinary-user-folder").toPath();
+        Files.writeString(Files.createDirectories(ordinaryDir.resolve("config")).resolve("app.yml"), "port: 8080", StandardCharsets.UTF_8);
+        Path preciousDoc = Files.writeString(ordinaryDir.resolve("important-notes.md"), "do-not-delete", StandardCharsets.UTF_8);
+        try {
+            YmsHomeDeployService.INSTANCE.cleanYmsHomeDirectory(ordinaryDir, projectRoot, tempFolder.getRoot().toPath().getParent());
+            fail("Ordinary directory with generic config/ must not pass YMS Home check");
+        } catch (BusinessException expected) {
+            assertTrue(Files.isRegularFile(preciousDoc));
+            assertTrue(Files.isRegularFile(ordinaryDir.resolve("config/app.yml")));
+        }
+
+        // 2. Valid YMS Home (identified by yms.jar + config/yonbip_config.json) cleans YMS runtime entries ONLY,
+        //    leaving any unrelated user file untouched!
+        Path validYmsHome = tempFolder.newFolder("custom-yms-runtime").toPath();
+        Files.writeString(validYmsHome.resolve("yms.jar"), "bootstrap", StandardCharsets.UTF_8);
+        Files.writeString(Files.createDirectories(validYmsHome.resolve("config")).resolve("yonbip_config.json"), "{}", StandardCharsets.UTF_8);
+        Files.writeString(Files.createDirectories(validYmsHome.resolve("modules/demo")).resolve("module.xml"), "<m/>", StandardCharsets.UTF_8);
+        Files.writeString(Files.createDirectories(validYmsHome.resolve("workarea")).resolve("tmp.dat"), "tmp", StandardCharsets.UTF_8);
+        Path unrelatedUserFile = Files.writeString(validYmsHome.resolve("my-local-readme.txt"), "keep-safe", StandardCharsets.UTF_8);
+
+        YmsHomeDeployService.INSTANCE.cleanYmsHomeDirectory(validYmsHome, projectRoot, tempFolder.getRoot().toPath().getParent());
+
+        assertFalse(Files.exists(validYmsHome.resolve("yms.jar")));
+        assertFalse(Files.exists(validYmsHome.resolve("config")));
+        assertFalse(Files.exists(validYmsHome.resolve("modules")));
+        assertFalse(Files.exists(validYmsHome.resolve("workarea")));
+        assertTrue("Unrelated non-YMS file must survive scoped YMS cleanup", Files.isRegularFile(unrelatedUserFile));
+    }
+
     private static void writeLangJar(Path jarFile, String entryName, String content) throws Exception {
         try (OutputStream fos = Files.newOutputStream(jarFile);
              JarOutputStream jos = new JarOutputStream(fos)) {

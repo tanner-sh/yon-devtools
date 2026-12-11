@@ -500,4 +500,61 @@ public class YprArtifactCollectorAndCtlTest {
         assertTrue(YprArtifactCollector.invalidateMismatchedYmsAppsCache(ymsApps, newScope));
         assertFalse("Stale cached JSON from previous environment must be purged", Files.exists(ymsApps.resolve("mod-be.json")));
     }
+
+    @Test
+    public void preservesPreExistingPackageDbScriptsWhenWorkspaceHasNoDbDescribeAndKeepsStagingRuntimeSecretOnLegacyYmsCleanup() throws Exception {
+        Path ws = tempFolder.newFolder("ypr-preserve-db-ws").toPath();
+        Path modDir = Files.createDirectories(ws.resolve("i-fi-demo-be/dev-i-fi-demo-bootstrap"));
+        com.tanner.bip.yms.YmsWorkspaceScanner.YmsMicroserviceProject ms =
+                new com.tanner.bip.yms.YmsWorkspaceScanner.YmsMicroserviceProject(
+                        "i-fi-demo",
+                        "/",
+                        modDir,
+                        modDir.getParent()
+                );
+
+        // 1. Pre-existing package/i-fi-demo/db/DBDescribe.xml MUST survive when workspace module has no scripts/db/DBDescribe.xml
+        Path sourceDisc = Files.createDirectories(ws.resolve("disks/c-prod"));
+        Path existingDbDesc = Files.writeString(
+                Files.createDirectories(sourceDisc.resolve("package/i-fi-demo/db")).resolve("DBDescribe.xml"),
+                "<service><serviceName>i-fi-demo-existing</serviceName></service>",
+                StandardCharsets.UTF_8
+        );
+        YprProductYamlModel.YprProductConfig cfg = YprProductYamlModel.createPresetDiscConfig("c-prod", "demo_v5");
+        YprProductYamlModel.saveDiscConfig(sourceDisc, cfg);
+
+        // Legacy setup/yms.json present in source disc before staging
+        Files.writeString(
+                Files.createDirectories(sourceDisc.resolve("setup")).resolve("yms.json"),
+                "{\"legacy\":true}",
+                StandardCharsets.UTF_8
+        );
+
+        Path stagingDisc = YprArtifactCollector.createIsolatedStagingDisc(ws, sourceDisc, cfg, "runtime-ephemeral-sk-999");
+        assertTrue(Files.isRegularFile(stagingDisc.resolve("setup/yms.json")));
+
+        // Backend DB script staging without workspace DBDescribe.xml MUST NOT delete existing staged db scripts
+        YprArtifactCollector.stageBackendModulePackageDbScripts(ms, stagingDisc, true);
+        assertTrue("Existing package/<mod>/db/DBDescribe.xml must not be wiped when workspace has no DBDescribe.xml",
+                Files.isRegularFile(stagingDisc.resolve("package/i-fi-demo/db/DBDescribe.xml")));
+
+        // Syncing selected module back to sourceDisc also preserves db/DBDescribe.xml!
+        YprArtifactCollector.syncSelectedStagedArtifactsToSourceDisc(stagingDisc, sourceDisc, List.of("i-fi-demo"), true);
+        assertTrue(Files.isRegularFile(existingDbDesc));
+        assertTrue(Files.readString(existingDbDesc, StandardCharsets.UTF_8).contains("i-fi-demo-existing"));
+
+        // 2. Cleaning legacy setup/yms.json inside ephemeral staging disc MUST NOT clear runtime AccessSecret in staging product.yaml!
+        com.intellij.openapi.project.Project dummyProject = (com.intellij.openapi.project.Project) java.lang.reflect.Proxy.newProxyInstance(
+                getClass().getClassLoader(),
+                new Class[]{com.intellij.openapi.project.Project.class},
+                (p, m, a) -> null
+        );
+        YprArtifactCollector.prefetchDiscYmsJson(dummyProject, stagingDisc, List.of(), null);
+        assertFalse("Legacy setup/yms.json removed", Files.exists(stagingDisc.resolve("setup/yms.json")));
+        assertEquals(
+                "Runtime ephemeral AccessSecret in staging product.yaml must survive legacy setup/yms.json cleanup!",
+                "runtime-ephemeral-sk-999",
+                YprProductYamlModel.loadDiscConfig(stagingDisc).getYmsConfig().getYmsConsoleAccessSecret()
+        );
+    }
 }
