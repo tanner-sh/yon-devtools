@@ -124,4 +124,51 @@ public class LogWatcherServiceTest {
             watcher.dispose();
         }
     }
+
+    @Test
+    public void readsRotatedLogFromBeginningEvenWhenNewFileExceedsOldOffset() throws Exception {
+        Path logsDir = temporaryFolder.newFolder("rotate-logs").toPath();
+        Path logFile = logsDir.resolve("yms.log");
+        Files.writeString(logFile, "initial-short\n", StandardCharsets.UTF_8);
+
+        LogWatcherService watcher = new LogWatcherService();
+        try {
+            watcher.setPaused(true);
+            watcher.restartWatching(logsDir, LogWatcherService.YMS_LOG_CHARSET, LogWatcherService.YMS_LOG_FILE_FILTER);
+            awaitWatchCount(watcher, 1);
+            // Drain the "Watching log file: ..." banner
+            watcher.setPaused(false);
+            watcher.drainBufferedBatch(50);
+            watcher.setPaused(true);
+
+            // Append first batch so offset advances
+            Files.writeString(logFile, "initial-short\nold-line-2\n", StandardCharsets.UTF_8);
+            watcher.pollSingleFileForTest(logFile, StandardCharsets.UTF_8);
+            watcher.setPaused(false);
+            String beforeRotate = watcher.drainBufferedBatch(50);
+            org.junit.Assert.assertTrue(beforeRotate.contains("old-line-2"));
+            watcher.setPaused(true);
+
+            // Rotate by replacing with a brand-new file (distinct inode) that is LARGER than the old offset!
+            Path rotatedBackup = logsDir.resolve("yms.log.1");
+            Files.move(logFile, rotatedBackup);
+            Path newTemp = logsDir.resolve("yms.log.new");
+            Files.writeString(
+                    newTemp,
+                    "NEW-FILE-FIRST-LINE\nnew-file-second-line-padding-exceeding-previous-offset-1234567890\n",
+                    StandardCharsets.UTF_8
+            );
+            Files.move(newTemp, logFile);
+
+            watcher.pollSingleFileForTest(logFile, StandardCharsets.UTF_8);
+            watcher.setPaused(false);
+            String afterRotate = watcher.drainBufferedBatch(50);
+            org.junit.Assert.assertTrue(
+                    "First line of rotated log must not be skipped: " + afterRotate,
+                    afterRotate.contains("NEW-FILE-FIRST-LINE")
+            );
+        } finally {
+            watcher.dispose();
+        }
+    }
 }

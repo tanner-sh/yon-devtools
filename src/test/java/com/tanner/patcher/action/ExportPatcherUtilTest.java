@@ -123,4 +123,85 @@ public class ExportPatcherUtilTest extends HeavyPlatformTestCase {
             FileUtil.delete(modDir.toFile());
         }
     }
+
+    public void testExportsJavaClassesWhenWorkspaceLivesInsideParentSrcDirectory() throws Exception {
+        Path outerRoot = Files.createTempDirectory("yon-parent-src-root");
+        Path output = Files.createTempDirectory("yon-parent-src-out");
+        try {
+            // Workspace lives inside `<outerRoot>/src/ncc-workspace/arap`!
+            Path moduleDir = Files.createDirectories(outerRoot.resolve("src/ncc-workspace/arap"));
+            Files.writeString(
+                    Files.createDirectories(moduleDir.resolve("META-INF")).resolve("module.xml"),
+                    "<module name=\"arap\"/>",
+                    StandardCharsets.UTF_8
+            );
+            Path javaFile = moduleDir.resolve("cmp/src/public/nc/vo/arap/BillVO.java");
+            Files.createDirectories(javaFile.getParent());
+            Files.writeString(javaFile, "package nc.vo.arap; public class BillVO {}", StandardCharsets.UTF_8);
+
+            Path compilerOutDir = Files.createDirectories(outerRoot.resolve("out/production/arap"));
+            Path compiledClass = compilerOutDir.resolve("nc/vo/arap/BillVO.class");
+            Files.createDirectories(compiledClass.getParent());
+            Files.writeString(compiledClass, "compiled-bytecode", StandardCharsets.UTF_8);
+            // Ensure class mtime >= java mtime
+            Files.setLastModifiedTime(compiledClass, Files.getLastModifiedTime(javaFile));
+
+            Module mod = createModule("arapSrcAncestorMod");
+            VirtualFile modRootVf = LocalFileSystem.getInstance().refreshAndFindFileByNioFile(moduleDir);
+            VirtualFile outDirVf = LocalFileSystem.getInstance().refreshAndFindFileByNioFile(compilerOutDir);
+            assertNotNull(modRootVf);
+            assertNotNull(outDirVf);
+            modRootVf.refresh(false, true);
+            outDirVf.refresh(false, true);
+
+            PsiTestUtil.addContentRoot(mod, modRootVf);
+            VirtualFile pubSrcVf = modRootVf.findFileByRelativePath("cmp/src/public");
+            assertNotNull(pubSrcVf);
+            PsiTestUtil.addSourceRoot(mod, pubSrcVf);
+            PsiTestUtil.setCompilerOutputPath(mod, outDirVf.getUrl(), false);
+
+            VirtualFile javaVf = LocalFileSystem.getInstance().refreshAndFindFileByNioFile(javaFile);
+            assertNotNull(javaVf);
+
+            ExportPatcherUtil exporter = new ExportPatcherUtil(
+                    getProject(),
+                    new VirtualFile[]{javaVf},
+                    output.toString(),
+                    "srcparent",
+                    true,
+                    "nccloud",
+                    false,
+                    "proj",
+                    false,
+                    false,
+                    false,
+                    "desc",
+                    "cfg",
+                    "dev",
+                    "ncc2105"
+            );
+            exporter.exportPatcher(new EmptyProgressIndicator());
+
+            try (ZipFile zf = new ZipFile(exporter.getZipPath().toFile())) {
+                assertNotNull(
+                        "Java class under parent /src/ workspace must be exported",
+                        zf.getEntry("replacement/modules/arap/classes/nc/vo/arap/BillVO.class")
+                );
+                assertNotNull(
+                        "Java source under parent /src/ workspace must be exported when srcFlag=true",
+                        zf.getEntry("replacement/modules/arap/classes/nc/vo/arap/BillVO.java")
+                );
+                var metaEntry = zf.getEntry("packmetadata.xml");
+                assertNotNull(metaEntry);
+                String packMeta = new String(zf.getInputStream(metaEntry).readAllBytes(), StandardCharsets.UTF_8);
+                assertTrue(
+                        "packmetadata.xml must record nc.vo.arap.BillVO: " + packMeta,
+                        packMeta.contains("nc.vo.arap.BillVO")
+                );
+            }
+        } finally {
+            FileUtil.delete(outerRoot.toFile());
+            FileUtil.delete(output.toFile());
+        }
+    }
 }

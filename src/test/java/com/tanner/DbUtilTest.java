@@ -51,6 +51,16 @@ public class DbUtilTest {
         assertEquals("X'012a'", DbUtil.getColumnValue(Types.VARBINARY,
                 new byte[]{0x01, 0x2a}));
         assertEquals("42", DbUtil.getColumnValue(Types.INTEGER, 42));
+
+        // MySQL / OceanBase backslash & control-char escaping prevents data corruption and trailing-\ syntax errors
+        assertEquals("'C:\\\\nchome\\\\'", DbUtil.getColumnValue(Types.VARCHAR, "C:\\nchome\\", true));
+        assertEquals("'line1\\nline2\\r''end\\\\'", DbUtil.getColumnValue(Types.VARCHAR, "line1\nline2\r'end\\", true));
+        assertEquals("'a\\0b\\Zc'", DbUtil.getColumnValue(Types.VARCHAR, "a\0b\u001ac", true));
+        // Oracle / standard SQL mode leaves backslashes literal
+        assertEquals("'C:\\nchome\\'", DbUtil.getColumnValue(Types.VARCHAR, "C:\\nchome\\", false));
+        assertTrue(DbUtil.shouldEscapeBackslashForConnection(connectionFor("MySQL")));
+        assertTrue(DbUtil.shouldEscapeBackslashForConnection(connectionFor("OceanBase")));
+        org.junit.Assert.assertFalse(DbUtil.shouldEscapeBackslashForConnection(connectionFor("Oracle")));
     }
 
     @Test

@@ -80,6 +80,7 @@ object DbUtil {
         indicator: ProgressIndicator? = null
     ): MutableList<String> {
         val exportSqls = ArrayList<String>()
+        val escapeBackslash = shouldEscapeBackslashForConnection(connection)
         try {
             connection.prepareStatement(querySql).use { preparedStatement ->
                 checkCanceled(indicator)
@@ -103,7 +104,7 @@ object DbUtil {
                             val columnType = resultSetMetaData.getColumnType(i)
                             val columnValue = resultSet.getObject(i)
                             columnNames.append(columnName).append(",")
-                            columnValues.append(getColumnValue(columnType, columnValue)).append(",")
+                            columnValues.append(getColumnValue(columnType, columnValue, escapeBackslash)).append(",")
                         }
                         columnNames.deleteCharAt(columnNames.length - 1).append(")")
                         columnValues.deleteCharAt(columnValues.length - 1).append(")")
@@ -129,7 +130,8 @@ object DbUtil {
     }
 
     @JvmStatic
-    fun getColumnValue(columnType: Int, columnValue: Any?): String {
+    @JvmOverloads
+    fun getColumnValue(columnType: Int, columnValue: Any?, escapeBackslash: Boolean = false): String {
         if (columnValue == null) {
             return "NULL"
         }
@@ -138,9 +140,9 @@ object DbUtil {
             Types.NVARCHAR, Types.NCHAR, Types.LONGNVARCHAR,
             Types.DATE, Types.TIME, Types.TIMESTAMP,
             Types.TIME_WITH_TIMEZONE, Types.TIMESTAMP_WITH_TIMEZONE ->
-                quoteSqlValue(columnValue.toString())
+                quoteSqlValue(columnValue.toString(), escapeBackslash)
 
-            Types.CLOB, Types.NCLOB -> quoteSqlValue(readTextValue(columnValue))
+            Types.CLOB, Types.NCLOB -> quoteSqlValue(readTextValue(columnValue), escapeBackslash)
             Types.BOOLEAN, Types.BIT ->
                 if (columnValue is Boolean) (if (columnValue) "1" else "0")
                 else columnValue.toString()
@@ -194,8 +196,51 @@ object DbUtil {
         )
     }
 
-    private fun quoteSqlValue(value: String): String {
-        return "'" + value.replace("'", "''") + "'"
+    @JvmStatic
+    @JvmOverloads
+    fun quoteSqlValue(value: String, escapeBackslash: Boolean = false): String {
+        if (!escapeBackslash) {
+            return "'" + value.replace("'", "''") + "'"
+        }
+        val sb = StringBuilder(value.length + 16)
+        sb.append('\'')
+        for (ch in value) {
+            when (ch) {
+                '\'' -> sb.append("''")
+                '\\' -> sb.append("\\\\")
+                '\u0000' -> sb.append("\\0")
+                '\n' -> sb.append("\\n")
+                '\r' -> sb.append("\\r")
+                '\u001a' -> sb.append("\\Z")
+                else -> sb.append(ch)
+            }
+        }
+        sb.append('\'')
+        return sb.toString()
+    }
+
+    /**
+     * Determines whether MySQL / OceanBase backslash literal escaping is active on [connection].
+     * In MySQL (and OceanBase MySQL mode), backslash is an escape character inside string literals unless
+     * `NO_BACKSLASH_ESCAPES` is enabled in `@@sql_mode`. Oracle always uses standard SQL `''`-only literals.
+     */
+    @JvmStatic
+    fun shouldEscapeBackslashForConnection(connection: Connection): Boolean {
+        val productName = runCatching {
+            connection.metaData?.databaseProductName?.lowercase(Locale.getDefault())
+        }.getOrNull().orEmpty()
+        if (!productName.contains("mysql") && !productName.contains("oceanbase")) {
+            return false
+        }
+        val sqlMode = runCatching {
+            connection.prepareStatement("SELECT @@SESSION.sql_mode").use { ps ->
+                configureQueryTimeout(ps)
+                ps.executeQuery().use { rs ->
+                    if (rs.next()) rs.getObject(1)?.toString() else null
+                }
+            }
+        }.getOrNull()?.uppercase(Locale.getDefault()) ?: return true
+        return !sqlMode.split(',').any { it.trim() == "NO_BACKSLASH_ESCAPES" }
     }
 
     @JvmStatic

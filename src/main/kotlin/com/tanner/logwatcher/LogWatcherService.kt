@@ -17,6 +17,7 @@ import java.nio.file.Files
 import java.nio.file.NoSuchFileException
 import java.nio.file.Path
 import java.nio.file.StandardOpenOption
+import java.nio.file.attribute.BasicFileAttributes
 import java.util.ArrayDeque
 import java.util.Queue
 import java.util.concurrent.ConcurrentHashMap
@@ -147,24 +148,45 @@ class LogWatcherService : Disposable {
             filePath.fileName.toString()
         }
         var initialOffset = 0L
-        if (startAtEnd) {
-            initialOffset = try {
-                Files.size(filePath)
-            } catch (ignored: IOException) {
-                0L
+        var initialIdentity: Any? = null
+        try {
+            val attrs = Files.readAttributes(filePath, BasicFileAttributes::class.java)
+            initialIdentity = resolveFileIdentity(attrs)
+            if (startAtEnd) {
+                initialOffset = attrs.size()
             }
+        } catch (ignored: IOException) {
+            initialOffset = 0L
         }
-        val state = WatchedFileState(filePath, displayName, initialOffset)
+        val state = WatchedFileState(filePath, displayName, initialOffset, initialIdentity)
         if (watchedFiles.putIfAbsent(filePath, state) == null) {
             appendLog("Watching log file: $filePath")
         }
     }
 
+    @JvmOverloads
+    fun pollSingleFileForTest(filePath: Path, targetCharset: Charset = activeCharset) {
+        val norm = filePath.toAbsolutePath().normalize()
+        val state = watchedFiles[norm] ?: return
+        pollLogFile(state, targetCharset, watchVersion)
+    }
+
     private fun pollLogFile(state: WatchedFileState, targetCharset: Charset, version: Long) {
-        if (!Files.isRegularFile(state.filePath)) {
-            return
-        }
         try {
+            val attrs = Files.readAttributes(state.filePath, BasicFileAttributes::class.java)
+            if (!attrs.isRegularFile) {
+                return
+            }
+            val currentIdentity = resolveFileIdentity(attrs)
+            val replaced = (state.fileIdentity != null && currentIdentity != null && currentIdentity != state.fileIdentity) ||
+                (state.missingSinceLastPoll && currentIdentity != null)
+            if (replaced) {
+                state.offset = 0L
+                state.pendingLineBytes.reset()
+            }
+            state.fileIdentity = currentIdentity
+            state.missingSinceLastPoll = false
+
             FileChannel.open(state.filePath, StandardOpenOption.READ).use { channel ->
                 val size = channel.size()
                 if (size < state.offset) {
@@ -195,7 +217,12 @@ class LogWatcherService : Disposable {
                 }
             }
         } catch (ignored: NoSuchFileException) {
-            // Rotated or deleted mid-poll; keep watching in case it reappears.
+            // Rotated or deleted mid-poll; reset offset so if a new file reappears at the same path
+            // (even reusing the same inode) we always read from the beginning.
+            state.offset = 0L
+            state.pendingLineBytes.reset()
+            state.fileIdentity = null
+            state.missingSinceLastPoll = true
         } catch (e: IOException) {
             if (isCurrentWatch(version)) {
                 appendLog("[" + state.displayName + "] " + e.message)
@@ -322,11 +349,19 @@ class LogWatcherService : Disposable {
         consoleView = null
     }
 
+    private fun resolveFileIdentity(attrs: BasicFileAttributes): Any? {
+        attrs.fileKey()?.let { return it }
+        val createdMillis = attrs.creationTime()?.toMillis() ?: 0L
+        return if (createdMillis > 0L) createdMillis else null
+    }
+
     private class WatchedFileState(
         val filePath: Path,
         val displayName: String,
-        var offset: Long
+        var offset: Long,
+        var fileIdentity: Any? = null
     ) {
+        var missingSinceLastPoll: Boolean = false
         val pendingLineBytes = ByteArrayOutputStream(256)
     }
 

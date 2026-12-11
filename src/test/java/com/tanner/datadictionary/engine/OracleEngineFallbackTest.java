@@ -64,6 +64,57 @@ public class OracleEngineFallbackTest {
         assertEquals(1, metadataQueries.get());
     }
 
+    @Test
+    public void fallsBackPerColumnToOracleCommentsWhenOnlySomeColumnsExistInMdColumn() throws Exception {
+        OracleEngine engine = new OracleEngine();
+        Connection conn = (Connection) Proxy.newProxyInstance(
+                getClass().getClassLoader(),
+                new Class[]{Connection.class},
+                (proxy, method, args) -> {
+                    if ("prepareStatement".equals(method.getName())) {
+                        String sql = ((String) args[0]).toUpperCase();
+                        return (PreparedStatement) Proxy.newProxyInstance(
+                                getClass().getClassLoader(),
+                                new Class[]{PreparedStatement.class},
+                                (ps, psMethod, psArgs) -> {
+                                    if ("executeQuery".equals(psMethod.getName())) {
+                                        if (sql.contains("USER_TAB_COLUMNS")) {
+                                            return resultSet(List.of(
+                                                    row("COLUMN_NAME", "PK_BILL",
+                                                            "COLUMN_ID", BigDecimal.ONE,
+                                                            "DATA_TYPE", "CHAR",
+                                                            "NULLABLE", "N",
+                                                            "DATA_DEFAULT", null),
+                                                    row("COLUMN_NAME", "EXT_REMARK",
+                                                            "COLUMN_ID", BigDecimal.TWO,
+                                                            "DATA_TYPE", "VARCHAR2",
+                                                            "NULLABLE", "Y",
+                                                            "DATA_DEFAULT", null)));
+                                        }
+                                        if (sql.contains("MD_COLUMN")) {
+                                            // Only PK_BILL is registered in MD_COLUMN; EXT_REMARK is a DB-only custom column
+                                            return resultSet(List.of(
+                                                    row("NAME", "pk_bill", "DISPLAYNAME", "单据主键")));
+                                        }
+                                        if (sql.contains("USER_COL_COMMENTS")) {
+                                            return resultSet(List.of(
+                                                    row("COLUMN_NAME", "PK_BILL", "COMMENTS", "数据库主键旧注释"),
+                                                    row("COLUMN_NAME", "EXT_REMARK", "COMMENTS", "二开扩展备注")));
+                                        }
+                                        return resultSet(List.of());
+                                    }
+                                    return defaultValue(psMethod.getReturnType());
+                                });
+                    }
+                    return defaultValue(method.getReturnType());
+                });
+
+        List<ColumnInfo> cols = engine.getAllColumnInfo(conn, "AR_APBILL", false);
+        assertEquals(2, cols.size());
+        assertEquals("单据主键", cols.get(0).getComment());
+        assertEquals("二开扩展备注", cols.get(1).getComment());
+    }
+
     private Connection connectionWithoutMetadataTables() {
         return (Connection) Proxy.newProxyInstance(getClass().getClassLoader(),
                 new Class[]{Connection.class}, (proxy, method, args) -> {

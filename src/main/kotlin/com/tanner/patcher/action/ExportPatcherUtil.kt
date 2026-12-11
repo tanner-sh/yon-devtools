@@ -8,8 +8,12 @@ import com.intellij.openapi.module.ModuleUtil
 import com.intellij.openapi.progress.ProgressIndicator
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.roots.CompilerModuleExtension
+import com.intellij.openapi.roots.ModuleRootManager
+import com.intellij.openapi.roots.ProjectFileIndex
 import com.intellij.openapi.util.io.FileUtil
 import com.intellij.openapi.util.text.StringUtil
+import com.intellij.openapi.vfs.LocalFileSystem
+import com.intellij.openapi.vfs.VfsUtilCore
 import com.intellij.openapi.vfs.VirtualFile
 import com.tanner.base.BusinessException
 import com.tanner.base.ConfigureFileUtil
@@ -151,7 +155,10 @@ class ExportPatcherUtil @Throws(BusinessException::class) constructor(
         val javaVersion = languageLevel.toJavaVersion().toString()
         //选取文件路径和模块之间的关系
         val modulePathMap = HashMap<String, MutableSet<String>>()
-        //处理所有选中文件路径
+        val explicitlySelectedPaths = selectedFiles
+            .filter { !it.isDirectory }
+            .map { Path.of(it.path).toAbsolutePath().normalize() }
+            .toSet()
         for (file in selectedFiles) {
             progressIndicator.checkCanceled()
             val path = File(file.path).path
@@ -191,25 +198,16 @@ class ExportPatcherUtil @Throws(BusinessException::class) constructor(
                     if (outPath == null) {
                         throw BusinessException("please set output folder or rebuild module ! module:$moduleName")
                     }
-                    val flag = exportJava(moduleName, ncModuleName, outPath.path, fromFile)
-                    if (!flag) {
-                        continue
-                    }
-                    var classPath = javaSplit(fileUrl, Matcher.quoteReplacement(PATH_SRC))[1]
-                    if (classPath.startsWith(PATH_CLIENT)) {
-                        classPath = classPath.replace(PATH_CLIENT, "")
-                    }
-                    if (classPath.startsWith(PATH_PUBLIC)) {
-                        classPath = classPath.replace(PATH_PUBLIC, "")
-                    }
-                    if (classPath.startsWith(PATH_PRIVATE)) {
-                        classPath = classPath.replace(PATH_PRIVATE, "")
-                    }
-                    var className = classPath.substring(1).replace(File.separator, ".")
-                    if (className.startsWith("main.java")) {
-                        className = className.replace("main.java.", "")
-                    }
-                    classNameSet.add(className)
+                    val isExplicitFile = fromFile.toPath().toAbsolutePath().normalize() in explicitlySelectedPaths
+                    val exportedClassName = exportJava(
+                        module = module,
+                        moduleName = moduleName,
+                        ncModuleName = ncModuleName,
+                        compilerOutputUrl = outPath.path,
+                        fromFile = fromFile,
+                        explicitlySelected = isExplicitFile
+                    ) ?: continue
+                    classNameSet.add(exportedClassName)
                 } else if (fileName.endsWith(TYPE_XML)) {//导出xml文件
                     exportXml(moduleName, ncModuleName, fromFile)
                 } else if (fileName.endsWith(TYPE_UPM) || fileName.endsWith(TYPE_REST)) {//upm文件
@@ -470,63 +468,169 @@ class ExportPatcherUtil @Throws(BusinessException::class) constructor(
         outPatcher(moduleName, fromFile.path, toPath + File.separator + fileName)
     }
 
+    private data class ResolvedJavaSource(
+        val tier: String?,          // "client", "public", "private", or null (Maven/standard web)
+        val packageRelativeJava: String // always starts with File.separator, e.g. "/nc/vo/Demo.java"
+    )
+
     /**
-     * 导出java文件
-     *
-     * @param moduleName        moduleName
-     * @param compilerOutputUrl compilerOutputUrl
-     * @param fromFile          fromFile
-     * @throws Exception Exception
+     * Resolves a `.java` file's NC source tier (`client` / `public` / `private`) and package-relative path
+     * using IDEA's configured module source roots and content roots rather than splitting the raw OS path on `/src`
+     * (which breaks whenever an ancestor folder above the workspace is also named `src`).
+     */
+    private fun resolveJavaSourceLayout(
+        module: Module,
+        fromFile: File,
+        explicitlySelected: Boolean
+    ): ResolvedJavaSource? {
+        val normFile = fromFile.toPath().toAbsolutePath().normalize()
+        val vf = LocalFileSystem.getInstance().findFileByIoFile(fromFile)
+        val fileIndex = ProjectFileIndex.getInstance(project)
+
+        if (vf != null && fileIndex.isInTestSourceContent(vf)) {
+            if (explicitlySelected) {
+                throw BusinessException("测试源码文件不支持导出到补丁包: ${fromFile.path}")
+            }
+            return null
+        }
+
+        val rootManager = ModuleRootManager.getInstance(module)
+        val matchedContentRoot = rootManager.contentRoots
+            .map { Path.of(it.path).toAbsolutePath().normalize() }
+            .filter { normFile.startsWith(it) }
+            .maxByOrNull { it.nameCount }
+
+        val relFromContentNorm = matchedContentRoot
+            ?.let { it.relativize(normFile).toString().replace('\\', '/') }
+
+        if (relFromContentNorm != null &&
+            (relFromContentNorm.startsWith("src/test/") || relFromContentNorm.contains("/src/test/"))
+        ) {
+            if (explicitlySelected) {
+                throw BusinessException("测试源码文件不支持导出到补丁包: ${fromFile.path}")
+            }
+            return null
+        }
+
+        // 1. Prefer IDEA's deepest configured Java source root for this file
+        val sourceRootVf = vf?.let { fileIndex.getSourceRootForFile(it) }
+            ?: rootManager.getSourceRoots(false)
+                .filter { normFile.startsWith(Path.of(it.path).toAbsolutePath().normalize()) }
+                .maxByOrNull { Path.of(it.path).toAbsolutePath().normalize().nameCount }
+
+        if (sourceRootVf != null && vf != null) {
+            val relToSrcRoot = VfsUtilCore.getRelativePath(vf, sourceRootVf, '/')
+            if (!relToSrcRoot.isNullOrBlank()) {
+                val srcRootNorm = sourceRootVf.path.replace('\\', '/').trimEnd('/')
+                val srcRootRel = matchedContentRoot?.let { cr ->
+                    val srcPath = Path.of(sourceRootVf.path).toAbsolutePath().normalize()
+                    if (srcPath.startsWith(cr)) cr.relativize(srcPath).toString().replace('\\', '/') else srcRootNorm
+                } ?: srcRootNorm
+
+                return parseTierAndPackageFromRelative(srcRootRel, relToSrcRoot)
+            }
+        }
+
+        // 2. Fallback: parse relative to the enclosing IDEA module content root (immune to `/src/` above workspace!)
+        if (relFromContentNorm != null) {
+            extractAfterSrcSegment(relFromContentNorm)?.let { afterSrc ->
+                return parseTierAndPackageFromRelative("", afterSrc)
+            }
+        }
+
+        throw BusinessException("无法识别 Java 文件在模块 [${module.name}] 中的源码根路径，请检查模块 Sources 配置: ${fromFile.path}")
+    }
+
+    private fun parseTierAndPackageFromRelative(sourceRootHint: String, relativeUnderRoot: String): ResolvedJavaSource {
+        var rel = relativeUnderRoot.trimStart('/')
+        val hintSegments = sourceRootHint.split('/').filter { it.isNotEmpty() }
+        var tier: String? = when {
+            hintSegments.lastOrNull() == "client" -> "client"
+            hintSegments.lastOrNull() == "public" -> "public"
+            hintSegments.lastOrNull() == "private" -> "private"
+            else -> null
+        }
+
+        when {
+            rel.startsWith("client/") -> {
+                tier = "client"
+                rel = rel.removePrefix("client/")
+            }
+            rel.startsWith("public/") -> {
+                tier = "public"
+                rel = rel.removePrefix("public/")
+            }
+            rel.startsWith("private/") -> {
+                tier = "private"
+                rel = rel.removePrefix("private/")
+            }
+            rel.startsWith("main/java/") -> {
+                rel = rel.removePrefix("main/java/")
+            }
+        }
+        val nativeRel = File.separator + rel.replace('/', File.separatorChar)
+        return ResolvedJavaSource(tier = tier, packageRelativeJava = nativeRel)
+    }
+
+    private fun extractAfterSrcSegment(moduleRelativeSlashPath: String): String? {
+        val normalized = moduleRelativeSlashPath.trimStart('/')
+        if (normalized.startsWith("src/")) {
+            return normalized.removePrefix("src/")
+        }
+        val markerIdx = normalized.indexOf("/src/")
+        if (markerIdx >= 0) {
+            return normalized.substring(markerIdx + "/src/".length)
+        }
+        return null
+    }
+
+    /**
+     * 导出java文件，返回用于记录 packmetadata.xml 的相对类名（如 `nc.vo.demo.DemoVO.java`），跳过测试类时返回 `null`。
      */
     @Throws(Exception::class)
     private fun exportJava(
-        moduleName: String, ncModuleName: String?, compilerOutputUrl: String,
-        fromFile: File
-    ): Boolean {
+        module: Module,
+        moduleName: String,
+        ncModuleName: String?,
+        compilerOutputUrl: String,
+        fromFile: File,
+        explicitlySelected: Boolean
+    ): String? {
+        val resolved = resolveJavaSourceLayout(module, fromFile, explicitlySelected) ?: return null
         var toPath: String? = null
         val patchPath = fromFile.path
-        if (javaSplit(patchPath, Matcher.quoteReplacement(PATH_SRC)).size != 2) {
-            //不在src下的不导出
-            return false
-        }
-        var className = javaSplit(patchPath, Matcher.quoteReplacement(PATH_SRC))[1].replace(TYPE_JAVA, TYPE_CLASS)
-        var javaName = javaSplit(patchPath, Matcher.quoteReplacement(PATH_SRC))[1]
+        val javaName = resolved.packageRelativeJava
+        val className = javaName.substring(0, javaName.length - TYPE_JAVA.length) + TYPE_CLASS
+
         if (ncModuleName != null && !StringUtil.isEmptyOrSpaces(ncModuleName)) {//nc模块
             val modulePath = exportPath + PATH_REPLACEMENT + PATH_MODULES + File.separator + ncModuleName +
                     File.separator
-            if (patchPath.contains(PATH_CLIENT)) {
-                className = className.replace(PATH_CLIENT, "")
-                javaName = javaName.replace(PATH_CLIENT, "")
-                toPath = if ((patchPath.contains(File.separator + "nccloud") || patchPath.contains(File.separator + "fbip")) &&
-                    (webServerName.contains("nccloud") || webServerName.contains("fbip"))
-                ) {
-                    exportPath + PATH_REPLACEMENT + PATH_HOTWEBS + webServerName + PATH_WEB_INF + PATH_CLASSES
-                } else {
-                    modulePath + PATH_CLIENT + PATH_CLASSES
+            when (resolved.tier) {
+                "client" -> {
+                    val isCloudWebClass = (javaName.contains(File.separator + "nccloud") ||
+                        javaName.contains(File.separator + "fbip")) &&
+                        (webServerName.contains("nccloud") || webServerName.contains("fbip"))
+                    toPath = if (isCloudWebClass) {
+                        exportPath + PATH_REPLACEMENT + PATH_HOTWEBS + webServerName + PATH_WEB_INF + PATH_CLASSES
+                    } else {
+                        modulePath + PATH_CLIENT + PATH_CLASSES
+                    }
                 }
-            } else if (patchPath.contains(PATH_PUBLIC)) {
-                className = className.replace(PATH_PUBLIC, "")
-                javaName = javaName.replace(PATH_PUBLIC, "")
-                toPath = modulePath + PATH_CLASSES
-                cloudFlag = false //这个参数决定了installpatcher文件中有没有copy标签。
-                // 经验证，只有client补丁的时候，没有copy标签。所以这里判断只要进来public和private，就认为不是云原声
-            } else if (patchPath.contains(PATH_PRIVATE)) {
-                className = className.replace(PATH_PRIVATE, "")
-                javaName = javaName.replace(PATH_PRIVATE, "")
-                toPath = modulePath + PATH_META_INF + PATH_CLASSES
-                cloudFlag = false //这个参数决定了installpatcher文件中有没有copy标签。
-                // 经验证，只有client补丁的时候，没有copy标签。所以这里判断只要进来public和private，就认为不是云原声
+                "public" -> {
+                    toPath = modulePath + PATH_CLASSES
+                    cloudFlag = false //这个参数决定了installpatcher文件中有没有copy标签。
+                    // 经验证，只有client补丁的时候，没有copy标签。所以这里判断只要进来public和private，就认为不是云原声
+                }
+                "private" -> {
+                    toPath = modulePath + PATH_META_INF + PATH_CLASSES
+                    cloudFlag = false //这个参数决定了installpatcher文件中有没有copy标签。
+                    // 经验证，只有client补丁的时候，没有copy标签。所以这里判断只要进来public和private，就认为不是云原声
+                }
             }
         } else if (webServerName.contains("ncchr")) {
             //hr补丁，支持云管家
-            val basePath = File.separator + "main" + File.separator + "java"
-            className = className.replace(basePath, "")
-            javaName = javaName.replace(basePath, "")
             toPath = exportPath + PATH_REPLACEMENT + PATH_HOTWEBS + webServerName + PATH_WEB_INF + PATH_CLASSES
         } else { //普通web项目
-            val basePath = File.separator + "main" + File.separator + "java"
-            className = className.replace(basePath, "")
-            javaName = javaName.replace(basePath, "")
             toPath = exportPath + webServerName + PATH_WEB_INF + PATH_CLASSES
         }
         if (toPath == null) {
@@ -543,7 +647,7 @@ class ExportPatcherUtil @Throws(BusinessException::class) constructor(
         if (srcFlag) {
             outPatcher(moduleName, fromFile.path, toPath + javaName)
         }
-        return true
+        return javaName.substring(1).replace(File.separator, ".")
     }
 
     /**

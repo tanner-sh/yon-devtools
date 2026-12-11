@@ -66,28 +66,35 @@ class OracleEngine : IEngine {
                 pattern.matcher(columnInfo.columnName.lowercase(Locale.getDefault())).matches()
             }
         }
-        // 先从元数据中获取字段备注信息
-        val mdComments = getColumnCommentsFromMD(connection, tableName, indicator)
-        if (mdComments.isNotEmpty()) {
-            for (rowMap in mdComments) {
-                val name = rowMap["NAME"] as String?
-                val displayname = rowMap["DISPLAYNAME"] as String?
-                columnInfoList
-                    .filter { columnInfo -> columnInfo.columnName.equals(name, ignoreCase = true) }
-                    .forEach { columnInfo -> columnInfo.setComment(displayname) }
+        // 先从 USER_COL_COMMENTS 获取数据库列注释打底，再用 MD_COLUMN 中非空的元数据备注逐列覆盖
+        val dbCommentMap = HashMap<String, String>()
+        val commentSql = "SELECT COLUMN_NAME, COMMENTS FROM USER_COL_COMMENTS WHERE TABLE_NAME = ?"
+        val commentRows = DbUtil.executeQuery(
+            connection, commentSql, listOf<Any>(tableName), indicator
+        )
+        for (rowMap in commentRows) {
+            val columnName = (rowMap["COLUMN_NAME"] as String?)?.trim()
+            val comments = rowMap["COMMENTS"] as String?
+            if (!columnName.isNullOrEmpty() && !comments.isNullOrEmpty()) {
+                dbCommentMap[columnName.uppercase(Locale.getDefault())] = comments
             }
-        } else {
-            val commentSql = StringBuilder("SELECT COLUMN_NAME, COMMENTS FROM USER_COL_COMMENTS")
-            commentSql.append(" WHERE TABLE_NAME = ?")
-            val commentRows = DbUtil.executeQuery(
-                connection, commentSql.toString(), listOf<Any>(tableName), indicator
-            )
-            for (rowMap in commentRows) {
-                val columnName = rowMap["COLUMN_NAME"] as String?
-                val comments = rowMap["COMMENTS"] as String?
-                columnInfoList
-                    .filter { columnInfo -> columnInfo.columnName == columnName }
-                    .forEach { columnInfo -> columnInfo.setComment(comments) }
+        }
+
+        val mdCommentMap = HashMap<String, String>()
+        val mdComments = getColumnCommentsFromMD(connection, tableName, indicator)
+        for (rowMap in mdComments) {
+            val name = (rowMap["NAME"] as String?)?.trim()
+            val displayname = rowMap["DISPLAYNAME"] as String?
+            if (!name.isNullOrEmpty() && !displayname.isNullOrBlank()) {
+                mdCommentMap[name.uppercase(Locale.getDefault())] = displayname
+            }
+        }
+
+        for (columnInfo in columnInfoList) {
+            val colKey = columnInfo.columnName.uppercase(Locale.getDefault())
+            val resolvedComment = mdCommentMap[colKey] ?: dbCommentMap[colKey]
+            if (resolvedComment != null) {
+                columnInfo.setComment(resolvedComment)
             }
         }
         // 从元数据中获取枚举信息
