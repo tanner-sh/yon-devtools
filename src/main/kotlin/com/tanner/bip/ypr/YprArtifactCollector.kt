@@ -284,7 +284,7 @@ object YprArtifactCollector {
         discDirectory: Path,
         indicator: ProgressIndicator? = null
     ) {
-        val registryUrl = BipProjectSettings.getInstance(project).effectiveNpmRegistryUrl(project)
+        val registryUrl = BipFrontendDepsService.resolveNpmRegistryPlan(project).primaryRegistry
         for ((index, fe) in frontendProjects.withIndex()) {
             val fePkgCode = fe.moduleCode.ifBlank { fe.name }
             indicator?.text = "正在构建前端工程 (${index + 1}/${frontendProjects.size}): $fePkgCode…"

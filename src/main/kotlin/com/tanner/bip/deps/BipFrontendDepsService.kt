@@ -3,14 +3,22 @@ package com.tanner.bip.deps
 import com.intellij.execution.configurations.GeneralCommandLine
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.util.SystemInfo
+import com.intellij.openapi.vfs.LocalFileSystem
 import com.intellij.util.EnvironmentUtil
 import com.tanner.base.BusinessException
+import com.tanner.bip.client.BipHttpClient
 import com.tanner.bip.config.BipProjectSettings
+import com.tanner.ui.UapNotifications
 import java.io.File
+import java.net.URI
+import java.net.http.HttpClient
+import java.net.http.HttpRequest
+import java.net.http.HttpResponse
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.Paths
+import java.time.Duration
 import java.util.concurrent.TimeUnit
 import kotlin.io.path.exists
 import kotlin.io.path.isDirectory
@@ -19,12 +27,108 @@ import kotlin.io.path.isRegularFile
 object BipFrontendDepsService {
 
     const val NPMRC_FILE_NAME: String = ".npmrc"
+    private const val YONYOU_NPM_PROBE_PACKAGE: String = "ynpm-tool"
+    private const val PROBE_CACHE_TTL_MS: Long = 5 * 60 * 1000L
+
+    enum class RegistrySourceReason {
+        EXPLICIT_CONFIG,
+        PUBLIC_CLOUD_DEFAULT,
+        PUBLIC_YONYOU_REACHABLE,
+        PRIVATE_INTRANET_FALLBACK
+    }
+
+    data class ResolvedNpmRegistryPlan(
+        val primaryRegistry: String,
+        val fallbackRegistry: String? = null,
+        val sourceReason: RegistrySourceReason
+    )
 
     @Volatile
     private var cachedShellProbedNodeBin: Path? = null
 
     @Volatile
     private var shellProbeAttempted: Boolean = false
+
+    @Volatile
+    private var cachedPublicNpmProbe: Pair<Long, Boolean>? = null
+
+    @JvmStatic
+    @JvmOverloads
+    fun resolveNpmRegistryPlan(
+        project: Project,
+        publicRegistryReachabilityProbe: (String) -> Boolean = ::isYonyouPublicNpmReachable
+    ): ResolvedNpmRegistryPlan {
+        val settings = BipProjectSettings.getInstance(project)
+        val explicit = settings.state.npmRegistryUrl.trim()
+        val wbOrigin = settings.effectiveWorkbenchOrigin(project)
+        return computeNpmRegistryPlan(explicit, wbOrigin, publicRegistryReachabilityProbe)
+    }
+
+    @JvmStatic
+    fun computeNpmRegistryPlan(
+        explicitRegistry: String?,
+        workbenchOrigin: String?,
+        publicRegistryReachabilityProbe: (String) -> Boolean
+    ): ResolvedNpmRegistryPlan {
+        val cleanExplicit = explicitRegistry?.trim().orEmpty()
+        if (cleanExplicit.isNotEmpty()) {
+            return ResolvedNpmRegistryPlan(
+                primaryRegistry = cleanExplicit,
+                fallbackRegistry = null,
+                sourceReason = RegistrySourceReason.EXPLICIT_CONFIG
+            )
+        }
+        val cleanWb = com.tanner.bip.client.BipEndpointResolver.normalizeOrigin(workbenchOrigin.orEmpty())
+        val publicDefault = BipProjectSettings.DEFAULT_NPM_REGISTRY_URL
+        if (cleanWb.isEmpty() || BipProjectSettings.isPublicCloudOrigin(cleanWb)) {
+            return ResolvedNpmRegistryPlan(
+                primaryRegistry = publicDefault,
+                fallbackRegistry = null,
+                sourceReason = RegistrySourceReason.PUBLIC_CLOUD_DEFAULT
+            )
+        }
+        val privateRegistry = "$cleanWb/artifactory/api/npm/ynpm-all/"
+        return if (publicRegistryReachabilityProbe(publicDefault)) {
+            ResolvedNpmRegistryPlan(
+                primaryRegistry = publicDefault,
+                fallbackRegistry = privateRegistry,
+                sourceReason = RegistrySourceReason.PUBLIC_YONYOU_REACHABLE
+            )
+        } else {
+            ResolvedNpmRegistryPlan(
+                primaryRegistry = privateRegistry,
+                fallbackRegistry = null,
+                sourceReason = RegistrySourceReason.PRIVATE_INTRANET_FALLBACK
+            )
+        }
+    }
+
+    @JvmStatic
+    fun isYonyouPublicNpmReachable(registryUrl: String = BipProjectSettings.DEFAULT_NPM_REGISTRY_URL): Boolean {
+        val now = System.currentTimeMillis()
+        val cached = cachedPublicNpmProbe
+        if (cached != null && now - cached.first < PROBE_CACHE_TTL_MS) {
+            return cached.second
+        }
+        val probeUrl = registryUrl.trim().trimEnd('/') + "/$YONYOU_NPM_PROBE_PACKAGE"
+        val reachable = try {
+            val client = HttpClient.newBuilder()
+                .sslContext(BipHttpClient.resolvePlatformSslContext())
+                .connectTimeout(Duration.ofMillis(2200))
+                .followRedirects(HttpClient.Redirect.NORMAL)
+                .build()
+            val headReq = HttpRequest.newBuilder(URI.create(probeUrl))
+                .timeout(Duration.ofMillis(2500))
+                .method("HEAD", HttpRequest.BodyPublishers.noBody())
+                .build()
+            val resp = client.send(headReq, HttpResponse.BodyHandlers.discarding())
+            resp.statusCode() in 200..399
+        } catch (_: Exception) {
+            false
+        }
+        cachedPublicNpmProbe = now to reachable
+        return reachable
+    }
 
     @JvmStatic
     fun upsertProjectNpmrc(feDir: Path, registryUrl: String): Path {
@@ -38,6 +142,9 @@ object BipFrontendDepsService {
         val updated = mergeRegistryLine(existing, normalizedRegistry)
         Files.createDirectories(feDir)
         Files.writeString(npmrcPath, updated, StandardCharsets.UTF_8)
+        runCatching {
+            LocalFileSystem.getInstance().refreshAndFindFileByNioFile(npmrcPath)?.refresh(false, false)
+        }
         return npmrcPath
     }
 
@@ -80,7 +187,7 @@ object BipFrontendDepsService {
     ): GeneralCommandLine {
         val configuredDir = project?.let { BipProjectSettings.getInstance(it).state.nodeBinDirectoryPath }
         val npmExe = resolveNpmExecutable(configuredDir)
-        val args = listOf("install", "--legacy-peer-deps")
+        val args = listOf("install", "--strict-ssl=false", "--legacy-peer-deps")
         return createIsolatedNodeCommandLine(npmExe, feProject.directory, args, configuredDir)
     }
 
@@ -328,20 +435,43 @@ object BipFrontendDepsService {
     }
 
     @JvmStatic
+    @JvmOverloads
     @Throws(BusinessException::class)
     fun installFrontendProjectInConsole(
         project: Project,
         feProject: BipFrontendProjectScanner.FeProjectInfo,
+        registryPlan: ResolvedNpmRegistryPlan? = null,
         onComplete: ((Int) -> Unit)? = null
     ) {
-        val registryUrl = BipProjectSettings.getInstance(project).effectiveNpmRegistryUrl(project)
-        upsertProjectNpmrc(feProject.directory, registryUrl)
+        val plan = registryPlan ?: resolveNpmRegistryPlan(project)
+        upsertProjectNpmrc(feProject.directory, plan.primaryRegistry)
         val cmd = buildNpmInstallCommandLine(feProject, project)
         BipProcessConsoleRunner.runInRunToolWindow(
             project = project,
             tabTitle = "YonBIP npm install (${feProject.name})",
-            commandLine = cmd,
-            onFinished = onComplete
-        )
+            commandLine = cmd
+        ) { exitCode ->
+            val fallback = plan.fallbackRegistry
+            if (exitCode != 0 && !fallback.isNullOrBlank() &&
+                fallback.trimEnd('/') != plan.primaryRegistry.trimEnd('/') &&
+                !project.isDisposed
+            ) {
+                UapNotifications.warn(
+                    project,
+                    "前端源安装未通过，自动切换备用源重试 (${feProject.name})",
+                    "主源 ${plan.primaryRegistry} 返回退出码 $exitCode，已将 .npmrc 切换至 $fallback 重试…"
+                )
+                upsertProjectNpmrc(feProject.directory, fallback)
+                val retryCmd = buildNpmInstallCommandLine(feProject, project)
+                BipProcessConsoleRunner.runInRunToolWindow(
+                    project = project,
+                    tabTitle = "YonBIP npm install [备用源重试] (${feProject.name})",
+                    commandLine = retryCmd,
+                    onFinished = onComplete
+                )
+            } else {
+                onComplete?.invoke(exitCode)
+            }
+        }
     }
 }

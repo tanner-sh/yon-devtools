@@ -54,16 +54,42 @@ class SyncBipBackendDepsAction : AbstractAnAction(), DumbAware {
             title = "正在清理失败缓存、绑定私服配置并触发后端 Maven 依赖同步…",
             backgroundWork = {
                 var strippedForeignRepo: String? = null
+                val adjustmentNotes = mutableListOf<String>()
                 val targetSettings: Path = when (choice) {
                     SettingsChoice.USE_ROOT_SETTINGS -> {
                         val sanitized = BipMavenSettingsService.prepareUsableRootSettingsXml(rootSettings, managedSettings)
                         strippedForeignRepo = sanitized.strippedForeignLocalRepo
+                        if (sanitized.injectedHttpUnblockMirror) {
+                            adjustmentNotes.add("注入 HTTP 私服放行规则 (<blocked>false</blocked>)")
+                        }
+                        if (sanitized.injectedYonyouPublicFallback) {
+                            adjustmentNotes.add("补充用友公网 Maven 兜底源")
+                        }
+                        if (sanitized.upgradedSchemaTo120) {
+                            adjustmentNotes.add("升级 XML Schema 至 1.2.0（消除编辑器 <blocked> 标红）")
+                        }
                         sanitized.effectiveSettingsPath
                     }
-                    SettingsChoice.KEEP_MANAGED_SETTINGS ->
-                        BipMavenSettingsService.ensureManagedSettingsXml(project, overwrite = false)
-                    SettingsChoice.REGENERATE_MANAGED_SETTINGS ->
+                    SettingsChoice.KEEP_MANAGED_SETTINGS -> {
+                        val existedBefore = managedSettings.isRegularFile()
+                        val hadLegacy100Before = existedBefore && runCatching {
+                            val txt = Files.readString(managedSettings, StandardCharsets.UTF_8)
+                            txt.contains("SETTINGS/1.0.0") && txt.contains("<blocked>")
+                        }.getOrDefault(false)
+                        val path = BipMavenSettingsService.ensureManagedSettingsXml(project, overwrite = false)
+                        if (!existedBefore && legacySettings.isRegularFile()) {
+                            adjustmentNotes.add("已从 .yoncode/settings.xml 迁移并升级至 Maven 1.2.0 Schema")
+                        } else if (hadLegacy100Before) {
+                            adjustmentNotes.add("已自动升级 settings.xml Schema 至 1.2.0（消除编辑器 <blocked> 标红）")
+                        }
+                        path
+                    }
+                    SettingsChoice.REGENERATE_MANAGED_SETTINGS -> {
+                        if (recommendedDomain.startsWith("http://", ignoreCase = true)) {
+                            adjustmentNotes.add("已按 Maven 1.2.0 Schema 写入 HTTP 私服放行规则与公网兜底源")
+                        }
                         BipMavenSettingsService.ensureManagedSettingsXml(project, overwrite = true)
+                    }
                     SettingsChoice.CANCEL -> return@run null
                 }
 
@@ -77,7 +103,7 @@ class SyncBipBackendDepsAction : AbstractAnAction(), DumbAware {
                     downloadSources = true,
                     rootPomPaths = rootPoms
                 )
-                SyncTaskSummary(targetSettings, outcome, strippedForeignRepo, purgedCount)
+                SyncTaskSummary(targetSettings, outcome, strippedForeignRepo, purgedCount, adjustmentNotes)
             },
             onSuccess = { summary ->
                 if (summary == null) return@run
@@ -126,10 +152,15 @@ class SyncBipBackendDepsAction : AbstractAnAction(), DumbAware {
                 }
 
                 val cacheNote = if (summary.purgedCacheFiles > 0) "（已清理 ${summary.purgedCacheFiles} 个旧失败缓存）" else ""
-                val actionNote = if (outcome.newlyRegisteredCount > 0) {
-                    "已自动导入 ${outcome.newlyRegisteredCount} 个后端 Maven 根工程 ($pomLabels)$cacheNote，请在底部「构建 (Build)」窗口查看同步进度。"
+                val adjustHint = if (summary.adjustmentNotes.isNotEmpty()) {
+                    "\n配置自动适配：${summary.adjustmentNotes.joinToString("；")}。"
                 } else {
-                    "已强制刷新 (-U) 后端 Maven 工程 ($pomLabels) 依赖与源码$cacheNote，请在底部「构建 (Build)」窗口查看同步进度。"
+                    ""
+                }
+                val actionNote = if (outcome.newlyRegisteredCount > 0) {
+                    "已自动导入 ${outcome.newlyRegisteredCount} 个后端 Maven 根工程 ($pomLabels)$cacheNote，请在底部「构建 (Build)」窗口查看同步进度。$adjustHint"
+                } else {
+                    "已强制刷新 (-U) 后端 Maven 工程 ($pomLabels) 依赖与源码$cacheNote，请在底部「构建 (Build)」窗口查看同步进度。$adjustHint"
                 }
 
                 UapNotifications.notifyFileExported(
@@ -146,7 +177,8 @@ class SyncBipBackendDepsAction : AbstractAnAction(), DumbAware {
         val settingsPath: Path,
         val outcome: BipIdeaMavenBridge.MavenSyncOutcome,
         val strippedForeignLocalRepo: String?,
-        val purgedCacheFiles: Int
+        val purgedCacheFiles: Int,
+        val adjustmentNotes: List<String> = emptyList()
     )
 
     private fun promptSettingsChoice(
@@ -161,8 +193,8 @@ class SyncBipBackendDepsAction : AbstractAnAction(), DumbAware {
             val idx = Messages.showDialog(
                 project,
                 "检测到工程根目录下已存在 settings.xml。\n" +
-                    "• 选择「使用根目录 settings.xml」将复用其中的私服配置（若含他人机器不可写的 localRepository 会自动脱敏克隆到 $relLabel）；\n" +
-                    "• 选择「生成 $relLabel」将使用当前推导的私服地址 ($recommendedDomain/artifactory/repository/) 重新生成。",
+                    "• 选择「使用根目录 settings.xml」将自动克隆到 $relLabel 并补齐 HTTP 私服放行规则、公网兜底源及 Maven 1.2.0 Schema（不改动原 git 文件）；\n" +
+                    "• 选择「生成 $relLabel」将使用当前推导的私服地址 ($recommendedDomain/artifactory/repository/) 全新生成。",
                 "同步旗舰版后端 Maven 依赖",
                 arrayOf("使用根目录 settings.xml", "生成 $relLabel ($recommendedDomain)", "取消"),
                 0,

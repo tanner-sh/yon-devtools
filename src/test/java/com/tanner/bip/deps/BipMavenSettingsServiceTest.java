@@ -23,6 +23,8 @@ public class BipMavenSettingsServiceTest {
                 null,
                 null
         );
+        Assert.assertTrue(xml.contains("http://maven.apache.org/SETTINGS/1.2.0"));
+        Assert.assertTrue(xml.contains("https://maven.apache.org/xsd/settings-1.2.0.xsd"));
         Assert.assertTrue(xml.contains("<url>http://192.0.2.10/artifactory/repository/</url>"));
         Assert.assertTrue(xml.contains("<url>https://repo.yyrd.com/artifactory/yonyou-public/</url>"));
         Assert.assertTrue(xml.contains("<url>http://192.0.2.10/artifactory/repository</url>"));
@@ -66,6 +68,15 @@ public class BipMavenSettingsServiceTest {
                 "https://repo.yyrd.com/artifactory/api/npm/ynpm-all/",
                 BipProjectSettings.deriveEffectiveNpmRegistryUrl("", "https://c2.yonyoucloud.com")
         );
+
+        // Explicit manual override to repo.yyrd.com on a private cloud project must NEVER be overwritten
+        Assert.assertEquals(
+                "https://repo.yyrd.com/artifactory/api/npm/ynpm-all/",
+                BipProjectSettings.deriveEffectiveNpmRegistryUrl(
+                        "https://repo.yyrd.com/artifactory/api/npm/ynpm-all/",
+                        "http://192.0.2.10"
+                )
+        );
     }
 
     @Test
@@ -73,7 +84,9 @@ public class BipMavenSettingsServiceTest {
         Path ws = tempFolder.newFolder("demo_bipv5").toPath();
         Path rootSettings = ws.resolve("settings.xml");
         String foreignXml = """
-                <settings>
+                <settings xmlns="http://maven.apache.org/SETTINGS/1.0.0"
+                          xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+                          xsi:schemaLocation="http://maven.apache.org/SETTINGS/1.0.0 http://maven.apache.org/xsd/settings-1.0.0.xsd">
                     <localRepository>Z:/nonexistent_colleague_drive/yonbuilderRepository</localRepository>
                     <profiles>
                         <profile>
@@ -96,9 +109,15 @@ public class BipMavenSettingsServiceTest {
 
         Assert.assertEquals(managedTarget, result.getEffectiveSettingsPath());
         Assert.assertEquals("Z:/nonexistent_colleague_drive/yonbuilderRepository", result.getStrippedForeignLocalRepo());
+        Assert.assertTrue(result.getInjectedHttpUnblockMirror());
+        Assert.assertTrue(result.getInjectedYonyouPublicFallback());
+        Assert.assertTrue(result.getUpgradedSchemaTo120());
         Assert.assertTrue(Files.isRegularFile(ws.resolve(".yon-devtools/.gitignore")));
         String clonedContent = Files.readString(managedTarget, StandardCharsets.UTF_8);
         Assert.assertFalse(clonedContent.contains("<localRepository>"));
+        Assert.assertFalse(clonedContent.contains("SETTINGS/1.0.0"));
+        Assert.assertTrue(clonedContent.contains("http://maven.apache.org/SETTINGS/1.2.0"));
+        Assert.assertTrue(clonedContent.contains("https://maven.apache.org/xsd/settings-1.2.0.xsd"));
         Assert.assertTrue(clonedContent.contains("http://192.0.2.10/artifactory/repository/"));
         Assert.assertTrue(clonedContent.contains("https://repo.yyrd.com/artifactory/yonyou-public/"));
         Assert.assertTrue(clonedContent.contains("<id>maven-default-http-blocker</id>"));

@@ -3,6 +3,7 @@ package com.tanner.bip.deps
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.util.SystemInfo
 import com.intellij.openapi.util.text.StringUtil
+import com.intellij.openapi.vfs.LocalFileSystem
 import com.tanner.base.YonDevToolsPaths
 import com.tanner.bip.config.BipCredentialStore
 import com.tanner.bip.config.BipProjectSettings
@@ -30,10 +31,15 @@ object BipMavenSettingsService {
     private const val YONYOU_PUBLIC_REPO_URL: String = "https://repo.yyrd.com/artifactory/yonyou-public/"
     private const val YONYOU_REMOTE_CACHE_ID: String = "maven-yonyou-remote-cache"
     private const val YONYOU_REMOTE_CACHE_URL: String = "https://repo.yyrd.com/artifactory/maven-yonyou-remote-cache/"
+    private val LEGACY_SETTINGS_NS_REGEX = Regex("http://maven\\.apache\\.org/SETTINGS/1\\.[01]\\.0")
+    private val LEGACY_SETTINGS_XSD_REGEX = Regex("https?://maven\\.apache\\.org/xsd/settings-1\\.[01]\\.0\\.xsd")
 
     data class SanitizedRootSettings(
         val effectiveSettingsPath: Path,
-        val strippedForeignLocalRepo: String?
+        val strippedForeignLocalRepo: String?,
+        val injectedHttpUnblockMirror: Boolean = false,
+        val injectedYonyouPublicFallback: Boolean = false,
+        val upgradedSchemaTo120: Boolean = false
     )
 
     @JvmStatic
@@ -197,8 +203,9 @@ object BipMavenSettingsService {
         val invalidLocalRepo = declaredRepo != null && !isLocalRepositoryPathUsable(declaredRepo)
         val needsHttpUnblock = requiresHttpBlockerOverride(rawXml)
         val needsYonyouPublicFallback = requiresYonyouPublicFallback(rawXml)
+        val needsExistingSchemaFix = requiresSchema120Upgrade(rawXml)
 
-        if (!invalidLocalRepo && !needsHttpUnblock && !needsYonyouPublicFallback) {
+        if (!invalidLocalRepo && !needsHttpUnblock && !needsYonyouPublicFallback && !needsExistingSchemaFix) {
             return SanitizedRootSettings(rootSettings, null)
         }
 
@@ -209,10 +216,21 @@ object BipMavenSettingsService {
         if (needsHttpUnblock) {
             sanitizedXml = injectHttpBlockerMirrorOverride(sanitizedXml)
         }
+        if (requiresSchema120Upgrade(sanitizedXml)) {
+            sanitizedXml = upgradeSettingsSchemaTo120(sanitizedXml)
+        }
+        val upgradedSchema = sanitizedXml.contains("SETTINGS/1.2.0") && !rawXml.contains("SETTINGS/1.2.0")
         ensureWorkDirGitignoreIfInsideWorkDir(managedFallbackTarget)
         Files.createDirectories(managedFallbackTarget.parent)
         Files.writeString(managedFallbackTarget, sanitizedXml, StandardCharsets.UTF_8)
-        return SanitizedRootSettings(managedFallbackTarget, if (invalidLocalRepo) declaredRepo else null)
+        refreshSettingsInVfs(managedFallbackTarget)
+        return SanitizedRootSettings(
+            effectiveSettingsPath = managedFallbackTarget,
+            strippedForeignLocalRepo = if (invalidLocalRepo) declaredRepo else null,
+            injectedHttpUnblockMirror = needsHttpUnblock,
+            injectedYonyouPublicFallback = needsYonyouPublicFallback,
+            upgradedSchemaTo120 = upgradedSchema
+        )
     }
 
     private fun ensureWorkDirGitignoreIfInsideWorkDir(targetFile: Path) {
@@ -299,6 +317,7 @@ object BipMavenSettingsService {
             return xmlContent
         }
         val mirrorEntry = """
+        <!-- Maven 3.8.1+ (SETTINGS 1.2.0): 允许访问私有云 HTTP 私服，避免 maven-default-http-blocker 拦截 -->
         <mirror>
             <id>$HTTP_BLOCKER_MIRROR_ID</id>
             <mirrorOf>external:dont-block-http</mirrorOf>
@@ -308,7 +327,7 @@ object BipMavenSettingsService {
         </mirror>
         """.trimIndent().prependIndent("        ")
 
-        return if (xmlContent.contains("</mirrors>")) {
+        val withMirror = if (xmlContent.contains("</mirrors>")) {
             xmlContent.replaceFirst("</mirrors>", "$mirrorEntry\n    </mirrors>")
         } else if (xmlContent.contains("</settings>")) {
             val block = "    <mirrors>\n$mirrorEntry\n    </mirrors>\n</settings>"
@@ -316,11 +335,27 @@ object BipMavenSettingsService {
         } else {
             xmlContent
         }
+        return upgradeSettingsSchemaTo120(withMirror)
     }
 
-    private fun upgradeExistingSettingsInPlace(settingsFile: Path) {
-        if (!settingsFile.isRegularFile()) return
-        val raw = runCatching { Files.readString(settingsFile, StandardCharsets.UTF_8) }.getOrNull() ?: return
+    internal fun requiresSchema120Upgrade(xmlContent: String): Boolean {
+        return xmlContent.contains("<blocked>") &&
+            (LEGACY_SETTINGS_NS_REGEX.containsMatchIn(xmlContent) ||
+                LEGACY_SETTINGS_XSD_REGEX.containsMatchIn(xmlContent))
+    }
+
+    internal fun upgradeSettingsSchemaTo120(xmlContent: String): String {
+        if (!xmlContent.contains("<blocked>")) {
+            return xmlContent
+        }
+        return xmlContent
+            .replace(LEGACY_SETTINGS_NS_REGEX, "http://maven.apache.org/SETTINGS/1.2.0")
+            .replace(LEGACY_SETTINGS_XSD_REGEX, "https://maven.apache.org/xsd/settings-1.2.0.xsd")
+    }
+
+    internal fun upgradeExistingSettingsInPlace(settingsFile: Path): Boolean {
+        if (!settingsFile.isRegularFile()) return false
+        val raw = runCatching { Files.readString(settingsFile, StandardCharsets.UTF_8) }.getOrNull() ?: return false
         var updated = raw
         if (requiresYonyouPublicFallback(updated)) {
             updated = injectYonyouPublicFallbackRepos(updated)
@@ -328,8 +363,20 @@ object BipMavenSettingsService {
         if (requiresHttpBlockerOverride(updated)) {
             updated = injectHttpBlockerMirrorOverride(updated)
         }
+        if (requiresSchema120Upgrade(updated)) {
+            updated = upgradeSettingsSchemaTo120(updated)
+        }
         if (updated != raw) {
             Files.writeString(settingsFile, updated, StandardCharsets.UTF_8)
+            refreshSettingsInVfs(settingsFile)
+            return true
+        }
+        return false
+    }
+
+    private fun refreshSettingsInVfs(file: Path) {
+        runCatching {
+            LocalFileSystem.getInstance().refreshAndFindFileByNioFile(file)?.refresh(false, false)
         }
     }
 
@@ -404,6 +451,7 @@ object BipMavenSettingsService {
                 password = creds?.second
             )
             Files.writeString(targetPath, xml, StandardCharsets.UTF_8)
+            refreshSettingsInVfs(targetPath)
         } else {
             upgradeExistingSettingsInPlace(targetPath)
         }
@@ -431,9 +479,9 @@ object BipMavenSettingsService {
         }
 
         return buildString {
-            appendLine("""<settings xmlns="http://maven.apache.org/SETTINGS/1.0.0"""")
+            appendLine("""<settings xmlns="http://maven.apache.org/SETTINGS/1.2.0"""")
             appendLine("""          xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"""")
-            appendLine("""          xsi:schemaLocation="http://maven.apache.org/SETTINGS/1.0.0 http://maven.apache.org/xsd/settings-1.0.0.xsd">""")
+            appendLine("""          xsi:schemaLocation="http://maven.apache.org/SETTINGS/1.2.0 https://maven.apache.org/xsd/settings-1.2.0.xsd">""")
             appendLine("    <profiles>")
             appendLine("        <profile>")
             appendLine("            <id>jfrog</id>")
@@ -526,6 +574,7 @@ object BipMavenSettingsService {
             appendLine("    </servers>")
             if (normalizedDomain.startsWith("http://", ignoreCase = true)) {
                 appendLine("    <mirrors>")
+                appendLine("        <!-- Maven 3.8.1+ (SETTINGS 1.2.0): 允许访问私有云 HTTP 私服，避免 maven-default-http-blocker 拦截 -->")
                 appendLine("        <mirror>")
                 appendLine("            <id>$HTTP_BLOCKER_MIRROR_ID</id>")
                 appendLine("            <mirrorOf>external:dont-block-http</mirrorOf>")

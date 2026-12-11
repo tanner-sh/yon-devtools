@@ -28,17 +28,27 @@ class InstallBipFrontendDepsAction : AbstractAnAction(), DumbAware {
 
         UapBackgroundTasks.run(
             project = project,
-            title = "正在扫描工作区前端工程…",
+            title = "正在扫描工作区前端工程并探测可用 npm 源…",
             backgroundWork = {
-                BipFrontendProjectScanner.scanWorkspace(workspaceRoot)
+                val feProjects = BipFrontendProjectScanner.scanWorkspace(workspaceRoot)
+                val registryPlan = if (feProjects.isNotEmpty()) {
+                    BipFrontendDepsService.resolveNpmRegistryPlan(project)
+                } else {
+                    null
+                }
+                feProjects to registryPlan
             },
-            onSuccess = { feProjects ->
+            onSuccess = { (feProjects, registryPlan) ->
                 if (feProjects.isEmpty()) {
                     UapNotifications.warn(project, "未发现前端工程", "当前工作区下未扫描到包含 package.json 的前端工程")
                     return@run
                 }
+                val plan = registryPlan ?: BipFrontendDepsService.ResolvedNpmRegistryPlan(
+                    primaryRegistry = com.tanner.bip.config.BipProjectSettings.DEFAULT_NPM_REGISTRY_URL,
+                    sourceReason = BipFrontendDepsService.RegistrySourceReason.PUBLIC_CLOUD_DEFAULT
+                )
                 if (feProjects.size == 1) {
-                    launchInstallQueue(project, feProjects)
+                    notifyRegistrySelectionAndLaunch(project, feProjects, plan)
                     return@run
                 }
                 val choices = buildList {
@@ -50,8 +60,8 @@ class InstallBipFrontendDepsAction : AbstractAnAction(), DumbAware {
                     .setTitle("选择要安装依赖的 YonBIP 前端工程")
                     .setItemChosenCallback { chosen ->
                         when (chosen) {
-                            is InstallChoice.All -> launchInstallQueue(project, chosen.all)
-                            is InstallChoice.Single -> launchInstallQueue(project, listOf(chosen.info))
+                            is InstallChoice.All -> notifyRegistrySelectionAndLaunch(project, chosen.all, plan)
+                            is InstallChoice.Single -> notifyRegistrySelectionAndLaunch(project, listOf(chosen.info), plan)
                         }
                     }
                     .createPopup()
@@ -60,9 +70,35 @@ class InstallBipFrontendDepsAction : AbstractAnAction(), DumbAware {
         )
     }
 
+    private fun notifyRegistrySelectionAndLaunch(
+        project: Project,
+        selectedProjects: List<BipFrontendProjectScanner.FeProjectInfo>,
+        plan: BipFrontendDepsService.ResolvedNpmRegistryPlan
+    ) {
+        when (plan.sourceReason) {
+            BipFrontendDepsService.RegistrySourceReason.PUBLIC_YONYOU_REACHABLE -> {
+                UapNotifications.info(
+                    project,
+                    "已自动选用用友官方全量前端源",
+                    "对齐官方 YonCode 探测到公网 repo.yyrd.com 可达，已将 .npmrc 指向 ${plan.primaryRegistry}（避免私有云离线镜像缺包 404）。"
+                )
+            }
+            BipFrontendDepsService.RegistrySourceReason.PRIVATE_INTRANET_FALLBACK -> {
+                UapNotifications.info(
+                    project,
+                    "已切换至内网私有云前端源",
+                    "未连通公网 repo.yyrd.com，已自动使用私有云镜像源：${plan.primaryRegistry}"
+                )
+            }
+            else -> Unit
+        }
+        launchInstallQueue(project, selectedProjects, plan)
+    }
+
     private fun launchInstallQueue(
         project: Project,
         queue: List<BipFrontendProjectScanner.FeProjectInfo>,
+        plan: BipFrontendDepsService.ResolvedNpmRegistryPlan,
         index: Int = 0
     ) {
         if (index >= queue.size || project.isDisposed) {
@@ -70,10 +106,10 @@ class InstallBipFrontendDepsAction : AbstractAnAction(), DumbAware {
         }
         val current = queue[index]
         try {
-            BipFrontendDepsService.installFrontendProjectInConsole(project, current) { exitCode ->
+            BipFrontendDepsService.installFrontendProjectInConsole(project, current, plan) { exitCode ->
                 if (exitCode == 0) {
                     if (index + 1 < queue.size) {
-                        launchInstallQueue(project, queue, index + 1)
+                        launchInstallQueue(project, queue, plan, index + 1)
                     } else {
                         UapNotifications.info(
                             project,

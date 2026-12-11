@@ -82,7 +82,7 @@ class BipConfigPanel(private val project: Project) : Disposable {
         emptyText.text = "选填，私服密码（加密存储）"
     }
     val npmRegistryField = JBTextField().apply {
-        emptyText.text = "选填，留空则私有云自动使用 <工作台>/artifactory/api/npm/ynpm-all/，公有云用 repo.yyrd.com"
+        emptyText.text = "选填，留空自动探测：公网可达优先用 repo.yyrd.com 全量源，纯内网离线自动回退私有云源"
     }
     val nodeDirBrowseField = UapUiComponents.createDirectoryBrowseField(
         project = project,

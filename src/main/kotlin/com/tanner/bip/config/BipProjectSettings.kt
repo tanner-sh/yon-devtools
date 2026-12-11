@@ -261,15 +261,10 @@ class BipProjectSettings : PersistentStateComponent<BipProjectSettings.State> {
         @JvmStatic
         fun deriveEffectiveNpmRegistryUrl(explicitRegistry: String?, workbenchOrigin: String?): String {
             val cleanExplicit = explicitRegistry?.trim().orEmpty()
-            val cleanWb = BipEndpointResolver.normalizeOrigin(workbenchOrigin.orEmpty())
             if (cleanExplicit.isNotEmpty()) {
-                if (cleanExplicit.trimEnd('/') == DEFAULT_NPM_REGISTRY_URL.trimEnd('/') &&
-                    cleanWb.isNotEmpty() && !isPublicCloudOrigin(cleanWb)
-                ) {
-                    return "$cleanWb/artifactory/api/npm/ynpm-all/"
-                }
                 return cleanExplicit
             }
+            val cleanWb = BipEndpointResolver.normalizeOrigin(workbenchOrigin.orEmpty())
             if (cleanWb.isNotEmpty() && !isPublicCloudOrigin(cleanWb)) {
                 return "$cleanWb/artifactory/api/npm/ynpm-all/"
             }

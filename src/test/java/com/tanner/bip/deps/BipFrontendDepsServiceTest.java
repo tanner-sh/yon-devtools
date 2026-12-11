@@ -166,4 +166,39 @@ public class BipFrontendDepsServiceTest {
                 .orElseThrow();
         Assert.assertEquals(BipFrontendProjectScanner.FeFramework.YNF, ynf.getFramework());
     }
+
+    @Test
+    public void computesNpmRegistryPlanPreferringReachablePublicYonyouRepoWithIntranetFallback() {
+        // 1. Private cloud workbench + repo.yyrd.com reachable -> primary repo.yyrd.com, fallback private cloud
+        BipFrontendDepsService.ResolvedNpmRegistryPlan hybridPlan = BipFrontendDepsService.computeNpmRegistryPlan(
+                "",
+                "http://192.0.2.10",
+                url -> true
+        );
+        Assert.assertEquals("https://repo.yyrd.com/artifactory/api/npm/ynpm-all/", hybridPlan.getPrimaryRegistry());
+        Assert.assertEquals("http://192.0.2.10/artifactory/api/npm/ynpm-all/", hybridPlan.getFallbackRegistry());
+        Assert.assertEquals(BipFrontendDepsService.RegistrySourceReason.PUBLIC_YONYOU_REACHABLE, hybridPlan.getSourceReason());
+
+        // 2. Private cloud workbench + offline intranet (repo.yyrd.com unreachable) -> private cloud mirror
+        BipFrontendDepsService.ResolvedNpmRegistryPlan offlinePlan = BipFrontendDepsService.computeNpmRegistryPlan(
+                "",
+                "http://192.0.2.10",
+                url -> false
+        );
+        Assert.assertEquals("http://192.0.2.10/artifactory/api/npm/ynpm-all/", offlinePlan.getPrimaryRegistry());
+        Assert.assertNull(offlinePlan.getFallbackRegistry());
+        Assert.assertEquals(BipFrontendDepsService.RegistrySourceReason.PRIVATE_INTRANET_FALLBACK, offlinePlan.getSourceReason());
+
+        // 3. Explicit manual registry always wins without probing
+        BipFrontendDepsService.ResolvedNpmRegistryPlan explicitPlan = BipFrontendDepsService.computeNpmRegistryPlan(
+                "https://custom-npm.example.com/repository/",
+                "http://192.0.2.10",
+                url -> {
+                    Assert.fail("Probe should not run when explicit npmRegistryUrl is configured");
+                    return false;
+                }
+        );
+        Assert.assertEquals("https://custom-npm.example.com/repository/", explicitPlan.getPrimaryRegistry());
+        Assert.assertEquals(BipFrontendDepsService.RegistrySourceReason.EXPLICIT_CONFIG, explicitPlan.getSourceReason());
+    }
 }
