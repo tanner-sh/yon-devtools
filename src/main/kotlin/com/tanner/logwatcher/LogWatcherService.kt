@@ -46,6 +46,7 @@ class LogWatcherService : Disposable {
     private val watchedFiles: MutableMap<Path, WatchedFileState> = ConcurrentHashMap()
     private val outputLock = Any()
     private val pendingOutput = ArrayDeque<String>()
+    private var pendingChars: Int = 0
     private var droppedLines: Long = 0
 
     private val scanner: ScheduledExecutorService =
@@ -286,12 +287,23 @@ class LogWatcherService : Disposable {
         if (message == null || disposed) {
             return
         }
+        val clipped = if (message.length > MAX_PENDING_CHARS) {
+            message.substring(0, MAX_PENDING_CHARS)
+        } else {
+            message
+        }
         synchronized(outputLock) {
-            if (pendingOutput.size >= MAX_PENDING_LINES) {
-                pendingOutput.pollFirst()
-                droppedLines++
+            while (pendingOutput.isNotEmpty() &&
+                (pendingOutput.size >= MAX_PENDING_LINES || pendingChars + clipped.length > MAX_PENDING_CHARS)
+            ) {
+                val evicted = pendingOutput.pollFirst()
+                if (evicted != null) {
+                    pendingChars = (pendingChars - evicted.length).coerceAtLeast(0)
+                    droppedLines++
+                }
             }
-            pendingOutput.addLast(message)
+            pendingOutput.addLast(clipped)
+            pendingChars += clipped.length
         }
     }
 
@@ -300,7 +312,7 @@ class LogWatcherService : Disposable {
         if (currentConsole == null || disposed || isPaused) {
             return
         }
-        val text = drainBufferedBatch(500)
+        val text = drainBufferedBatch(500, MAX_DRAIN_BATCH_CHARS)
         if (text.isEmpty()) {
             return
         }
@@ -312,7 +324,8 @@ class LogWatcherService : Disposable {
         }
     }
 
-    fun drainBufferedBatch(limit: Int): String {
+    @JvmOverloads
+    fun drainBufferedBatch(limit: Int, maxChars: Int = MAX_DRAIN_BATCH_CHARS): String {
         synchronized(outputLock) {
             if (pendingOutput.isEmpty() && droppedLines == 0L) {
                 return ""
@@ -324,7 +337,19 @@ class LogWatcherService : Disposable {
                     .append(" 行旧日志\n")
                 droppedLines = 0
             }
-            batch.append(drainMessages(pendingOutput, limit))
+            var count = 0
+            var drainedChars = 0
+            while (count < limit && pendingOutput.isNotEmpty()) {
+                val next = pendingOutput.peekFirst() ?: break
+                if (count > 0 && drainedChars + next.length > maxChars) {
+                    break
+                }
+                pendingOutput.pollFirst()
+                pendingChars = (pendingChars - next.length).coerceAtLeast(0)
+                batch.append(next).append('\n')
+                drainedChars += next.length
+                count++
+            }
             return batch.toString()
         }
     }
@@ -332,6 +357,12 @@ class LogWatcherService : Disposable {
     fun pendingLineCount(): Int {
         synchronized(outputLock) {
             return pendingOutput.size
+        }
+    }
+
+    fun pendingCharCount(): Int {
+        synchronized(outputLock) {
+            return pendingChars
         }
     }
 
@@ -360,6 +391,7 @@ class LogWatcherService : Disposable {
         scanner.shutdownNow()
         synchronized(outputLock) {
             pendingOutput.clear()
+            pendingChars = 0
             droppedLines = 0
         }
         consoleView = null
@@ -385,6 +417,8 @@ class LogWatcherService : Disposable {
     companion object {
         const val MAX_PENDING_LINES = 5000
         const val MAX_SINGLE_LINE_BYTES = 256 * 1024
+        const val MAX_PENDING_CHARS = 8 * 1024 * 1024
+        const val MAX_DRAIN_BATCH_CHARS = 512 * 1024
 
         @JvmField
         val NC_LOG_CHARSET: Charset = Charset.forName("GB2312")
@@ -399,12 +433,19 @@ class LogWatcherService : Disposable {
         val YMS_LOG_FILE_FILTER: Predicate<File> = Predicate { file -> file.name.endsWith(".log") }
 
         @JvmStatic
-        fun drainMessages(messages: Queue<String>, limit: Int): String {
+        @JvmOverloads
+        fun drainMessages(messages: Queue<String>, limit: Int, maxChars: Int = MAX_DRAIN_BATCH_CHARS): String {
             val batch = StringBuilder()
             var count = 0
+            var drainedChars = 0
             while (count < limit) {
+                val next = messages.peek() ?: break
+                if (count > 0 && drainedChars + next.length > maxChars) {
+                    break
+                }
                 val message = messages.poll() ?: break
                 batch.append(message).append('\n')
+                drainedChars += message.length
                 count++
             }
             return batch.toString()

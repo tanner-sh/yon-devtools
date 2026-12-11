@@ -19,28 +19,17 @@
 #事件类型
 - tableName: pub_eventtype
   sql: select * from pub_eventtype where sourceid in (select distinct mdid from sm_funcregister where funcode in (?))
-#单据vo交换，作为来源单据
+#单据vo交换（同时覆盖来源单据与目的单据，避免同节点自交换产生重复主键记录）
 - tableName: pub_vochange_b
-  sql: select * from pub_vochange_b where pk_vochange in ( select pk_vochange from pub_vochange where src_billtype in ( select pk_billtypecode from bd_billtype where  nodecode in (?)))
+  sql: select * from pub_vochange_b where pk_vochange in ( select pk_vochange from pub_vochange where (src_billtype in ( select pk_billtypecode from bd_billtype where  nodecode in (?)) or dest_billtype in ( select pk_billtypecode from bd_billtype where  nodecode in (?))))
 - tableName: pub_vochange_b_upgrade
-  sql: select * from pub_vochange_b_upgrade where pk_vochange in ( select pk_vochange from pub_vochange where src_billtype in ( select pk_billtypecode from bd_billtype where  nodecode in (?)))
+  sql: select * from pub_vochange_b_upgrade where pk_vochange in ( select pk_vochange from pub_vochange where (src_billtype in ( select pk_billtypecode from bd_billtype where  nodecode in (?)) or dest_billtype in ( select pk_billtypecode from bd_billtype where  nodecode in (?))))
 - tableName: pub_vochange_s
-  sql: select * from pub_vochange_s where pk_vochange in ( select pk_vochange from pub_vochange where src_billtype in ( select pk_billtypecode from bd_billtype where  nodecode in (?)))
+  sql: select * from pub_vochange_s where pk_vochange in ( select pk_vochange from pub_vochange where (src_billtype in ( select pk_billtypecode from bd_billtype where  nodecode in (?)) or dest_billtype in ( select pk_billtypecode from bd_billtype where  nodecode in (?))))
 - tableName: pub_vochange_s_upgrade
-  sql: select * from pub_vochange_s_upgrade where pk_vochange in ( select pk_vochange from pub_vochange where src_billtype in ( select pk_billtypecode from bd_billtype where  nodecode in (?)))
+  sql: select * from pub_vochange_s_upgrade where pk_vochange in ( select pk_vochange from pub_vochange where (src_billtype in ( select pk_billtypecode from bd_billtype where  nodecode in (?)) or dest_billtype in ( select pk_billtypecode from bd_billtype where  nodecode in (?))))
 - tableName: pub_vochange
-  sql: select * from pub_vochange where src_billtype in ( select pk_billtypecode from bd_billtype where  nodecode in (?))
-#单据vo交换，作为目的单据
-- tableName: pub_vochange_b
-  sql: select * from pub_vochange_b where pk_vochange in ( select pk_vochange from pub_vochange where dest_billtype in ( select pk_billtypecode from bd_billtype where  nodecode in (?)))
-- tableName: pub_vochange_b_upgrade
-  sql: select * from pub_vochange_b_upgrade where pk_vochange in ( select pk_vochange from pub_vochange where dest_billtype in ( select pk_billtypecode from bd_billtype where  nodecode in (?)))
-- tableName: pub_vochange_s
-  sql: select * from pub_vochange_s where pk_vochange in ( select pk_vochange from pub_vochange where dest_billtype in ( select pk_billtypecode from bd_billtype where  nodecode in (?)))
-- tableName: pub_vochange_s_upgrade
-  sql: select * from pub_vochange_s_upgrade where pk_vochange in ( select pk_vochange from pub_vochange where dest_billtype in ( select pk_billtypecode from bd_billtype where  nodecode in (?)))
-- tableName: pub_vochange
-  sql: select * from pub_vochange where dest_billtype in ( select pk_billtypecode from bd_billtype where  nodecode in (?))
+  sql: select * from pub_vochange where (src_billtype in ( select pk_billtypecode from bd_billtype where  nodecode in (?)) or dest_billtype in ( select pk_billtypecode from bd_billtype where  nodecode in (?)))
 #系统模版分配基准表
 - tableName: pub_systemplate_base
   sql: select * from pub_systemplate_base where funnode in (?)

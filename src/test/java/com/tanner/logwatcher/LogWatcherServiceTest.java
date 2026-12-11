@@ -210,4 +210,31 @@ public class LogWatcherServiceTest {
             watcher.dispose();
         }
     }
+
+    @Test
+    public void boundsTotalPendingAndDrainBatchCharacterMemoryWhenPausedWithLargeLines() {
+        LogWatcherService watcher = new LogWatcherService();
+        try {
+            watcher.setPaused(true);
+            String largeLine = "L".repeat(200 * 1024);
+            // Push 120 lines x 200 KiB (~24 MiB total, well under 5,000 line cap, exceeding 8 MiB char budget)
+            for (int i = 0; i < 120; i++) {
+                watcher.appendLog(i + ":" + largeLine);
+            }
+            org.junit.Assert.assertTrue(
+                    "Total queued characters must stay bounded by MAX_PENDING_CHARS",
+                    watcher.pendingCharCount() <= LogWatcherService.MAX_PENDING_CHARS
+            );
+            org.junit.Assert.assertTrue("Excess large lines must be evicted and counted", watcher.droppedLineCount() > 0);
+
+            watcher.setPaused(false);
+            String batch = watcher.drainBufferedBatch(500);
+            org.junit.Assert.assertTrue(
+                    "Single UI flush batch must stay bounded near MAX_DRAIN_BATCH_CHARS",
+                    batch.length() <= LogWatcherService.MAX_DRAIN_BATCH_CHARS + 1024
+            );
+        } finally {
+            watcher.dispose();
+        }
+    }
 }

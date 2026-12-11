@@ -60,17 +60,46 @@ import javax.swing.event.ListDataListener
 class PatcherDialog(private val event: AnActionEvent) : DialogWrapper(event.project) {
 
     companion object {
+        private val IGNORED_COMPILE_DIR_NAMES = setOf("target", "out", "build")
+
         @JvmStatic
-        fun collectJavaFilesToCompile(selectedFiles: Array<VirtualFile>): List<VirtualFile> {
+        @JvmOverloads
+        fun collectJavaFilesToCompile(
+            selectedFiles: Array<VirtualFile>,
+            project: Project? = null
+        ): List<VirtualFile> {
             val result = LinkedHashSet<VirtualFile>()
+            val fileIndex = project?.takeIf { !it.isDisposed }?.let {
+                com.intellij.openapi.roots.ProjectFileIndex.getInstance(it)
+            }
             for (root in selectedFiles) {
                 if (!root.isValid) continue
                 VfsUtilCore.visitChildrenRecursively(root, object : VirtualFileVisitor<Void>() {
                     override fun visitFile(file: VirtualFile): Boolean {
                         if (file.isDirectory) {
-                            return file.name !in YonDevToolsPaths.IGNORED_WORKSPACE_DIRS && file.name != "out"
+                            if (file.name in YonDevToolsPaths.IGNORED_WORKSPACE_DIRS ||
+                                file.name in IGNORED_COMPILE_DIR_NAMES
+                            ) {
+                                return false
+                            }
+                            if (fileIndex != null && fileIndex.isInTestSourceContent(file)) {
+                                return false
+                            }
+                            return true
                         }
-                        if (file.name.endsWith(".java") && file.path.replace('\\', '/').contains("/src/")) {
+                        if (!file.name.endsWith(".java")) {
+                            return true
+                        }
+                        val normPath = file.path.replace('\\', '/')
+                        val isTestFile = (fileIndex != null && fileIndex.isInTestSourceContent(file)) ||
+                            (project != null && !project.isDisposed && com.intellij.openapi.roots.TestSourcesFilter.isTestSources(file, project)) ||
+                            normPath.contains("/src/test/") || normPath.contains("/test/java/")
+                        if (isTestFile) {
+                            return true
+                        }
+                        val isProdSource = (fileIndex != null && fileIndex.isInSourceContent(file)) ||
+                            normPath.contains("/src/")
+                        if (isProdSource) {
                             result.add(file)
                         }
                         return true
@@ -385,7 +414,7 @@ class PatcherDialog(private val event: AnActionEvent) : DialogWrapper(event.proj
         }
 
         val shouldAutoCompile = autoCompileCheckBox.isSelected
-        val javaFilesToCompile = if (shouldAutoCompile) collectJavaFilesToCompile(selectedFiles) else emptyList()
+        val javaFilesToCompile = if (shouldAutoCompile) collectJavaFilesToCompile(selectedFiles, project) else emptyList()
 
         // Must close the modal DialogWrapper BEFORE invoking ProjectTaskManager.compile or Task.Backgroundable!
         // IntelliJ's JPS compiler and Task.Backgroundable.onSuccess schedule execution in ModalityState.NON_MODAL,

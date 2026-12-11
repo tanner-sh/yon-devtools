@@ -169,10 +169,11 @@ class ExportPatcherUtil @Throws(BusinessException::class) constructor(
                 ?: throw BusinessException("File is not in a module: " + file.path)
             val moduleName = selectedModule.name
             //判断如是选择了模块或者组件，则获取所有可导出的目录
-            val fileList = getAllFileList(path, moduleMap.getValue(moduleName))
+            val selectedMod = moduleMap.getValue(moduleName)
+            val fileList = getAllFileList(path, selectedMod)
             val fileUrlSet = modulePathMap.getOrPut(moduleName) { HashSet() }
             for (str in fileList) {
-                getFileUrl(str, fileUrlSet)
+                getFileUrl(str, fileUrlSet, selectedMod)
             }
         }
         //进度条设定
@@ -672,12 +673,10 @@ class ExportPatcherUtil @Throws(BusinessException::class) constructor(
         explicitlySelected: Boolean
     ): String? {
         val resolved = resolveJavaSourceLayout(module, fromFile, explicitlySelected) ?: return null
-        var toPath: String? = null
-        val patchPath = fromFile.path
         val javaName = resolved.packageRelativeJava
         val className = javaName.substring(0, javaName.length - TYPE_JAVA.length) + TYPE_CLASS
 
-        if (ncModuleName != null && !StringUtil.isEmptyOrSpaces(ncModuleName)) {//nc模块
+        val toPath: String = if (ncModuleName != null && !StringUtil.isEmptyOrSpaces(ncModuleName)) {//nc模块
             val modulePath = exportPath + PATH_REPLACEMENT + PATH_MODULES + File.separator + ncModuleName +
                     File.separator
             when (resolved.tier) {
@@ -685,31 +684,39 @@ class ExportPatcherUtil @Throws(BusinessException::class) constructor(
                     val isCloudWebClass = (javaName.contains(File.separator + "nccloud") ||
                         javaName.contains(File.separator + "fbip")) &&
                         (webServerName.contains("nccloud") || webServerName.contains("fbip"))
-                    toPath = if (isCloudWebClass) {
+                    if (isCloudWebClass) {
                         exportPath + PATH_REPLACEMENT + PATH_HOTWEBS + webServerName + PATH_WEB_INF + PATH_CLASSES
                     } else {
                         modulePath + PATH_CLIENT + PATH_CLASSES
                     }
                 }
                 "public" -> {
-                    toPath = modulePath + PATH_CLASSES
                     cloudFlag = false //这个参数决定了installpatcher文件中有没有copy标签。
                     // 经验证，只有client补丁的时候，没有copy标签。所以这里判断只要进来public和private，就认为不是云原声
+                    modulePath + PATH_CLASSES
                 }
                 "private" -> {
-                    toPath = modulePath + PATH_META_INF + PATH_CLASSES
                     cloudFlag = false //这个参数决定了installpatcher文件中有没有copy标签。
                     // 经验证，只有client补丁的时候，没有copy标签。所以这里判断只要进来public和private，就认为不是云原声
+                    modulePath + PATH_META_INF + PATH_CLASSES
+                }
+                else -> {
+                    val isCloudWebClass = (javaName.contains(File.separator + "nccloud") ||
+                        javaName.contains(File.separator + "fbip")) &&
+                        (webServerName.contains("nccloud") || webServerName.contains("fbip"))
+                    if (isCloudWebClass) {
+                        exportPath + PATH_REPLACEMENT + PATH_HOTWEBS + webServerName + PATH_WEB_INF + PATH_CLASSES
+                    } else {
+                        cloudFlag = false
+                        modulePath + PATH_CLASSES
+                    }
                 }
             }
         } else if (webServerName.contains("ncchr")) {
             //hr补丁，支持云管家
-            toPath = exportPath + PATH_REPLACEMENT + PATH_HOTWEBS + webServerName + PATH_WEB_INF + PATH_CLASSES
+            exportPath + PATH_REPLACEMENT + PATH_HOTWEBS + webServerName + PATH_WEB_INF + PATH_CLASSES
         } else { //普通web项目
-            toPath = exportPath + webServerName + PATH_WEB_INF + PATH_CLASSES
-        }
-        if (toPath == null) {
-            throw BusinessException("Unsupported source path: $patchPath")
+            exportPath + webServerName + PATH_WEB_INF + PATH_CLASSES
         }
         if (fromFile.lastModified() > File(compilerOutputUrl + className).lastModified()) {
             throw BusinessException(
@@ -731,29 +738,61 @@ class ExportPatcherUtil @Throws(BusinessException::class) constructor(
      * @param elementPath elementPath
      * @param fileUrlSet  fileUrlSet
      */
-    private fun getFileUrl(elementPath: String, fileUrlSet: MutableSet<String>) {
-        if (elementPath.contains(PATH_SRC) || elementPath.contains(PATH_META_INF) ||
-            elementPath.contains(PATH_METADATA) || elementPath.contains(PATH_RESOURCES) ||
-            (elementPath.contains(PATH_HOTWEBS) && elementPath.contains(PATH_OPENAPI))
-        ) {
-            val file = File(elementPath)
-            if (file.isDirectory) {
-                val childrenFile = file.listFiles()
-                if (childrenFile != null) {
-                    for (childFile in childrenFile) {
-                        getFileUrl(childFile.path, fileUrlSet)
-                    }
-                }
-            } else {
-                if ((elementPath.endsWith(TYPE_JAVA) && elementPath.contains(PATH_SRC)) ||
-                    elementPath.endsWith(TYPE_XML) || elementPath.endsWith(TYPE_UPM) ||
-                    elementPath.endsWith(TYPE_BMF) || elementPath.endsWith(TYPE_BPF) ||
-                    elementPath.endsWith(TYPE_PROPERTIES) || elementPath.endsWith(TYPE_REST) ||
-                    isOpenApiMarkdown(elementPath)
-                ) {
-                    fileUrlSet.add(elementPath)
+    private fun getFileUrl(elementPath: String, fileUrlSet: MutableSet<String>, module: Module) {
+        val file = File(elementPath)
+        if (!file.exists()) {
+            return
+        }
+        if (file.isDirectory) {
+            val dirName = file.name
+            if (dirName in YonDevToolsPaths.IGNORED_WORKSPACE_DIRS ||
+                dirName in IGNORED_BUILD_OUTPUT_DIR_NAMES ||
+                isCompilerOutputDirectory(module, file)
+            ) {
+                return
+            }
+            val childrenFile = file.listFiles()
+            if (childrenFile != null) {
+                for (childFile in childrenFile) {
+                    getFileUrl(childFile.path, fileUrlSet, module)
                 }
             }
+            return
+        }
+
+        val inStandardPatchTree = elementPath.contains(PATH_SRC) ||
+            elementPath.contains(PATH_META_INF) ||
+            elementPath.contains(PATH_METADATA) ||
+            elementPath.contains(PATH_RESOURCES) ||
+            (elementPath.contains(PATH_HOTWEBS) && elementPath.contains(PATH_OPENAPI))
+        val inIdeaSourceOrResourceRoot = isUnderModuleSourceOrResourceRoot(module, file)
+        if (!inStandardPatchTree && !inIdeaSourceOrResourceRoot) {
+            return
+        }
+
+        if ((elementPath.endsWith(TYPE_JAVA) && (elementPath.contains(PATH_SRC) || inIdeaSourceOrResourceRoot)) ||
+            elementPath.endsWith(TYPE_XML) || elementPath.endsWith(TYPE_UPM) ||
+            elementPath.endsWith(TYPE_BMF) || elementPath.endsWith(TYPE_BPF) ||
+            elementPath.endsWith(TYPE_PROPERTIES) || elementPath.endsWith(TYPE_REST) ||
+            isOpenApiMarkdown(elementPath)
+        ) {
+            fileUrlSet.add(elementPath)
+        }
+    }
+
+    private fun isCompilerOutputDirectory(module: Module, dir: File): Boolean {
+        val ext = CompilerModuleExtension.getInstance(module) ?: return false
+        val normDir = dir.toPath().toAbsolutePath().normalize()
+        val prodOut = ext.compilerOutputPath?.path?.let { Path.of(it).toAbsolutePath().normalize() }
+        val testOut = ext.compilerOutputPathForTests?.path?.let { Path.of(it).toAbsolutePath().normalize() }
+        return (prodOut != null && normDir == prodOut) || (testOut != null && normDir == testOut)
+    }
+
+    private fun isUnderModuleSourceOrResourceRoot(module: Module, file: File): Boolean {
+        val normFile = file.toPath().toAbsolutePath().normalize()
+        return com.intellij.openapi.roots.ModuleRootManager.getInstance(module).sourceRoots.any { root ->
+            val normRoot = Path.of(root.path).toAbsolutePath().normalize()
+            normFile.startsWith(normRoot)
         }
     }
 
@@ -842,10 +881,12 @@ class ExportPatcherUtil @Throws(BusinessException::class) constructor(
             return fileList
         }
         //如果什么都不是，则判断是不是模块下的文件或者目录
-        val moduleRoot = ModuleRootUtil.findPrimaryContentRoot(module)
-        if (moduleRoot != null && Path.of(path).toAbsolutePath().normalize()
-                .startsWith(Path.of(moduleRoot.path).toAbsolutePath().normalize())
-        ) {
+        val normSelected = Path.of(path).toAbsolutePath().normalize()
+        val inAnyContentRoot = com.intellij.openapi.roots.ModuleRootManager.getInstance(module).contentRoots.any { root ->
+            normSelected.startsWith(Path.of(root.path).toAbsolutePath().normalize())
+        }
+        val primaryRoot = ModuleRootUtil.findPrimaryContentRoot(module)
+        if (inAnyContentRoot || (primaryRoot != null && normSelected.startsWith(Path.of(primaryRoot.path).toAbsolutePath().normalize()))) {
             fileList.add(path)
         }
         return fileList
@@ -917,6 +958,7 @@ class ExportPatcherUtil @Throws(BusinessException::class) constructor(
         private const val TYPE_REST = ".rest"
         private const val TYPE_OPENAPI_MD = ".md"
         private val PATH_OPENAPI = File.separator + "openapi"
+        private val IGNORED_BUILD_OUTPUT_DIR_NAMES = setOf("target", "out", "build")
 
         private val FILE_NAME_PART_PATTERN = Regex("[\\p{L}\\p{N}._-]+")
 

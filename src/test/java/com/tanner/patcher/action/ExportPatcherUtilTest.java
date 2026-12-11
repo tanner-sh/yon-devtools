@@ -402,4 +402,121 @@ public class ExportPatcherUtilTest extends HeavyPlatformTestCase {
             FileUtil.delete(output.toFile());
         }
     }
+
+    public void testExportsClassicMavenModuleFromModuleRootAndExcludesTestJavaFromAutoCompile() throws Exception {
+        Path mavenModDir = Files.createTempDirectory("yon-patch-maven-root");
+        Path output = Files.createTempDirectory("yon-patch-maven-out");
+        try {
+            // Classic Maven layout: pom.xml at module root, no component.xml, META-INF/module.xml,
+            // src/main/java, src/main/resources, target/classes (compiled copy), and broken src/test/java
+            Files.writeString(mavenModDir.resolve("pom.xml"), "<project><artifactId>arap-ext</artifactId></project>", StandardCharsets.UTF_8);
+            Files.writeString(
+                    Files.createDirectories(mavenModDir.resolve("META-INF")).resolve("module.xml"),
+                    "<module name=\"arap\"/>",
+                    StandardCharsets.UTF_8
+            );
+            Path prodJava = mavenModDir.resolve("src/main/java/nc/vo/arap/MavenRootVO.java");
+            Files.createDirectories(prodJava.getParent());
+            Files.writeString(prodJava, "package nc.vo.arap; public class MavenRootVO {}", StandardCharsets.UTF_8);
+
+            Path brokenTestJava = mavenModDir.resolve("src/test/java/nc/vo/arap/BrokenTest.java");
+            Files.createDirectories(brokenTestJava.getParent());
+            Files.writeString(brokenTestJava, "THIS WILL NOT COMPILE", StandardCharsets.UTF_8);
+
+            Path prodUpm = mavenModDir.resolve("src/main/resources/META-INF/maven_root.upm");
+            Files.createDirectories(prodUpm.getParent());
+            Files.writeString(prodUpm, "<module/>", StandardCharsets.UTF_8);
+
+            // Simulate Maven target/classes containing compiled class AND copied resource .upm (must not collide!)
+            Path targetClasses = Files.createDirectories(mavenModDir.resolve("target/classes"));
+            Path compiledClass = targetClasses.resolve("nc/vo/arap/MavenRootVO.class");
+            Files.createDirectories(compiledClass.getParent());
+            Files.writeString(compiledClass, "bytecode", StandardCharsets.UTF_8);
+            Files.setLastModifiedTime(compiledClass, Files.getLastModifiedTime(prodJava));
+            Path copiedTargetUpm = targetClasses.resolve("META-INF/maven_root.upm");
+            Files.createDirectories(copiedTargetUpm.getParent());
+            Files.writeString(copiedTargetUpm, "<module/>", StandardCharsets.UTF_8);
+
+            Module mavenMod = createModule("classicMavenRootMod");
+            VirtualFile modRootVf = LocalFileSystem.getInstance().refreshAndFindFileByNioFile(mavenModDir);
+            VirtualFile targetClassesVf = LocalFileSystem.getInstance().refreshAndFindFileByNioFile(targetClasses);
+            assertNotNull(modRootVf);
+            assertNotNull(targetClassesVf);
+            modRootVf.refresh(false, true);
+
+            PsiTestUtil.addContentRoot(mavenMod, modRootVf);
+            PsiTestUtil.addSourceRoot(mavenMod, modRootVf.findFileByRelativePath("src/main/java"), false);
+            PsiTestUtil.addSourceRoot(mavenMod, modRootVf.findFileByRelativePath("src/test/java"), true);
+            PsiTestUtil.addSourceRoot(mavenMod, modRootVf.findFileByRelativePath("src/main/resources"),
+                    org.jetbrains.jps.model.java.JavaResourceRootType.RESOURCE);
+            PsiTestUtil.setCompilerOutputPath(mavenMod, targetClassesVf.getUrl(), false);
+
+            // 1. Auto-compile Java collector from module root includes ONLY production Java, skipping test Java & target/
+            java.util.List<VirtualFile> toCompile = PatcherDialog.collectJavaFilesToCompile(
+                    new VirtualFile[]{modRootVf}, getProject()
+            );
+            assertEquals(1, toCompile.size());
+            assertEquals("MavenRootVO.java", toCompile.get(0).getName());
+
+            // 2. Exporting directly with the Maven module root selected collects production class + resource cleanly!
+            ExportPatcherUtil rootExporter = new ExportPatcherUtil(
+                    getProject(),
+                    new VirtualFile[]{modRootVf},
+                    output.toString(),
+                    "mavenroot",
+                    true,
+                    "nccloud",
+                    false,
+                    "proj",
+                    false,
+                    false,
+                    false,
+                    "",
+                    "",
+                    "dev",
+                    "ncc2105"
+            );
+            rootExporter.exportPatcher(new EmptyProgressIndicator());
+            try (ZipFile zf = new ZipFile(rootExporter.getZipPath().toFile())) {
+                assertNotNull("Selecting Maven module root must export compiled Java class",
+                        zf.getEntry("replacement/modules/arap/classes/nc/vo/arap/MavenRootVO.class"));
+                assertNotNull("Selecting Maven module root must export resource .upm without target/ duplicate conflict",
+                        zf.getEntry("replacement/modules/arap/META-INF/maven_root.upm"));
+            }
+
+            // 3. Pure classic Maven Web module WITHOUT META-INF/module.xml also exports from module root!
+            Files.deleteIfExists(mavenModDir.resolve("META-INF/module.xml"));
+            Files.deleteIfExists(prodUpm);
+            Path mapperXml = mavenModDir.resolve("src/main/resources/mapper/arap/MavenMapper.xml");
+            Files.createDirectories(mapperXml.getParent());
+            Files.writeString(mapperXml, "<mapper namespace=\"nc.mapper.MavenMapper\"/>", StandardCharsets.UTF_8);
+            modRootVf.refresh(false, true);
+
+            ExportPatcherUtil pureMavenExporter = new ExportPatcherUtil(
+                    getProject(),
+                    new VirtualFile[]{modRootVf},
+                    output.toString(),
+                    "puremavenroot",
+                    false,
+                    "nccloud",
+                    true,
+                    "proj",
+                    false,
+                    false,
+                    false,
+                    "",
+                    "",
+                    "dev",
+                    "ncc2105"
+            );
+            pureMavenExporter.exportPatcher(new EmptyProgressIndicator());
+            try (ZipFile zf = new ZipFile(pureMavenExporter.getZipPath().toFile())) {
+                assertNotNull(zf.getEntry("nccloud/WEB-INF/classes/nc/vo/arap/MavenRootVO.class"));
+                assertNotNull(zf.getEntry("nccloud/WEB-INF/classes/mapper/arap/MavenMapper.xml"));
+            }
+        } finally {
+            FileUtil.delete(mavenModDir.toFile());
+            FileUtil.delete(output.toFile());
+        }
+    }
 }

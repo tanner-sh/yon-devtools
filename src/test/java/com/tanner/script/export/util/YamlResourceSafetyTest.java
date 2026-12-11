@@ -57,8 +57,8 @@ public class YamlResourceSafetyTest {
     public void heavyNodeCodeTemplatesUseAliasedDerivedTablesForMySqlAndCoverBothVoChangeDirections() {
         List<Map<String, String>> items = (List<Map<String, String>>) load("/config/heavyNodeCode.yaml");
         java.util.Set<String> seenExactPairs = new java.util.HashSet<>();
-        int vochangeSrcCount = 0;
-        int vochangeDestCount = 0;
+        java.util.Set<String> seenVoChangeTables = new java.util.HashSet<>();
+        int vochangeCombinedCount = 0;
         int billAndQueryTplCount = 0;
 
         for (Map<String, String> entry : items) {
@@ -70,8 +70,16 @@ public class YamlResourceSafetyTest {
                     seenExactPairs.add(table + "::" + sql));
 
             if (table.startsWith("pub_vochange")) {
-                if (sql.contains("src_billtype")) vochangeSrcCount++;
-                if (sql.contains("dest_billtype")) vochangeDestCount++;
+                assertTrue(
+                        "Each pub_vochange* table must appear only once so same-node src/dest rules never emit duplicate PKs: " + table,
+                        seenVoChangeTables.add(table)
+                );
+                assertTrue(
+                        "Combined pub_vochange* query must match both src_billtype and dest_billtype: " + sql,
+                        sql.contains("src_billtype") && sql.contains("dest_billtype")
+                );
+                org.junit.Assert.assertEquals(2, ScriptExportTool.countSqlPlaceholders(sql));
+                vochangeCombinedCount++;
             }
 
             if (table.startsWith("pub_billtemplet") || table.startsWith("pub_query_")) {
@@ -92,8 +100,7 @@ public class YamlResourceSafetyTest {
                 }
             }
         }
-        org.junit.Assert.assertEquals("5 pub_vochange* tables must be queried as src_billtype", 5, vochangeSrcCount);
-        org.junit.Assert.assertEquals("5 pub_vochange* tables must be queried as dest_billtype", 5, vochangeDestCount);
+        org.junit.Assert.assertEquals("All 5 pub_vochange* tables must use single combined src/dest query", 5, vochangeCombinedCount);
         org.junit.Assert.assertEquals(5, billAndQueryTplCount);
     }
 
