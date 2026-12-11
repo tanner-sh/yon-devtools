@@ -15,9 +15,11 @@ import java.util.Set;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipInputStream;
 
+import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
+import static org.junit.Assert.fail;
 
 public class YprArtifactCollectorAndCtlTest {
 
@@ -575,28 +577,92 @@ public class YprArtifactCollectorAndCtlTest {
                 Files.isRegularFile(stagedMismatched)
         );
 
-        // 4. Same-name archive rebuild failure/cancellation in staging output MUST NEVER corrupt existing archive in sourceDisc/output!
-        Path existingSourceArchive = Files.writeString(
-                Files.createDirectories(sourceDisc.resolve("output")).resolve("demo-26080101.tar.gz"),
-                "intact-previous-archive-bytes",
+        // 4. QP_PATCH baseline staging & same-name archive rebuild isolation:
+        //    a) Missing baseline product disc in sourceDisc/output MUST fail fast instead of letting iuap-ypr-ctl
+        //       silently skip baseline diffing (UpdateTypeEnums.ADD full package)!
+        try {
+            YprArtifactCollector.createIsolatedStagingDisc(ws, sourceDisc, cfg, "sk", "26080101");
+            fail("Expected BusinessException when QP_PATCH baseline serial 26080101 is absent from sourceDisc/output");
+        } catch (BusinessException expected) {
+            assertTrue(expected.getMessage().contains("26080101"));
+        }
+
+        //    b) Materialize a valid normalized Product baseline archive (including V6 dot-delimited naming) and verify
+        //       QP_PATCH unpacks it into stagingDisc/output/Product/<code_showVer_serial>/Application/... required by
+        //       CtlPatchHandler, keeps stagingDisc/output/ free of .tar.gz archives, and never hard-links sourceDisc/output!
+        YprProductYamlModel.YprProductConfig v6Cfg = YprProductYamlModel.createPresetDiscConfig("c-prod", "demo_v6");
+        v6Cfg.setCode("c-prod");
+        v6Cfg.setShowVersion("c.6.0.2605");
+        Path baselineBuildTree = Files.createDirectories(ws.resolve("tmp-baseline-tree"));
+        Files.writeString(
+                Files.createDirectories(baselineBuildTree.resolve("Product/c-prod/6.0.2605")).resolve("ypr.xml"),
+                "<ypr><code>c-prod</code><showVersion>c.6.0.2605</showVersion></ypr>",
                 StandardCharsets.UTF_8
         );
-        Path productStaging = YprArtifactCollector.createIsolatedStagingDisc(ws, sourceDisc, cfg, "sk");
-        assertFalse("PRODUCT_DISC staging output/ must start empty without hard-linked archives",
-                Files.exists(productStaging.resolve("output/demo-26080101.tar.gz")));
+        Files.writeString(
+                Files.createDirectories(baselineBuildTree.resolve("Application/i-fi-demo/1.0.0")).resolve("marker.txt"),
+                "baseline-v1-bytes",
+                StandardCharsets.UTF_8
+        );
+        Path existingSourceArchive = sourceDisc.resolve("output/Product/c-prod_c.6.0.2605.26080101.tar.gz");
+        YprDiscArchiveNormalizer.writeDirectoryToTarGz(
+                baselineBuildTree,
+                "c-prod_c.6.0.2605.26080101",
+                existingSourceArchive
+        );
+        byte[] originalArchiveBytes = Files.readAllBytes(existingSourceArchive);
 
-        Path patchStaging = YprArtifactCollector.createIsolatedStagingDisc(ws, sourceDisc, cfg, "sk", "26080101");
-        Path stagedBaselineCopy = patchStaging.resolve("output/demo-26080101.tar.gz");
-        assertTrue("QP_PATCH staging receives an independent copy of matching baseline archive",
-                Files.isRegularFile(stagedBaselineCopy));
-        // Simulate ypr-ctl opening output/demo-26080101.tar.gz with O_TRUNC and failing mid-stream
-        try (var truncatingOut = Files.newOutputStream(stagedBaselineCopy)) {
+        Path productStaging = YprArtifactCollector.createIsolatedStagingDisc(ws, sourceDisc, v6Cfg, "sk");
+        assertFalse("PRODUCT_DISC staging output/ must start completely empty",
+                Files.exists(productStaging.resolve("output/Product")));
+
+        Path patchStaging = YprArtifactCollector.createIsolatedStagingDisc(ws, sourceDisc, v6Cfg, "sk", "26080101");
+        Path expectedCtlExplodedApp = patchStaging.resolve("output/Product/c-prod_c.6.0.2605_26080101/Application/i-fi-demo/1.0.0/marker.txt");
+        assertTrue("QP_PATCH staging must unpack baseline into output/Product/<code_showVer_serial>/Application/<mod>/<ver> required by iuap-ypr-ctl",
+                Files.isRegularFile(expectedCtlExplodedApp));
+        assertEquals("baseline-v1-bytes", Files.readString(expectedCtlExplodedApp, StandardCharsets.UTF_8));
+        assertTrue("QP_PATCH staging output/ must not carry pre-existing .tar.gz archives into snapshotOutputArchives",
+                YprCtlMavenResolver.snapshotOutputArchives(patchStaging.resolve("output")).getFiles().isEmpty());
+
+        // Simulate same-name archive truncation inside staging output/ during a failed or cancelled rebuild
+        Path sameNameStagingTar = patchStaging.resolve("output/Product/c-prod_c.6.0.2605.26080101.tar.gz");
+        try (var truncatingOut = Files.newOutputStream(sameNameStagingTar)) {
             truncatingOut.write("corrupt-partial".getBytes(StandardCharsets.UTF_8));
         }
-        assertEquals(
-                "In-place truncation in staging output/ must never corrupt sourceDisc/output/ archive!",
-                "intact-previous-archive-bytes",
-                Files.readString(existingSourceArchive, StandardCharsets.UTF_8)
+        assertArrayEquals(
+                "In-place write/truncation in staging output/ must never corrupt sourceDisc/output/ archive!",
+                originalArchiveBytes,
+                Files.readAllBytes(existingSourceArchive)
+        );
+
+        // 5. Stopped or detached YPR console builds MUST NEVER pass verifyBuildOutcome even if exitCode == 0 and a partial .tar.gz exists!
+        YprCtlMavenResolver.OutputArchiveSnapshot emptyBefore = new YprCtlMavenResolver.OutputArchiveSnapshot(java.util.Collections.emptyMap());
+        assertFalse(
+                "Detached build process (exitCode=0) must not publish partial archives",
+                YprCtlMavenResolver.verifyBuildOutcome(
+                        0,
+                        patchStaging.resolve("output"),
+                        emptyBefore,
+                        com.tanner.bip.deps.BipProcessConsoleRunner.TerminationKind.DETACHED
+                ).getSuccess()
+        );
+        assertFalse(
+                "Stopped build process must not publish partial archives",
+                YprCtlMavenResolver.verifyBuildOutcome(
+                        0,
+                        patchStaging.resolve("output"),
+                        emptyBefore,
+                        com.tanner.bip.deps.BipProcessConsoleRunner.TerminationKind.STOPPED
+                ).getSuccess()
+        );
+        assertTrue(
+                "Normal exitCode=0 with newly produced archive succeeds",
+                YprCtlMavenResolver.verifyBuildOutcome(
+                        0,
+                        patchStaging.resolve("output"),
+                        emptyBefore,
+                        com.tanner.bip.deps.BipProcessConsoleRunner.TerminationKind.NORMAL
+                ).getSuccess()
         );
     }
 }

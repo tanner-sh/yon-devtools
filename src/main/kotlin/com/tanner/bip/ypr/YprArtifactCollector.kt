@@ -86,12 +86,15 @@ object YprArtifactCollector {
      * Creates an isolated per-build staging copy of [sourceDiscDirectory] under `<workspaceRoot>/.yon-devtools/ypr-staging/`
      * (using fast hard-links with copy fallback for existing `package/`, `scripts/`, `products/`, and `setup/` inputs).
      *
-     * `stagingDir/output/` is kept empty by default (never hard-linking previous `.tar.gz` outputs, which `iuap-ypr-ctl`
-     * could otherwise truncate in-place on a same-name rebuild failure/cancellation). When [baselineProductSerialNum] is
-     * specified for `QP_PATCH`, matching top-level baseline product `.tar.gz` files are independently copied (never hard-linked).
+     * `stagingDir/output/` is kept empty of `.tar.gz` archives by default (never hard-linking previous `.tar.gz` outputs,
+     * which `iuap-ypr-ctl` could otherwise truncate in-place on a same-name rebuild failure/cancellation). When
+     * [baselineProductSerialNum] is specified for `QP_PATCH`, the matching baseline product disc is materialized and
+     * validated as an isolated exploded directory under `stagingDir/output/Product/<code_showVer_serial>/` (as required by
+     * `iuap-ypr-ctl`'s `CtlPatchHandler`), aborting immediately with [BusinessException] if the baseline is missing or invalid.
      */
     @JvmStatic
     @JvmOverloads
+    @Throws(BusinessException::class)
     fun createIsolatedStagingDisc(
         workspaceRoot: Path,
         sourceDiscDirectory: Path,
@@ -107,45 +110,183 @@ object YprArtifactCollector {
         val stagingDir = stagingParent.resolve(runTag).toAbsolutePath().normalize()
         Files.createDirectories(stagingDir)
 
-        for (sub in listOf("package", "scripts", "products", "setup")) {
-            val srcSub = normSource.resolve(sub)
-            val dstSub = stagingDir.resolve(sub)
-            if (srcSub.isDirectory()) {
-                linkOrCopyDirectoryTree(srcSub, dstSub, null)
-            } else {
-                Files.createDirectories(dstSub)
-            }
-        }
-
-        val dstOutput = stagingDir.resolve("output")
-        Files.createDirectories(dstOutput)
-        val normalizedBaselineSerial = YprProductYamlModel.normalizeBaselineSerialNum(
-            baselineProductSerialNum,
-            runtimeConfig.showVersion
-        )
-        val srcOutput = normSource.resolve("output")
-        if (normalizedBaselineSerial.isNotEmpty() && srcOutput.isDirectory()) {
-            Files.list(srcOutput).use { entries ->
-                entries.filter {
-                    it.isRegularFile() &&
-                        it.fileName.toString().endsWith(".tar.gz") &&
-                        it.fileName.toString().contains(normalizedBaselineSerial)
-                }.forEach { baselineTar ->
-                    Files.copy(
-                        baselineTar,
-                        dstOutput.resolve(baselineTar.fileName),
-                        StandardCopyOption.REPLACE_EXISTING
-                    )
+        try {
+            for (sub in listOf("package", "scripts", "products", "setup")) {
+                val srcSub = normSource.resolve(sub)
+                val dstSub = stagingDir.resolve(sub)
+                if (srcSub.isDirectory()) {
+                    linkOrCopyDirectoryTree(srcSub, dstSub, null)
+                } else {
+                    Files.createDirectories(dstSub)
                 }
             }
+
+            val dstOutput = stagingDir.resolve("output")
+            Files.createDirectories(dstOutput)
+            if (baselineProductSerialNum.isNotBlank()) {
+                prepareQpBaselineInStaging(
+                    sourceDiscDirectory = normSource,
+                    stagingDiscDir = stagingDir,
+                    runtimeConfig = runtimeConfig,
+                    rawBaselineProductSerialNum = baselineProductSerialNum
+                )
+            }
+
+            val cfgWithRuntimeSecret = runtimeConfig.deepCopy()
+            if (runtimeAccessSecret.isNotBlank()) {
+                cfgWithRuntimeSecret.ymsConfig.ymsConsoleAccessSecret = runtimeAccessSecret.trim()
+            }
+            YprProductYamlModel.saveDiscConfig(stagingDir, cfgWithRuntimeSecret, includeSecrets = true)
+            return stagingDir
+        } catch (t: Throwable) {
+            YonDevToolsPaths.deleteRecursivelyQuietly(stagingDir)
+            throw t
+        }
+    }
+
+    @JvmStatic
+    @Throws(BusinessException::class)
+    internal fun prepareQpBaselineInStaging(
+        sourceDiscDirectory: Path,
+        stagingDiscDir: Path,
+        runtimeConfig: YprProductYamlModel.YprProductConfig,
+        rawBaselineProductSerialNum: String
+    ): Path {
+        val normalizedSerial = YprProductYamlModel.normalizeBaselineSerialNum(
+            rawBaselineProductSerialNum,
+            runtimeConfig.showVersion
+        )
+        if (normalizedSerial.isEmpty()) {
+            throw BusinessException("构建紧急 / QP 补丁包时必须提供有效的基线产品序列号: '$rawBaselineProductSerialNum'")
+        }
+        val safeCode = YprDiscArchiveNormalizer.requireSafeArchiveSegment(runtimeConfig.code, "产品编码 (productCode)")
+        val safeShowVer = YprDiscArchiveNormalizer.requireSafeArchiveSegment(runtimeConfig.showVersion, "展示版本 (showVersion)")
+        val safeSerial = YprDiscArchiveNormalizer.requireSafeArchiveSegment(
+            normalizedSerial,
+            "基线产品序列号 (baselineProductSerialNum)"
+        )
+
+        val srcOutput = sourceDiscDirectory.toAbsolutePath().normalize().resolve("output")
+        val srcProductOutput = srcOutput.resolve("Product")
+        val targetProductOutput = stagingDiscDir.toAbsolutePath().normalize().resolve("output").resolve("Product")
+        Files.createDirectories(targetProductOutput)
+
+        // iuap-ypr-ctl CtlPatchHandler reads `<disc>/output/Product/<code_showVer_serial>/Application/<mod>/<ver>`;
+        // if missing, it silently falls back to UpdateTypeEnums.ADD (full module packaging without diffing).
+        val underscorePkgName = "${safeCode}_${safeShowVer}_${safeSerial}"
+        val dotPkgName = "${safeCode}_${safeShowVer}.${safeSerial}"
+        val targetExplodedDir = targetProductOutput.resolve(underscorePkgName)
+
+        val candidateExplodedDirs = listOf(
+            srcProductOutput.resolve(underscorePkgName),
+            srcProductOutput.resolve(dotPkgName),
+            srcOutput.resolve(underscorePkgName),
+            srcOutput.resolve(dotPkgName)
+        ).distinct()
+
+        val matchedExplodedDir = candidateExplodedDirs.firstOrNull { isValidExplodedProductBaselineDir(it) }
+        if (matchedExplodedDir != null) {
+            copyDirectoryTree(matchedExplodedDir, targetExplodedDir)
+        } else {
+            val matchedArchive = locateBaselineProductArchive(
+                srcOutput = srcOutput,
+                srcProductOutput = srcProductOutput,
+                safeCode = safeCode,
+                underscorePkgName = underscorePkgName,
+                dotPkgName = dotPkgName,
+                safeSerial = safeSerial
+            ) ?: throw BusinessException(
+                "未在 ${srcOutput} 下找到序列号为 '$safeSerial' 的基线产品盘（需存在 output/Product/$underscorePkgName[.tar.gz] 或 $dotPkgName.tar.gz）；" +
+                    "为防止制盘引擎跳过差异比较并退化为全量应用构建，已中止 QP 补丁制盘"
+            )
+
+            val tmpExtractDir = Files.createTempDirectory(targetProductOutput, ".qp-baseline-")
+            try {
+                try {
+                    YprDiscArchiveNormalizer.extractTarGzToDirectory(matchedArchive, tmpExtractDir)
+                } catch (e: Exception) {
+                    throw BusinessException("解压基线产品盘归档失败 (${matchedArchive.fileName}): ${e.message}", e)
+                }
+                val topChildren = Files.list(tmpExtractDir).use { stream ->
+                    stream.filter { it.fileName?.toString() != ".DS_Store" }.toList()
+                }
+                val extractedRoot = if (topChildren.size == 1 && topChildren[0].isDirectory()) {
+                    topChildren[0]
+                } else {
+                    tmpExtractDir
+                }
+                if (!isValidExplodedProductBaselineDir(extractedRoot)) {
+                    throw BusinessException(
+                        "基线归档 (${matchedArchive.fileName}) 缺少有效的产品盘结构（必须包含 Application 目录且不能为 Patch 补丁包），已中止 QP 补丁制盘"
+                    )
+                }
+                YonDevToolsPaths.deleteRecursivelyQuietly(targetExplodedDir)
+                try {
+                    Files.move(extractedRoot, targetExplodedDir, StandardCopyOption.REPLACE_EXISTING)
+                } catch (_: Exception) {
+                    copyDirectoryTree(extractedRoot, targetExplodedDir)
+                }
+            } finally {
+                YonDevToolsPaths.deleteRecursivelyQuietly(tmpExtractDir)
+            }
         }
 
-        val cfgWithRuntimeSecret = runtimeConfig.deepCopy()
-        if (runtimeAccessSecret.isNotBlank()) {
-            cfgWithRuntimeSecret.ymsConfig.ymsConsoleAccessSecret = runtimeAccessSecret.trim()
+        if (!isValidExplodedProductBaselineDir(targetExplodedDir)) {
+            throw BusinessException("暂存区基线展开目录校验未通过: $targetExplodedDir")
         }
-        YprProductYamlModel.saveDiscConfig(stagingDir, cfgWithRuntimeSecret, includeSecrets = true)
-        return stagingDir
+
+        if (YprProductYamlModel.isAfter2605(safeShowVer)) {
+            val dotExplodedDir = targetProductOutput.resolve(dotPkgName)
+            if (!dotExplodedDir.exists()) {
+                linkOrCopyDirectoryTree(targetExplodedDir, dotExplodedDir, null)
+            }
+        }
+        return targetExplodedDir
+    }
+
+    private fun locateBaselineProductArchive(
+        srcOutput: Path,
+        srcProductOutput: Path,
+        safeCode: String,
+        underscorePkgName: String,
+        dotPkgName: String,
+        safeSerial: String
+    ): Path? {
+        val exactCandidates = listOf(
+            srcProductOutput.resolve("$underscorePkgName.tar.gz"),
+            srcProductOutput.resolve("$dotPkgName.tar.gz"),
+            srcOutput.resolve("$underscorePkgName.tar.gz"),
+            srcOutput.resolve("$dotPkgName.tar.gz")
+        )
+        exactCandidates.firstOrNull { it.isRegularFile() }?.let { return it }
+
+        val codePrefixes = listOf("${safeCode}_", "${safeCode}-")
+        val serialSuffixes = listOf("_${safeSerial}.tar.gz", ".${safeSerial}.tar.gz", "-${safeSerial}.tar.gz")
+        for (dir in listOf(srcProductOutput, srcOutput)) {
+            if (!dir.isDirectory()) continue
+            val fallback = Files.list(dir).use { stream ->
+                stream.filter { file ->
+                    val name = file.fileName?.toString().orEmpty()
+                    file.isRegularFile() &&
+                        codePrefixes.any { name.startsWith(it) } &&
+                        serialSuffixes.any { name.endsWith(it) }
+                }.toList()
+            }.maxByOrNull { file ->
+                runCatching { Files.getLastModifiedTime(file).toMillis() }.getOrDefault(0L)
+            }
+            if (fallback != null) return fallback
+        }
+        return null
+    }
+
+    internal fun isValidExplodedProductBaselineDir(dir: Path): Boolean {
+        if (!dir.isDirectory()) return false
+        if (dir.resolve("Patch").isDirectory() && !dir.resolve("Product").isDirectory()) {
+            return false
+        }
+        val appDir = dir.resolve("Application")
+        val productDir = dir.resolve("Product")
+        return appDir.isDirectory() && (productDir.isDirectory() || hasAnyRegularFile(appDir))
     }
 
     /**

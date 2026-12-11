@@ -7,11 +7,34 @@ import com.intellij.openapi.ui.popup.JBPopupFactory
 import com.tanner.abs.AbstractAnAction
 import com.tanner.bip.deps.BipFrontendDepsService
 import com.tanner.bip.deps.BipFrontendProjectScanner
+import com.tanner.bip.deps.BipProcessConsoleRunner
 import com.tanner.ui.UapBackgroundTasks
 import com.tanner.ui.UapNotifications
 import java.nio.file.Paths
 
 class InstallBipFrontendDepsAction : AbstractAnAction(), DumbAware {
+
+    enum class QueueContinuationDecision {
+        ADVANCE,
+        ABORT_STOPPED,
+        ABORT_DETACHED,
+        ABORT_FAILED
+    }
+
+    companion object {
+        @JvmStatic
+        fun decideQueueContinuation(outcome: BipProcessConsoleRunner.ProcessRunOutcome): QueueContinuationDecision =
+            when (outcome.terminationKind) {
+                BipProcessConsoleRunner.TerminationKind.STOPPED -> QueueContinuationDecision.ABORT_STOPPED
+                BipProcessConsoleRunner.TerminationKind.DETACHED -> QueueContinuationDecision.ABORT_DETACHED
+                BipProcessConsoleRunner.TerminationKind.NORMAL ->
+                    if (outcome.exitCode == 0) {
+                        QueueContinuationDecision.ADVANCE
+                    } else {
+                        QueueContinuationDecision.ABORT_FAILED
+                    }
+            }
+    }
 
     private sealed class InstallChoice(val label: String) {
         class Single(val info: BipFrontendProjectScanner.FeProjectInfo, label: String) : InstallChoice(label)
@@ -106,23 +129,40 @@ class InstallBipFrontendDepsAction : AbstractAnAction(), DumbAware {
         }
         val current = queue[index]
         try {
-            BipFrontendDepsService.installFrontendProjectInConsole(project, current, plan) { exitCode ->
-                if (exitCode == 0) {
-                    if (index + 1 < queue.size) {
-                        launchInstallQueue(project, queue, plan, index + 1)
-                    } else {
-                        UapNotifications.info(
+            BipFrontendDepsService.installFrontendProjectInConsoleWithOutcome(project, current, plan) { outcome ->
+                when (decideQueueContinuation(outcome)) {
+                    QueueContinuationDecision.ADVANCE -> {
+                        if (index + 1 < queue.size) {
+                            launchInstallQueue(project, queue, plan, index + 1)
+                        } else {
+                            UapNotifications.info(
+                                project,
+                                "前端依赖安装完成",
+                                "已完成 ${queue.size} 个前端工程的 npm 依赖安装（未改动工程 .npmrc 文件）"
+                            )
+                        }
+                    }
+                    QueueContinuationDecision.ABORT_STOPPED -> {
+                        UapNotifications.warn(
                             project,
-                            "前端依赖安装完成",
-                            "已完成 ${queue.size} 个前端工程的 npm 依赖安装（未改动工程 .npmrc 文件）"
+                            "前端依赖安装已停止 (${current.name})",
+                            "已手动停止当前安装任务，后续安装队列已取消"
                         )
                     }
-                } else {
-                    UapNotifications.error(
-                        project,
-                        "前端依赖安装失败 (${current.name})",
-                        "npm install 退出码：$exitCode，请查看底部 Run 控制台输出"
-                    )
+                    QueueContinuationDecision.ABORT_DETACHED -> {
+                        UapNotifications.warn(
+                            project,
+                            "前端依赖安装已分离 (${current.name})",
+                            "当前安装进程已从控制台分离，后续安装队列已中止"
+                        )
+                    }
+                    QueueContinuationDecision.ABORT_FAILED -> {
+                        UapNotifications.error(
+                            project,
+                            "前端依赖安装失败 (${current.name})",
+                            "npm install 退出码：${outcome.exitCode}，请查看底部 Run 控制台输出"
+                        )
+                    }
                 }
             }
         } catch (e: Exception) {

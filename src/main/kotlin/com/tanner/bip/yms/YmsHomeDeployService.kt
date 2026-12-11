@@ -32,6 +32,7 @@ object YmsHomeDeployService {
         "ip_node_mapping.json",
         ".ip_node_mapping.remote.json",
         ".ip_node_mapping.scope",
+        ".yms_console_config.scope",
         "module_config.json",
         "logback.xml",
         "logback-spring.xml"

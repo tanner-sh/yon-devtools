@@ -508,6 +508,7 @@ object BipFrontendDepsService {
     }
 
     @JvmStatic
+    @JvmOverloads
     fun shouldRetryWithFallbackRegistry(
         exitCode: Int,
         stoppedByUser: Boolean,
@@ -526,6 +527,22 @@ object BipFrontendDepsService {
 
     @JvmStatic
     @JvmOverloads
+    fun shouldRetryWithFallbackRegistry(
+        outcome: BipProcessConsoleRunner.ProcessRunOutcome,
+        primaryRegistry: String,
+        fallbackRegistry: String?,
+        projectDisposed: Boolean = false
+    ): Boolean =
+        shouldRetryWithFallbackRegistry(
+            exitCode = outcome.exitCode,
+            stoppedByUser = !outcome.isNormalExit,
+            primaryRegistry = primaryRegistry,
+            fallbackRegistry = fallbackRegistry,
+            projectDisposed = projectDisposed
+        )
+
+    @JvmStatic
+    @JvmOverloads
     @Throws(BusinessException::class)
     fun installFrontendProjectInConsole(
         project: Project,
@@ -533,18 +550,38 @@ object BipFrontendDepsService {
         registryPlan: ResolvedNpmRegistryPlan? = null,
         onComplete: ((Int) -> Unit)? = null
     ) {
+        installFrontendProjectInConsoleWithOutcome(
+            project = project,
+            feProject = feProject,
+            registryPlan = registryPlan,
+            onComplete = if (onComplete != null) {
+                { outcome -> onComplete(if (outcome.isNormalExit) outcome.exitCode else -1) }
+            } else {
+                null
+            }
+        )
+    }
+
+    @JvmStatic
+    @JvmOverloads
+    @Throws(BusinessException::class)
+    fun installFrontendProjectInConsoleWithOutcome(
+        project: Project,
+        feProject: BipFrontendProjectScanner.FeProjectInfo,
+        registryPlan: ResolvedNpmRegistryPlan? = null,
+        onComplete: ((BipProcessConsoleRunner.ProcessRunOutcome) -> Unit)? = null
+    ) {
         val plan = registryPlan ?: resolveNpmRegistryPlan(project)
         // Pass --registry & npm_config_registry directly to npm so Git-tracked project .npmrc files stay clean
         val cmd = buildNpmInstallCommandLine(feProject, project, plan.primaryRegistry)
-        BipProcessConsoleRunner.runInRunToolWindowWithOutcome(
+        BipProcessConsoleRunner.runInRunToolWindowWithProcessOutcome(
             project = project,
             tabTitle = "YonBIP npm install (${feProject.name})",
             commandLine = cmd
-        ) { exitCode, stoppedByUser ->
+        ) { outcome ->
             val fallback = plan.fallbackRegistry
             if (shouldRetryWithFallbackRegistry(
-                    exitCode = exitCode,
-                    stoppedByUser = stoppedByUser,
+                    outcome = outcome,
                     primaryRegistry = plan.primaryRegistry,
                     fallbackRegistry = fallback,
                     projectDisposed = project.isDisposed
@@ -554,17 +591,17 @@ object BipFrontendDepsService {
                 UapNotifications.warn(
                     project,
                     "前端源安装未通过，自动切换备用源重试 (${feProject.name})",
-                    "主源 ${plan.primaryRegistry} 返回退出码 $exitCode，已切换至 $safeFallback 重试…"
+                    "主源 ${plan.primaryRegistry} 返回退出码 ${outcome.exitCode}，已切换至 $safeFallback 重试…"
                 )
                 val retryCmd = buildNpmInstallCommandLine(feProject, project, safeFallback)
-                BipProcessConsoleRunner.runInRunToolWindow(
+                BipProcessConsoleRunner.runInRunToolWindowWithProcessOutcome(
                     project = project,
                     tabTitle = "YonBIP npm install [备用源重试] (${feProject.name})",
                     commandLine = retryCmd,
-                    onFinished = onComplete
+                    onCompleted = onComplete
                 )
             } else {
-                onComplete?.invoke(exitCode)
+                onComplete?.invoke(outcome)
             }
         }
     }

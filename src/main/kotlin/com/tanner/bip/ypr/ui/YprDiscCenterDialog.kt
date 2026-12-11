@@ -591,21 +591,34 @@ class YprDiscCenterDialog(private val project: Project) : DialogWrapper(project,
                 val realOutDir = discDir.resolve("output")
                 try {
                     handedOffToChildProcess.set(true)
-                    BipProcessConsoleRunner.runInRunToolWindow(
+                    BipProcessConsoleRunner.runInRunToolWindowWithProcessOutcome(
                         project = project,
                         tabTitle = "YonBIP YPR:${mode.name} ($discName / $showVer)",
                         commandLine = javaCmd
-                    ) { exitCode ->
-                        val verification = YprCtlMavenResolver.verifyBuildOutcome(exitCode, stagingOutDir, beforeSnapshot)
+                    ) { outcome ->
+                        val verification = YprCtlMavenResolver.verifyBuildOutcome(
+                            exitCode = outcome.exitCode,
+                            outputDirectory = stagingOutDir,
+                            beforeSnapshot = beforeSnapshot,
+                            terminationKind = outcome.terminationKind
+                        )
                         if (!verification.success) {
                             cleanupBuildWorkspace()
                             LocalFileSystem.getInstance().refreshAndFindFileByNioFile(realOutDir)?.refresh(true, true)
-                            UapNotifications.error(
-                                project,
-                                "旗舰版 YPR 构建失败 ($discName)",
-                                verification.failureReason
-                            )
-                            return@runInRunToolWindow
+                            if (outcome.isCancelledOrDetached) {
+                                UapNotifications.warn(
+                                    project,
+                                    "旗舰版 YPR 构建已中止 ($discName)",
+                                    verification.failureReason
+                                )
+                            } else {
+                                UapNotifications.error(
+                                    project,
+                                    "旗舰版 YPR 构建失败 ($discName)",
+                                    verification.failureReason
+                                )
+                            }
+                            return@runInRunToolWindowWithProcessOutcome
                         }
                         UapBackgroundTasks.run(
                             project = project,

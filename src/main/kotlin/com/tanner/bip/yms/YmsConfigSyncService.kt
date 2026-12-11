@@ -16,7 +16,8 @@ import com.tanner.bip.config.BipProjectSettings
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.nio.file.Path
-import java.nio.file.Paths
+import java.nio.file.StandardCopyOption
+import java.util.UUID
 import kotlin.io.path.isDirectory
 import kotlin.io.path.isRegularFile
 
@@ -25,6 +26,7 @@ object YmsConfigSyncService {
     const val IP_NODE_MAPPING_FILE: String = "ip_node_mapping.json"
     const val REMOTE_IP_NODE_MAPPING_SNAPSHOT_FILE: String = ".ip_node_mapping.remote.json"
     const val IP_NODE_MAPPING_SCOPE_FILE: String = ".ip_node_mapping.scope"
+    const val CONSOLE_CONFIG_SCOPE_FILE: String = ".yms_console_config.scope"
     private val REQUIRED_CORE_CONFIGS = listOf(
         "module_config.json",
         "yms_middleware.json",
@@ -65,17 +67,17 @@ object YmsConfigSyncService {
         var fallbackUsed = false
 
         val envCode = state.envCode.ifBlank { "dev" }
+        val currentScope = computeIpNodeMappingScope(ymsCloudOrigin, envCode)
         val bindIp = BipNetworkUtil.resolveLocalBindIpv4(state.serverBindAddress, state.serverBindAddressPattern)
         val port = state.serverPort
 
-        // 1. Pull & patch ip_node_mapping.json (persisting a scope-bound remote baseline snapshot so offline runs
-        //    never retain stale local routes or cross-environment routes!)
-        val mappingFile = configDir.resolve(IP_NODE_MAPPING_FILE)
+        // Phase 1A: Pull & compute ip_node_mapping.json strictly in memory (do NOT touch disk until the whole config bundle is validated!)
+        var freshRemoteMapping: JsonObject? = null
         val baseMappingObj: JsonObject = try {
             val mappingUrl = BipEndpointResolver.buildIpNodeMappingUrl(ymsCloudOrigin, envCode)
             val rawMapping = BipHttpClient.getWithAkSk(project, mappingUrl)
             val cleanRemote = extractIpNodeMappingData(rawMapping)
-            writeRemoteIpNodeMappingSnapshot(configDir, ymsCloudOrigin, envCode, cleanRemote)
+            freshRemoteMapping = cleanRemote
             cleanRemote
         } catch (e: Exception) {
             val cachedBaseline = resolveOfflineBaseIpNodeMapping(
@@ -99,15 +101,9 @@ object YmsConfigSyncService {
         }
         val externalItems = RdbgaCodec.parsePlain(state.externalRdbgaEntries)
         val patchedMapping = applyLocalModuleMappings(baseMappingObj, localRdbgaItems + externalItems)
-        Files.writeString(mappingFile, PRETTY_GSON.toJson(patchedMapping), StandardCharsets.UTF_8)
-        Files.writeString(
-            configDir.resolve(IP_NODE_MAPPING_SCOPE_FILE),
-            computeIpNodeMappingScope(ymsCloudOrigin, envCode),
-            StandardCharsets.UTF_8
-        )
-        written.add(IP_NODE_MAPPING_FILE)
 
-        // 2. Pull YMS Console configuration JSONs (gateway route first, then direct confcenter / cookie fallback)
+        // Phase 1B: Pull YMS Console configuration JSONs in memory (or verify existing cached console configs belong to the SAME environment scope!)
+        var freshConsoleFiles: Map<String, String>? = null
         if (localModules.isNotEmpty()) {
             val candidateUrls = BipEndpointResolver.buildYmsConfigPullCandidateUrls(
                 ymsCloudOrigin,
@@ -117,23 +113,38 @@ object YmsConfigSyncService {
             try {
                 val rawConfig = fetchConsoleConfigWithFallbacks(project, candidateUrls, ymsCloudOrigin)
                 val filesMap = parseConsoleConfigResponse(rawConfig)
+                val serialized = LinkedHashMap<String, String>(filesMap.size)
                 for ((fileName, jsonElement) in filesMap) {
-                    val safeTarget = resolveSafeConfigFile(configDir, fileName)
-                    Files.writeString(
-                        safeTarget,
-                        PRETTY_GSON.toJson(jsonElement),
-                        StandardCharsets.UTF_8
-                    )
-                    written.add(safeTarget.fileName.toString())
+                    resolveSafeConfigFile(configDir, fileName)
+                    serialized[fileName] = PRETTY_GSON.toJson(jsonElement)
                 }
+                freshConsoleFiles = serialized
             } catch (e: Exception) {
-                if (hasRequiredCachedConfigs(configDir)) {
+                if (hasScopedRequiredCachedConfigs(configDir, ymsCloudOrigin, envCode)) {
                     fallbackUsed = true
-                    warnings.add("拉取 YMS 配置中心文件失败 (${e.message})，已回退使用本地缓存配置启动")
+                    warnings.add("拉取 YMS 配置中心文件失败 (${e.message})，已回退使用同环境本地缓存配置启动")
                 } else {
-                    throw BusinessException("拉取 YMS 配置中心文件失败: ${e.message}")
+                    throw BusinessException("拉取 YMS 配置中心文件失败，且本地缺少当前环境 ($ymsCloudOrigin | $envCode) 的有效缓存配置: ${e.message}")
                 }
             }
+        } else if (hasAnyCoreConfigFiles(configDir) && !isConsoleConfigScopeCompatible(configDir, ymsCloudOrigin, envCode)) {
+            throw BusinessException("当前 YMS Home 残留了其他环境的中间件配置文件，请先部署模块拉取当前环境 ($ymsCloudOrigin | $envCode) 配置或清理 YMS Home")
+        }
+
+        // Phase 2: Commit the validated bundle atomically — write data files FIRST, and update scope markers LAST!
+        if (freshRemoteMapping != null) {
+            writeRemoteIpNodeMappingSnapshot(configDir, ymsCloudOrigin, envCode, freshRemoteMapping)
+        }
+        writeScopedIpNodeMapping(configDir, ymsCloudOrigin, envCode, patchedMapping)
+        written.add(IP_NODE_MAPPING_FILE)
+
+        if (freshConsoleFiles != null) {
+            for ((fileName, jsonText) in freshConsoleFiles) {
+                val safeTarget = resolveSafeConfigFile(configDir, fileName)
+                writeTextAtomically(safeTarget, jsonText)
+                written.add(safeTarget.fileName.toString())
+            }
+            writeTextAtomically(configDir.resolve(CONSOLE_CONFIG_SCOPE_FILE), currentScope)
         }
 
         // 3. Merge project-local overrides (.vscode/yms-local-config -> legacy .idea/yms-local-config -> .yon-devtools/yms/local-config)
@@ -173,6 +184,11 @@ object YmsConfigSyncService {
         return "$normOrigin|$normEnv"
     }
 
+    /**
+     * Persists ONLY the remote clean baseline snapshot (`.ip_node_mapping.remote.json`), whose scope is embedded
+     * inside its own JSON envelope. Never prematurely updates [IP_NODE_MAPPING_SCOPE_FILE], which tracks the on-disk
+     * `ip_node_mapping.json` and is updated strictly AFTER `ip_node_mapping.json` is atomically written.
+     */
     @JvmStatic
     fun writeRemoteIpNodeMappingSnapshot(
         configDir: Path,
@@ -186,16 +202,148 @@ object YmsConfigSyncService {
             addProperty(SNAPSHOT_SCOPE_KEY, scope)
             add(SNAPSHOT_DATA_KEY, cleanRemoteData.deepCopy())
         }
-        Files.writeString(
+        writeTextAtomically(
             configDir.resolve(REMOTE_IP_NODE_MAPPING_SNAPSHOT_FILE),
-            PRETTY_GSON.toJson(envelope),
-            StandardCharsets.UTF_8
+            PRETTY_GSON.toJson(envelope)
         )
-        Files.writeString(
+    }
+
+    /**
+     * Atomically writes `ip_node_mapping.json` first and commits its companion [IP_NODE_MAPPING_SCOPE_FILE] only
+     * after the mapping file itself is safely moved into place.
+     */
+    @JvmStatic
+    fun writeScopedIpNodeMapping(
+        configDir: Path,
+        origin: String,
+        envCode: String,
+        mappingData: JsonObject
+    ) {
+        Files.createDirectories(configDir)
+        val scope = computeIpNodeMappingScope(origin, envCode)
+        writeTextAtomically(
+            configDir.resolve(IP_NODE_MAPPING_FILE),
+            PRETTY_GSON.toJson(mappingData)
+        )
+        writeTextAtomically(
             configDir.resolve(IP_NODE_MAPPING_SCOPE_FILE),
-            scope,
-            StandardCharsets.UTF_8
+            scope
         )
+    }
+
+    /**
+     * Atomically writes YMS Console core config JSONs and commits [CONSOLE_CONFIG_SCOPE_FILE] last.
+     */
+    @JvmStatic
+    fun writeScopedConsoleConfigs(
+        configDir: Path,
+        origin: String,
+        envCode: String,
+        filesMap: Map<String, JsonElement>
+    ) {
+        Files.createDirectories(configDir)
+        for ((fileName, jsonElement) in filesMap) {
+            val safeTarget = resolveSafeConfigFile(configDir, fileName)
+            writeTextAtomically(safeTarget, PRETTY_GSON.toJson(jsonElement))
+        }
+        writeTextAtomically(
+            configDir.resolve(CONSOLE_CONFIG_SCOPE_FILE),
+            computeIpNodeMappingScope(origin, envCode)
+        )
+    }
+
+    @JvmStatic
+    fun hasScopedRequiredCachedConfigs(
+        configDir: Path,
+        expectedOrigin: String?,
+        expectedEnvCode: String?
+    ): Boolean {
+        if (!hasRequiredCachedConfigs(configDir)) {
+            return false
+        }
+        if (expectedOrigin.isNullOrBlank()) {
+            return true
+        }
+        return isConsoleConfigScopeCompatible(configDir, expectedOrigin, expectedEnvCode)
+    }
+
+    @JvmStatic
+    fun isConsoleConfigScopeCompatible(
+        configDir: Path,
+        expectedOrigin: String,
+        expectedEnvCode: String?
+    ): Boolean {
+        val expectedScope = computeIpNodeMappingScope(expectedOrigin, expectedEnvCode)
+        val marker = configDir.resolve(CONSOLE_CONFIG_SCOPE_FILE)
+        if (!marker.isRegularFile()) {
+            return false
+        }
+        val recorded = runCatching { Files.readString(marker, StandardCharsets.UTF_8).trim() }.getOrNull()
+        return recorded == expectedScope
+    }
+
+    /**
+     * Verifies before YMS launch that all present configuration artifacts under [configDir] (`ip_node_mapping.json`
+     * and console middleware configs) match the current project's `(expectedOrigin, expectedEnvCode)` scope so mixed
+     * cross-environment configs can never be handed to YMSLauncher.
+     */
+    @JvmStatic
+    @JvmOverloads
+    @Throws(BusinessException::class)
+    fun verifyConfigBundleScope(
+        configDir: Path,
+        expectedOrigin: String?,
+        expectedEnvCode: String?,
+        requireConsoleConfigs: Boolean = false
+    ) {
+        if (expectedOrigin.isNullOrBlank()) {
+            return
+        }
+        val expectedScope = computeIpNodeMappingScope(expectedOrigin, expectedEnvCode)
+        val mappingFile = configDir.resolve(IP_NODE_MAPPING_FILE)
+        if (mappingFile.isRegularFile()) {
+            val routeScope = readScopeMarker(configDir.resolve(IP_NODE_MAPPING_SCOPE_FILE))
+            if (routeScope != expectedScope) {
+                throw BusinessException(
+                    "YMS 路由配置 (ip_node_mapping.json) 的环境作用域与当前项目环境 ($expectedOrigin | ${expectedEnvCode ?: "dev"}) 不一致，请先重新同步 YMS 配置"
+                )
+            }
+        }
+        val hasCoreFiles = hasAnyCoreConfigFiles(configDir)
+        if (requireConsoleConfigs && !hasRequiredCachedConfigs(configDir)) {
+            throw BusinessException("YMS 核心配置文件不完整（缺少 module_config.json / yms_middleware.json / yonbip_config.json），请先同步 YMS 配置")
+        }
+        if (requireConsoleConfigs || hasCoreFiles) {
+            val consoleScope = readScopeMarker(configDir.resolve(CONSOLE_CONFIG_SCOPE_FILE))
+            if (consoleScope != expectedScope) {
+                throw BusinessException(
+                    "YMS 配置中心文件 (yonbip_config / yms_middleware) 的环境作用域与当前项目环境 ($expectedOrigin | ${expectedEnvCode ?: "dev"}) 不一致，已阻止混用旧环境配置启动"
+                )
+            }
+        }
+    }
+
+    private fun readScopeMarker(marker: Path): String? =
+        if (marker.isRegularFile()) {
+            runCatching { Files.readString(marker, StandardCharsets.UTF_8).trim() }.getOrNull()
+        } else {
+            null
+        }
+
+    private fun hasAnyCoreConfigFiles(configDir: Path): Boolean =
+        REQUIRED_CORE_CONFIGS.any { configDir.resolve(it).isRegularFile() }
+
+    private fun writeTextAtomically(target: Path, content: String) {
+        val normTarget = target.toAbsolutePath().normalize()
+        val parent = normTarget.parent ?: throw BusinessException("无效的配置文件路径: $target")
+        Files.createDirectories(parent)
+        val tmp = parent.resolve(".${normTarget.fileName}.${UUID.randomUUID().toString().take(8)}.tmp")
+        try {
+            Files.writeString(tmp, content, StandardCharsets.UTF_8)
+            Files.move(tmp, normTarget, StandardCopyOption.REPLACE_EXISTING)
+        } finally {
+            Files.deleteIfExists(tmp)
+        }
     }
 
     @JvmStatic

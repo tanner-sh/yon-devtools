@@ -27,6 +27,7 @@ import com.tanner.base.BusinessException
 import java.awt.BorderLayout
 import java.nio.charset.StandardCharsets
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 import javax.swing.JPanel
 
 /**
@@ -36,27 +37,51 @@ import javax.swing.JPanel
  */
 object BipProcessConsoleRunner {
 
+    enum class TerminationKind {
+        NORMAL,
+        STOPPED,
+        DETACHED
+    }
+
+    data class ProcessRunOutcome(
+        val exitCode: Int,
+        val terminationKind: TerminationKind
+    ) {
+        val isNormalExit: Boolean
+            get() = terminationKind == TerminationKind.NORMAL
+
+        val isCancelledOrDetached: Boolean
+            get() = terminationKind != TerminationKind.NORMAL
+
+        val isSuccess: Boolean
+            get() = terminationKind == TerminationKind.NORMAL && exitCode == 0
+    }
+
     /**
-     * [OSProcessHandler] subclass that distinguishes user-initiated termination (`Stop` action, tab close
-     * termination, or project disposal calling [destroyProcess] / [detachProcess]) from natural non-zero exits.
+     * [OSProcessHandler] subclass that distinguishes natural process exit ([TerminationKind.NORMAL]) from
+     * explicit stop ([TerminationKind.STOPPED]) and console process detach ([TerminationKind.DETACHED], where
+     * IntelliJ's [OSProcessHandler.detachProcess] fires `processTerminated` with `exitCode = 0`).
      */
     class TrackedOSProcessHandler(commandLine: GeneralCommandLine) : OSProcessHandler(commandLine) {
-        private val stoppedByUserFlag = AtomicBoolean(false)
+        private val terminationKindRef = AtomicReference(TerminationKind.NORMAL)
+
+        val terminationKind: TerminationKind
+            get() = terminationKindRef.get()
 
         val isStoppedByUser: Boolean
-            get() = stoppedByUserFlag.get()
+            get() = terminationKindRef.get() != TerminationKind.NORMAL
 
         fun markStoppedByUser() {
-            stoppedByUserFlag.set(true)
+            terminationKindRef.set(TerminationKind.STOPPED)
         }
 
         override fun destroyProcessImpl() {
-            stoppedByUserFlag.set(true)
+            terminationKindRef.set(TerminationKind.STOPPED)
             super.destroyProcessImpl()
         }
 
         override fun detachProcessImpl() {
-            stoppedByUserFlag.set(true)
+            terminationKindRef.compareAndSet(TerminationKind.NORMAL, TerminationKind.DETACHED)
             super.detachProcessImpl()
         }
     }
@@ -68,11 +93,15 @@ object BipProcessConsoleRunner {
         commandLine: GeneralCommandLine,
         onFinished: ((exitCode: Int) -> Unit)? = null
     ): TrackedOSProcessHandler =
-        runInRunToolWindowWithOutcome(
+        runInRunToolWindowWithProcessOutcome(
             project = project,
             tabTitle = tabTitle,
             commandLine = commandLine,
-            onTerminated = if (onFinished != null) { code, _ -> onFinished(code) } else null
+            onCompleted = if (onFinished != null) {
+                { outcome -> onFinished(if (outcome.isNormalExit) outcome.exitCode else -1) }
+            } else {
+                null
+            }
         )
 
     @JvmStatic
@@ -81,22 +110,40 @@ object BipProcessConsoleRunner {
         tabTitle: String,
         commandLine: GeneralCommandLine,
         onTerminated: ((exitCode: Int, stoppedByUser: Boolean) -> Unit)? = null
+    ): TrackedOSProcessHandler =
+        runInRunToolWindowWithProcessOutcome(
+            project = project,
+            tabTitle = tabTitle,
+            commandLine = commandLine,
+            onCompleted = if (onTerminated != null) {
+                { outcome -> onTerminated(outcome.exitCode, outcome.isCancelledOrDetached) }
+            } else {
+                null
+            }
+        )
+
+    @JvmStatic
+    fun runInRunToolWindowWithProcessOutcome(
+        project: Project,
+        tabTitle: String,
+        commandLine: GeneralCommandLine,
+        onCompleted: ((ProcessRunOutcome) -> Unit)? = null
     ): TrackedOSProcessHandler {
         commandLine.charset = StandardCharsets.UTF_8
         val handler = TrackedOSProcessHandler(commandLine)
         ProcessTerminatedListener.attach(handler)
 
         val finishedNotified = AtomicBoolean(false)
-        val notifyFinishedOnce: (Int, Boolean) -> Unit = { code, stopped ->
-            if (onTerminated != null && finishedNotified.compareAndSet(false, true)) {
-                onTerminated.invoke(code, stopped)
+        val notifyFinishedOnce: (ProcessRunOutcome) -> Unit = { outcome ->
+            if (onCompleted != null && finishedNotified.compareAndSet(false, true)) {
+                onCompleted.invoke(outcome)
             }
         }
 
-        if (onTerminated != null) {
+        if (onCompleted != null) {
             handler.addProcessListener(object : ProcessListener {
                 override fun processTerminated(event: ProcessEvent) {
-                    notifyFinishedOnce(event.exitCode, handler.isStoppedByUser)
+                    notifyFinishedOnce(ProcessRunOutcome(event.exitCode, handler.terminationKind))
                 }
             })
         }
@@ -107,7 +154,7 @@ object BipProcessConsoleRunner {
                 if (!handler.isProcessTerminated) {
                     handler.destroyProcess()
                 }
-                notifyFinishedOnce(-1, true)
+                notifyFinishedOnce(ProcessRunOutcome(-1, TerminationKind.STOPPED))
                 return@invokeLater
             }
             val executor: Executor = DefaultRunExecutor.getRunExecutorInstance()

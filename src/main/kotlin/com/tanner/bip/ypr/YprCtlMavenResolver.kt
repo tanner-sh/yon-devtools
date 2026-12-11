@@ -375,18 +375,41 @@ object YprCtlMavenResolver {
     }
 
     /**
-     * Verifies both the JVM exit code AND that `iuap-ypr-ctl` actually produced at least one new or updated
-     * non-empty `.tar.gz` archive under [outputDirectory].
+     * Verifies process termination status, JVM exit code, AND that `iuap-ypr-ctl` actually produced at least one
+     * new or updated non-empty `.tar.gz` archive under [outputDirectory].
      *
-     * Necessary because `iuap-ypr-ctl:1.0-SNAPSHOT` delegates to Spring Shell's `Shell.run()`, which catches
-     * all command exceptions internally and still exits with status code `0`.
+     * Necessary because:
+     * 1. `iuap-ypr-ctl:1.0-SNAPSHOT` delegates to Spring Shell's `Shell.run()`, which catches all command exceptions
+     *    internally and still exits with status code `0`.
+     * 2. User stop or console detach (`OSProcessHandler.detachProcess()`, which fires `exitCode = 0`) can leave an
+     *    in-flight archive partially written in staging and must NEVER be published.
      */
     @JvmStatic
+    @JvmOverloads
     fun verifyBuildOutcome(
         exitCode: Int,
         outputDirectory: Path,
-        beforeSnapshot: OutputArchiveSnapshot
+        beforeSnapshot: OutputArchiveSnapshot,
+        terminationKind: com.tanner.bip.deps.BipProcessConsoleRunner.TerminationKind =
+            com.tanner.bip.deps.BipProcessConsoleRunner.TerminationKind.NORMAL
     ): YprBuildVerification {
+        when (terminationKind) {
+            com.tanner.bip.deps.BipProcessConsoleRunner.TerminationKind.STOPPED -> {
+                return YprBuildVerification(
+                    success = false,
+                    producedArchives = emptyList(),
+                    failureReason = "制盘进程已被手动停止，已跳过归档产物发布"
+                )
+            }
+            com.tanner.bip.deps.BipProcessConsoleRunner.TerminationKind.DETACHED -> {
+                return YprBuildVerification(
+                    success = false,
+                    producedArchives = emptyList(),
+                    failureReason = "制盘进程已从控制台分离，无法确认归档完整性，已跳过产物发布"
+                )
+            }
+            com.tanner.bip.deps.BipProcessConsoleRunner.TerminationKind.NORMAL -> Unit
+        }
         if (exitCode != 0) {
             return YprBuildVerification(
                 success = false,

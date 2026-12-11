@@ -3,6 +3,7 @@ package com.tanner.bip.yms;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
+import com.tanner.base.BusinessException;
 import kotlin.Pair;
 import org.junit.Assert;
 import org.junit.Rule;
@@ -217,10 +218,14 @@ public class YmsConfigSyncServiceTest {
         );
 
         // 3. Scope-bound remote snapshot rejects cross-environment reuse when origin or envCode changes,
-        //    and corrupted snapshot JSON never returns an empty {} that wipes valid ip_node_mapping.json!
+        //    and writeRemoteIpNodeMappingSnapshot alone MUST NOT prematurely stamp .ip_node_mapping.scope onto an older ip_node_mapping.json!
         Path scopedDir = Files.createDirectories(temp.newFolder("yms-scoped-cfg").toPath());
         JsonObject envAData = JsonParser.parseString("{\"iuap-auth\":{\"context\":\"/iuap-auth\",\"ip_nodes\":[\"10.1.0.1:30080\"]}}").getAsJsonObject();
         YmsConfigSyncService.writeRemoteIpNodeMappingSnapshot(scopedDir, "https://env-a.yonyoucloud.com", "dev", envAData);
+        Assert.assertFalse(
+                "Remote snapshot write must not prematurely write .ip_node_mapping.scope before ip_node_mapping.json is committed!",
+                Files.exists(scopedDir.resolve(".ip_node_mapping.scope"))
+        );
 
         Assert.assertNotNull(YmsConfigSyncService.resolveOfflineBaseIpNodeMapping(
                 scopedDir, "192.168.3.8", 62871, "https://env-a.yonyoucloud.com/", "dev"
@@ -238,13 +243,23 @@ public class YmsConfigSyncServiceTest {
                 )
         );
 
-        // Corrupt snapshot file on disk falls back to valid ip_node_mapping.json ONLY when companion scope matches expected environment!
+        // Commit scoped ip_node_mapping.json for env-a|dev via writeScopedIpNodeMapping
+        JsonObject envARoute = JsonParser.parseString("{\"valid-route\":{\"context\":\"/valid\",\"ip_nodes\":[\"10.2.0.5:30080\"]}}").getAsJsonObject();
+        YmsConfigSyncService.writeScopedIpNodeMapping(scopedDir, "https://env-a.yonyoucloud.com", "dev", envARoute);
+
+        // Simulate env-b remote snapshot written, followed by a failure BEFORE ip_node_mapping.json is updated, and then snapshot corruption:
+        // ip_node_mapping.json on disk still belongs to env-a|dev and MUST keep env-a's scope marker rather than being mislabeled as env-b!
+        JsonObject envBRemote = JsonParser.parseString("{\"env-b-route\":{\"context\":\"/b\",\"ip_nodes\":[\"10.9.0.1:30080\"]}}").getAsJsonObject();
+        YmsConfigSyncService.writeRemoteIpNodeMappingSnapshot(scopedDir, "https://env-b.yonyoucloud.com", "dev", envBRemote);
         Files.writeString(scopedDir.resolve(".ip_node_mapping.remote.json"), "{corrupted-json", StandardCharsets.UTF_8);
-        Files.writeString(
-                scopedDir.resolve("ip_node_mapping.json"),
-                "{\"valid-route\":{\"context\":\"/valid\",\"ip_nodes\":[\"10.2.0.5:30080\"]}}",
-                StandardCharsets.UTF_8
+        Assert.assertNull(
+                "Old env-a ip_node_mapping.json must NOT carry env-b's scope marker if route commit did not happen!",
+                YmsConfigSyncService.resolveOfflineBaseIpNodeMapping(
+                        scopedDir, "192.168.3.8", 62871, "https://env-b.yonyoucloud.com", "dev"
+                )
         );
+
+        // Corrupt snapshot file on disk falls back to valid ip_node_mapping.json ONLY when companion scope matches expected environment (env-a|dev)!
         JsonObject recovered = YmsConfigSyncService.resolveOfflineBaseIpNodeMapping(
                 scopedDir, "192.168.3.8", 62871, "https://env-a.yonyoucloud.com", "dev"
         );
@@ -340,5 +355,50 @@ public class YmsConfigSyncServiceTest {
                 sampleCerts.get(2),
                 refreshedTarget.getCertificate("custom-enterprise-root-ca")
         );
+    }
+
+    @Test
+    public void rejectsMixedEnvironmentConsoleAndRouteConfigBundles() throws Exception {
+        Path configDir = Files.createDirectories(temp.newFolder("yms-bundle-scope").toPath());
+        Map<String, JsonElement> envAConsole = YmsConfigSyncService.parseConsoleConfigResponse("""
+                {
+                  "module_config.json": {"env": "A"},
+                  "yms_middleware.json": {"redis": "env-a-redis"},
+                  "yonbip_config.json": {"tenant": "env-a"}
+                }
+                """);
+        JsonObject envARoute = JsonParser.parseString("{\"iuap-auth\":{\"context\":\"/iuap-auth\",\"ip_nodes\":[\"10.1.0.1:30080\"]}}").getAsJsonObject();
+
+        YmsConfigSyncService.writeScopedConsoleConfigs(configDir, "https://env-a.yonyoucloud.com", "dev", envAConsole);
+        YmsConfigSyncService.writeScopedIpNodeMapping(configDir, "https://env-a.yonyoucloud.com", "dev", envARoute);
+
+        Assert.assertTrue(YmsConfigSyncService.hasScopedRequiredCachedConfigs(configDir, "https://env-a.yonyoucloud.com/", "dev"));
+        Assert.assertFalse("Console config offline fallback must reject different origin!",
+                YmsConfigSyncService.hasScopedRequiredCachedConfigs(configDir, "https://env-b.yonyoucloud.com", "dev"));
+        Assert.assertFalse("Console config offline fallback must reject different envCode!",
+                YmsConfigSyncService.hasScopedRequiredCachedConfigs(configDir, "https://env-a.yonyoucloud.com", "prod"));
+
+        // Consistent bundle for env-a|dev passes pre-launch verification
+        YmsConfigSyncService.verifyConfigBundleScope(configDir, "https://env-a.yonyoucloud.com", "dev", true);
+
+        // Mixed bundle: route updated to env-b|dev while console middleware files still belong to env-a|dev -> MUST fail!
+        JsonObject envBRoute = JsonParser.parseString("{\"iuap-auth\":{\"context\":\"/iuap-auth\",\"ip_nodes\":[\"10.2.0.1:30080\"]}}").getAsJsonObject();
+        YmsConfigSyncService.writeScopedIpNodeMapping(configDir, "https://env-b.yonyoucloud.com", "dev", envBRoute);
+        try {
+            YmsConfigSyncService.verifyConfigBundleScope(configDir, "https://env-b.yonyoucloud.com", "dev", false);
+            Assert.fail("Expected BusinessException when ip_node_mapping is env-b but console middleware configs are env-a");
+        } catch (BusinessException expected) {
+            Assert.assertTrue(expected.getMessage().contains("不一致"));
+        }
+
+        // Unscoped legacy console files (missing .yms_console_config.scope) must also be rejected for scoped launches
+        Files.deleteIfExists(configDir.resolve(".yms_console_config.scope"));
+        Assert.assertFalse(YmsConfigSyncService.hasScopedRequiredCachedConfigs(configDir, "https://env-b.yonyoucloud.com", "dev"));
+        try {
+            YmsConfigSyncService.verifyConfigBundleScope(configDir, "https://env-b.yonyoucloud.com", "dev", true);
+            Assert.fail("Expected BusinessException when console configs have no scope marker");
+        } catch (BusinessException expected) {
+            Assert.assertTrue(expected.getMessage().contains("不一致"));
+        }
     }
 }

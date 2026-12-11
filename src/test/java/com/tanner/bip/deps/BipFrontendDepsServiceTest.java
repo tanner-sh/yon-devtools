@@ -307,5 +307,59 @@ public class BipFrontendDepsServiceTest {
         stoppedHandler.destroyProcess();
         Assert.assertTrue(stoppedHandler.waitFor(5000));
         Assert.assertTrue("destroyProcess() must mark isStoppedByUser=true", stoppedHandler.isStoppedByUser());
+        Assert.assertEquals(
+                BipProcessConsoleRunner.TerminationKind.STOPPED,
+                stoppedHandler.getTerminationKind()
+        );
+
+        // Detaching a running process fires exitCode=0 in IntelliJ OSProcessHandler, so TrackedOSProcessHandler MUST
+        // record TerminationKind.DETACHED and InstallBipFrontendDepsAction MUST abort the remaining install queue!
+        com.intellij.execution.configurations.GeneralCommandLine detachCmd = isWin
+                ? new com.intellij.execution.configurations.GeneralCommandLine("ping", "-n", "5", "127.0.0.1")
+                : new com.intellij.execution.configurations.GeneralCommandLine("sleep", "2");
+        BipProcessConsoleRunner.TrackedOSProcessHandler detachedHandler =
+                new BipProcessConsoleRunner.TrackedOSProcessHandler(detachCmd);
+        java.util.concurrent.atomic.AtomicReference<BipProcessConsoleRunner.ProcessRunOutcome> detachedOutcomeRef =
+                new java.util.concurrent.atomic.AtomicReference<>();
+        detachedHandler.addProcessListener(new com.intellij.execution.process.ProcessListener() {
+            @Override
+            public void processTerminated(com.intellij.execution.process.ProcessEvent event) {
+                detachedOutcomeRef.set(new BipProcessConsoleRunner.ProcessRunOutcome(
+                        event.getExitCode(),
+                        detachedHandler.getTerminationKind()
+                ));
+            }
+        });
+        detachedHandler.startNotify();
+        detachedHandler.detachProcess();
+        Assert.assertTrue(detachedHandler.waitFor(5000));
+        BipProcessConsoleRunner.ProcessRunOutcome detachedOutcome = detachedOutcomeRef.get();
+        Assert.assertNotNull(detachedOutcome);
+        Assert.assertEquals(0, detachedOutcome.getExitCode());
+        Assert.assertEquals(BipProcessConsoleRunner.TerminationKind.DETACHED, detachedOutcome.getTerminationKind());
+        Assert.assertFalse("Detached process with exitCode=0 must NOT count as normal success!", detachedOutcome.isSuccess());
+
+        Assert.assertEquals(
+                com.tanner.bip.deps.action.InstallBipFrontendDepsAction.QueueContinuationDecision.ABORT_DETACHED,
+                com.tanner.bip.deps.action.InstallBipFrontendDepsAction.decideQueueContinuation(detachedOutcome)
+        );
+        Assert.assertEquals(
+                com.tanner.bip.deps.action.InstallBipFrontendDepsAction.QueueContinuationDecision.ABORT_STOPPED,
+                com.tanner.bip.deps.action.InstallBipFrontendDepsAction.decideQueueContinuation(
+                        new BipProcessConsoleRunner.ProcessRunOutcome(0, BipProcessConsoleRunner.TerminationKind.STOPPED)
+                )
+        );
+        Assert.assertEquals(
+                com.tanner.bip.deps.action.InstallBipFrontendDepsAction.QueueContinuationDecision.ADVANCE,
+                com.tanner.bip.deps.action.InstallBipFrontendDepsAction.decideQueueContinuation(
+                        new BipProcessConsoleRunner.ProcessRunOutcome(0, BipProcessConsoleRunner.TerminationKind.NORMAL)
+                )
+        );
+        Assert.assertEquals(
+                com.tanner.bip.deps.action.InstallBipFrontendDepsAction.QueueContinuationDecision.ABORT_FAILED,
+                com.tanner.bip.deps.action.InstallBipFrontendDepsAction.decideQueueContinuation(
+                        new BipProcessConsoleRunner.ProcessRunOutcome(1, BipProcessConsoleRunner.TerminationKind.NORMAL)
+                )
+        );
     }
 }

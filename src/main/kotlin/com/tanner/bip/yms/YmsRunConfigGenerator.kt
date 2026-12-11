@@ -183,6 +183,16 @@ object YmsRunConfigGenerator {
 
         val bipSettings = BipProjectSettings.getInstance(project)
         val state = bipSettings.state
+        val expectedOrigin = bipSettings.effectiveYmsCloudOrigin(project)
+        val configDir = ymsHome.resolve("config")
+        if (expectedOrigin.isNotBlank() && Files.isDirectory(configDir)) {
+            YmsConfigSyncService.verifyConfigBundleScope(
+                configDir = configDir,
+                expectedOrigin = expectedOrigin,
+                expectedEnvCode = state.envCode.ifBlank { "dev" },
+                requireConsoleConfigs = false
+            )
+        }
         val bindIp = BipNetworkUtil.resolveLocalBindIpv4(state.serverBindAddress, state.serverBindAddressPattern)
         val port = state.serverPort
 
