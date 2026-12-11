@@ -43,6 +43,18 @@ object BipEndpointResolver {
         "/iuap-yms-manage/yks-service/v3/res-pool-manager/resource_pool/downloadlog" to (
             "/iuap-yms-manage/yks-service/v1/res-pool-manager/resource_pool/downloadlog" to
                 "/iuap-yms-manage/yks-service/v3/res-pool-manager/resource_pool/downloadlog"
+            ),
+        "/iuap-yms-manage/confcenter/api/v2/config/generate/ymsjson" to (
+            "/iuap-yms-manage/confcenter/api/v2/config/generate/ymsjson" to
+                "/iuap-yms-manage/confcenter/web/v2/config/generate/ymsjson"
+            ),
+        "/iuap-yms-manage/confcenter/web/v2/config/generate/ymsjson" to (
+            "/iuap-yms-manage/confcenter/api/v2/config/generate/ymsjson" to
+                "/iuap-yms-manage/confcenter/web/v2/config/generate/ymsjson"
+            ),
+        "/confcenter/api/v2/config/generate/ymsjson" to (
+            "/confcenter/api/v2/config/generate/ymsjson" to
+                "/iuap-yms-manage/confcenter/web/v2/config/generate/ymsjson"
             )
     )
 
@@ -143,11 +155,55 @@ object BipEndpointResolver {
             } else {
                 "https://$rawTrimmed"
             }
-            return listOf("$schemeAdjusted/api/v2/config/new/file?$query")
+            return listOf(
+                "$base/iuap-yms-manage/confcenter/api/v2/config/new/file?$query",
+                "$schemeAdjusted/api/v2/config/new/file?$query"
+            ).distinct()
         }
         return listOf(
             "$base/iuap-yms-manage/confcenter/api/v2/config/new/file?$query",
             "$base/confcenter/api/v2/config/new/file?$query"
+        )
+    }
+
+    /**
+     * Returns ordered candidate URLs for generating YPR disc microservice config trees (`[{"treeVo": ...}]`):
+     * 1. Gateway route (`/iuap-yms-manage/confcenter/api/v2/config/generate/ymsjson`) which preserves `Host` header
+     *    for `YYCToken` signature verification even when `ymsConsoleUrl` was configured as `http://<ip>/confcenter/`.
+     * 2. Direct confcenter route (`/confcenter/api/v2/config/generate/ymsjson` or explicit custom subpath).
+     */
+    @JvmStatic
+    fun buildYprGenerateYmsJsonCandidateUrls(ymsCloudOrigin: String): List<String> {
+        val rawTrimmed = ymsCloudOrigin.trim().trimEnd('/')
+        if (rawTrimmed.isEmpty()) return emptyList()
+        val base = normalizeOrigin(ymsCloudOrigin)
+        if (rawTrimmed.endsWith("/config/generate/ymsjson", ignoreCase = true)) {
+            val schemeAdjusted = if (rawTrimmed.startsWith("http://", true) || rawTrimmed.startsWith("https://", true)) {
+                rawTrimmed
+            } else {
+                "https://$rawTrimmed"
+            }
+            return listOf(
+                "$base/iuap-yms-manage/confcenter/api/v2/config/generate/ymsjson",
+                schemeAdjusted
+            ).distinct()
+        }
+        if (rawTrimmed.endsWith("/iuap-yms-manage/confcenter", ignoreCase = true) ||
+            rawTrimmed.endsWith("/confcenter", ignoreCase = true)
+        ) {
+            val schemeAdjusted = if (rawTrimmed.startsWith("http://", true) || rawTrimmed.startsWith("https://", true)) {
+                rawTrimmed
+            } else {
+                "https://$rawTrimmed"
+            }
+            return listOf(
+                "$base/iuap-yms-manage/confcenter/api/v2/config/generate/ymsjson",
+                "$schemeAdjusted/api/v2/config/generate/ymsjson"
+            ).distinct()
+        }
+        return listOf(
+            "$base/iuap-yms-manage/confcenter/api/v2/config/generate/ymsjson",
+            "$base/confcenter/api/v2/config/generate/ymsjson"
         )
     }
 

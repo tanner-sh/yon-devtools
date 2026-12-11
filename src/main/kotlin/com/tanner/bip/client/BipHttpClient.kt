@@ -91,6 +91,46 @@ object BipHttpClient {
     }
 
     @JvmStatic
+    @JvmOverloads
+    @Throws(BusinessException::class)
+    fun postJsonWithAkSk(
+        project: Project,
+        rawUrl: String,
+        jsonBody: String,
+        extraHeaders: Map<String, String> = emptyMap()
+    ): String {
+        val (ak, sk) = requireAkSk(project)
+        return postJsonWithAkSk(rawUrl, jsonBody, ak, sk, extraHeaders)
+    }
+
+    @JvmStatic
+    @JvmOverloads
+    @Throws(BusinessException::class)
+    fun postJsonWithAkSk(
+        rawUrl: String,
+        jsonBody: String,
+        accessKey: String,
+        accessSecret: String,
+        extraHeaders: Map<String, String> = emptyMap()
+    ): String {
+        val translatedUrl = BipEndpointResolver.translateEndpointUrl(rawUrl, BipEndpointResolver.AuthMode.AK_SK)
+        val uri = URI.create(translatedUrl)
+        val token = YycTokenSigner.signUri(accessKey, accessSecret, uri)
+        val reqBuilder = HttpRequest.newBuilder(uri)
+            .timeout(Duration.ofSeconds(60))
+            .POST(HttpRequest.BodyPublishers.ofString(jsonBody, StandardCharsets.UTF_8))
+            .header("Content-Type", "application/json")
+            .header(YycTokenSigner.HEADER_YYC_TOKEN, token)
+        extraHeaders.forEach { (k, v) -> reqBuilder.header(k, v) }
+
+        val resp = sendSafely(reqBuilder.build(), HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8))
+        if (resp.statusCode() !in 200..299) {
+            throw BusinessException("请求平台接口失败 (HTTP ${resp.statusCode()}): ${resp.body().take(300)}")
+        }
+        return resp.body()
+    }
+
+    @JvmStatic
     @Throws(BusinessException::class)
     fun downloadBytesWithAkSk(
         project: Project,

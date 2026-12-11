@@ -34,6 +34,12 @@ public class YprProductYamlModelTest {
         assertEquals("c", config.getProductLineCode());
         assertFalse(config.getNeedMultilang());
         assertFalse(YprProductYamlModel.isAfter2605(config.getShowVersion()));
+        assertEquals("10405002507", YprProductYamlModel.computeInnerCode("c.5.0.2507", "c"));
+        assertEquals("10305002507", YprProductYamlModel.computeInnerCode("p.5.0.2507", "p"));
+        assertEquals("10505002507", YprProductYamlModel.computeInnerCode("i.5.0.2507", "i"));
+        assertEquals("0403062407", YprProductYamlModel.computeInnerCode("c.V3.R6_2407", "c"));
+        assertEquals("0303062407", YprProductYamlModel.computeInnerCode("p.V3.R6_2407", "p"));
+        assertEquals("0503062407", YprProductYamlModel.computeInnerCode("i.V3.R6_2407", "i"));
 
         YprProductYamlModel.applyPresetToConfig(
                 config,
@@ -43,6 +49,9 @@ public class YprProductYamlModelTest {
         assertEquals("c.6.0.2605", config.getShowVersion());
         assertTrue(config.getNeedMultilang());
         assertTrue(YprProductYamlModel.isAfter2605(config.getShowVersion()));
+        assertEquals("10406002605", YprProductYamlModel.computeInnerCode("c.6.0.2605", "c"));
+        assertEquals("10306002605", YprProductYamlModel.computeInnerCode("p.6.0.2605", "p"));
+        assertEquals("10506002605", YprProductYamlModel.computeInnerCode("i.6.0.2605", "i"));
 
         config.getYmsConfig().setYmsConsoleUrl("https://yms.yonyoucloud.com");
         config.getYmsConfig().setYmsConsoleEnv("test");
@@ -329,6 +338,8 @@ public class YprProductYamlModelTest {
 
         Path materialized = YprProductYamlModel.ensureDiscLayout(v5Ws, "qsjk_bipv5", null);
         String renderedProps = Files.readString(materialized.resolve("application.properties"), StandardCharsets.UTF_8);
-        assertTrue(renderedProps.contains("innerCode=0405002507"));
+        assertTrue(renderedProps.contains("majorVersion=5"));
+        assertTrue(renderedProps.contains("version=0.2507"));
+        assertTrue(renderedProps.contains("innerCode=10405002507"));
     }
 }

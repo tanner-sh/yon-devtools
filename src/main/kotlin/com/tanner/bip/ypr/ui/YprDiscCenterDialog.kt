@@ -29,6 +29,7 @@ import com.tanner.bip.yms.YmsWorkspaceScanner
 import com.tanner.bip.ypr.BipSqlModuleScanner
 import com.tanner.bip.ypr.YprArtifactCollector
 import com.tanner.bip.ypr.YprCtlMavenResolver
+import com.tanner.bip.ypr.YprDiscArchiveNormalizer
 import com.tanner.bip.ypr.YprProductYamlModel
 import com.tanner.ui.BulkTableModel
 import com.tanner.ui.CheckableTablePanel
@@ -442,16 +443,19 @@ class YprDiscCenterDialog(private val project: Project) : DialogWrapper(project,
             title = "正在准备旗舰版 YPR 制品归集与制盘引擎…",
             backgroundWork = { indicator ->
                 val settingsXml = BipMavenSettingsService.ensureAndBindProjectMavenSettings(project, overwriteExisting = false)
+                val yprCtlJar = YprCtlMavenResolver.resolveYprCtlJar(project, indicator)
+                val isLegacyV1 = YprCtlMavenResolver.isLegacyV1YprCtlJar(yprCtlJar)
+
                 YprArtifactCollector.pruneUnselectedPackageDirs(
                     discDirectory = discDir,
                     selectedModuleCodes = selectedCodes,
                     knownWorkspaceModuleCodes = allKnownCodes,
                     strictSelectedOnly = strictPatchPrune
                 )
+                val beList = selectedUnits.mapNotNull { it.backendModule }
+                val feList = selectedUnits.mapNotNull { it.frontendProject }
                 val sqlList = selectedUnits.mapNotNull { it.sqlModule }
                 if (shouldRebuild && selectedUnits.isNotEmpty()) {
-                    val beList = selectedUnits.mapNotNull { it.backendModule }
-                    val feList = selectedUnits.mapNotNull { it.frontendProject }
                     YprArtifactCollector.stageSelectedArtifacts(
                         project = project,
                         discDirectory = discDir,
@@ -460,22 +464,24 @@ class YprDiscCenterDialog(private val project: Project) : DialogWrapper(project,
                         workspaceRoot = workspaceRoot,
                         indicator = indicator,
                         scriptSourceDirectory = scriptSourceDir,
-                        sqlModules = sqlList
+                        sqlModules = sqlList,
+                        legacyV1Jar = isLegacyV1
                     )
                 } else {
                     if (sqlList.isNotEmpty()) {
-                        YprArtifactCollector.stageSqlScriptModules(sqlList, discDir)
+                        YprArtifactCollector.stageSqlScriptModules(sqlList, discDir, isLegacyV1)
+                    }
+                    beList.forEach { ms ->
+                        YprArtifactCollector.stageBackendModulePackageDbScripts(ms, discDir, isLegacyV1)
                     }
                     if (scriptSourceDir != null) {
-                        YprArtifactCollector.syncExternalScriptSourceToDisc(scriptSourceDir, discDir, workspaceRoot)
+                        YprArtifactCollector.syncExternalScriptSourceToDisc(scriptSourceDir, discDir, workspaceRoot, isLegacyV1)
                     }
-                    val beNames = selectedUnits.mapNotNull { it.backendModule?.moduleName }.distinct()
-                    YprArtifactCollector.prefetchDiscYmsJson(project, discDir, beNames, indicator)
+                    YprArtifactCollector.prefetchDiscYmsJson(project, discDir, selectedCodes, indicator)
                     YprArtifactCollector.purgeDsStoreFiles(discDir.resolve("package"))
                     YprArtifactCollector.purgeDsStoreFiles(discDir.resolve("scripts"))
                 }
 
-                val yprCtlJar = YprCtlMavenResolver.resolveYprCtlJar(project, indicator)
                 val req = YprCtlMavenResolver.YprCtlRequest(
                     mode = mode,
                     discDirectory = discDir,
@@ -502,23 +508,35 @@ class YprDiscCenterDialog(private val project: Project) : DialogWrapper(project,
                     commandLine = javaCmd
                 ) { exitCode ->
                     val verification = YprCtlMavenResolver.verifyBuildOutcome(exitCode, outDir, beforeSnapshot)
-                    LocalFileSystem.getInstance().refreshAndFindFileByNioFile(outDir)?.refresh(true, true)
-                    if (verification.success) {
-                        val primaryArchive = verification.producedArchives.first()
-                        val archiveNames = verification.producedArchives.joinToString(", ") { it.fileName.toString() }
-                        UapNotifications.notifyFileExported(
-                            project,
-                            "旗舰版 YPR 构建成功 ($discName)",
-                            "目标版本: $showVer  |  已生成: $archiveNames",
-                            primaryArchive.toFile()
-                        )
-                    } else {
+                    if (!verification.success) {
+                        LocalFileSystem.getInstance().refreshAndFindFileByNioFile(outDir)?.refresh(true, true)
                         UapNotifications.error(
                             project,
                             "旗舰版 YPR 构建失败 ($discName)",
                             verification.failureReason
                         )
+                        return@runInRunToolWindow
                     }
+                    UapBackgroundTasks.run(
+                        project = project,
+                        title = "正在执行出盘归档权限修复与平台格式对齐…",
+                        backgroundWork = {
+                            YprDiscArchiveNormalizer.normalizeProducedArchives(verification.producedArchives, discDir)
+                        },
+                        onSuccess = { normalizedArchives ->
+                            LocalFileSystem.getInstance().refreshAndFindFileByNioFile(outDir)?.refresh(true, true)
+                            val finalArchives = normalizedArchives.ifEmpty { verification.producedArchives }
+                            val primaryArchive = finalArchives.first()
+                            val archiveNames = finalArchives.joinToString(", ") { it.fileName.toString() }
+                            UapNotifications.notifyFileExported(
+                                project,
+                                "旗舰版 YPR 构建成功 ($discName)",
+                                "目标版本: $showVer  |  已生成: $archiveNames",
+                                primaryArchive.toFile()
+                            )
+                        },
+                        errorNotificationTitle = "YPR 出盘归档标准化失败 ($discName)"
+                    )
                 }
             },
             errorNotificationTitle = "YPR 制品归集或构建准备失败"

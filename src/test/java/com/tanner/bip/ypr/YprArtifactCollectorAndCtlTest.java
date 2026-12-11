@@ -48,20 +48,33 @@ public class YprArtifactCollectorAndCtlTest {
         Files.writeString(distDir.resolve("app.js"), "console.log(1);", StandardCharsets.UTF_8);
         Files.writeString(distDir.resolve(".DS_Store"), "mac-junk", StandardCharsets.UTF_8);
 
-        Path feZip = YprArtifactCollector.packageFrontendBuildOutput(feDir, "yonbip-fi-fe", discDir);
-        assertEquals(discDir.resolve("package/yonbip-fi-fe/yonbip-fi-fe.zip"), feZip);
+        Path feZip = YprArtifactCollector.packageFrontendBuildOutput(feDir, "ynf-yonbip-fi", discDir);
+        assertEquals(discDir.resolve("package/ynf-yonbip-fi/ynf-yonbip-fi.zip"), feZip);
 
         Set<String> zipEntries = new HashSet<>();
+        String extractedModuleXml = "";
+        String extractedPrivateVer = "";
         try (ZipInputStream zis = new ZipInputStream(Files.newInputStream(feZip), StandardCharsets.UTF_8)) {
             ZipEntry entry;
             while ((entry = zis.getNextEntry()) != null) {
                 zipEntries.add(entry.getName());
+                if (entry.getName().equals("ynf-yonbip-fi/module.xml")) {
+                    extractedModuleXml = new String(zis.readAllBytes(), StandardCharsets.UTF_8);
+                } else if (entry.getName().equals("ynf-yonbip-fi/version/private_version.json")) {
+                    extractedPrivateVer = new String(zis.readAllBytes(), StandardCharsets.UTF_8);
+                }
             }
         }
-        assertTrue(zipEntries.contains("index.html"));
-        assertTrue(zipEntries.contains("assets/app.js"));
-        assertTrue(zipEntries.contains("package.json"));
-        assertTrue(zipEntries.contains("module.xml"));
+        assertTrue("Must contain explicit root directory entry for v1 queryModuleXmlPath", zipEntries.contains("ynf-yonbip-fi/"));
+        assertTrue(zipEntries.contains("ynf-yonbip-fi/module.xml"));
+        assertTrue(zipEntries.contains("ynf-yonbip-fi/version/"));
+        assertTrue(zipEntries.contains("ynf-yonbip-fi/version/private_version.json"));
+        assertTrue(extractedModuleXml.contains("<nginx_mode>ucf</nginx_mode>"));
+        assertTrue(extractedPrivateVer.contains("\"project\":\"ynf-yonbip-fi\""));
+        assertTrue(zipEntries.stream().anyMatch(name -> name.matches("ynf-yonbip-fi/\\d{8}-\\d{6}/index\\.html")));
+        assertTrue(zipEntries.stream().anyMatch(name -> name.matches("ynf-yonbip-fi/\\d{8}-\\d{6}/assets/app\\.js")));
+        assertTrue(zipEntries.stream().anyMatch(name -> name.matches("ynf-yonbip-fi/\\d{8}-\\d{6}/package\\.json")));
+        assertTrue(zipEntries.stream().anyMatch(name -> name.matches("ynf-yonbip-fi/\\d{8}-\\d{6}/version\\.json")));
         assertFalse(zipEntries.stream().anyMatch(name -> name.endsWith(".DS_Store")));
 
         // 3. Sync DB scripts and purge stray .DS_Store files under package/
@@ -215,10 +228,11 @@ public class YprArtifactCollectorAndCtlTest {
                 entries.add(entry.getName());
             }
         }
+        assertTrue("Must include explicit directory entry for v1 queryModuleXmlPath", entries.contains("i-fi-demo/"));
         assertTrue(entries.contains("i-fi-demo/module.xml"));
         assertTrue(entries.contains("i-fi-demo/version/private_version.json"));
         assertTrue(entries.contains("i-fi-demo/20261210/index.js"));
-        assertTrue(entries.contains("module.xml"));
+        assertFalse("Must not pollute yonyoucloud-buildproduct zip root with extra module.xml", entries.contains("module.xml"));
         assertFalse(entries.contains("package.json"));
     }
 

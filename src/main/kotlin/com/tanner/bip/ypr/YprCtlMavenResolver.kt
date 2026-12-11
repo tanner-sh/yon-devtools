@@ -305,11 +305,32 @@ object YprCtlMavenResolver {
 
         if (SystemInfo.isWindows) {
             val cmdShim = shimDir.resolve("mvn.cmd")
-            val content = "@echo off\r\n\"$realMvnStr\" $trackingFlag -s \"$settingsStr\" %*\r\n"
+            val content = buildString {
+                append("@echo off\r\n")
+                append("\"$realMvnStr\" $trackingFlag -s \"$settingsStr\" %*\r\n")
+                append("set YPR_MVN_RC=%ERRORLEVEL%\r\n")
+                append("if exist \"output\" del /s /q \"output\\_disabled_\" >nul 2>&1\r\n")
+                append("exit /b %YPR_MVN_RC%\r\n")
+            }
             Files.writeString(cmdShim, content, StandardCharsets.UTF_8)
         } else {
             val shShim = shimDir.resolve("mvn")
-            val content = "#!/bin/sh\nexec \"$realMvnStr\" $trackingFlag -s \"$settingsStr\" \"$@\"\n"
+            val content = buildString {
+                append("#!/bin/sh\n")
+                append("\"$realMvnStr\" $trackingFlag -s \"$settingsStr\" \"$@\"\n")
+                append("rc=\$?\n")
+                append("for arg in \"\$@\"; do\n")
+                append("  case \"\$arg\" in\n")
+                append("    -DoutputDirectory=*)\n")
+                append("      outDir=\"\${arg#-DoutputDirectory=}\"\n")
+                append("      if [ -n \"\$outDir\" ] && [ -d \"\$outDir\" ]; then\n")
+                append("        find \"\$outDir\" -name '_disabled_' -type f -delete 2>/dev/null || true\n")
+                append("      fi\n")
+                append("      ;;\n")
+                append("  esac\n")
+                append("done\n")
+                append("exit \$rc\n")
+            }
             Files.writeString(shShim, content, StandardCharsets.UTF_8)
             runCatching {
                 val perms = Files.getPosixFilePermissions(shShim).toMutableSet()

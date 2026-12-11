@@ -39,6 +39,26 @@ object YprProductYamlModel {
         "R2_2302", "R1_2212", "R5_2312", "R1_2211",
         "R1_2205", "R1_2207", "R1_2208", "R1_2209", "R1_22011", "YonBIP202"
     )
+    private val FIXED_VERSION_INNER_CODES: Map<String, String> = mapOf(
+        "iuap.V6.R5_2312" to "0006052312",
+        "YonBIP.V3.R5_2312" to "0103052312",
+        "p.V3.R5_2312" to "0303052312",
+        "c.V3.R5_2312" to "0403052312",
+        "i.V3.R5_2312" to "0503052312",
+        "iuap.V6.R6_2407" to "0006062407",
+        "YonBIP.V3.R6_2407" to "0103062407",
+        "p.V3.R6_2407" to "0303062407",
+        "c.V3.R6_2407" to "0403062407",
+        "i.V3.R6_2407" to "0503062407"
+    )
+    private val PRODUCT_LINE_INNER_PREFIX: Map<String, String> = mapOf(
+        "iuap" to "00",
+        "yonbip" to "01",
+        "p" to "03",
+        "c" to "04",
+        "i" to "05",
+        "tc" to "06"
+    )
     private val ECO_PARENT_MAJOR_REGEX = Regex(
         "<artifactId>\\s*yonbip-eco-parent\\s*</artifactId>\\s*<version>\\s*(\\d+)\\.",
         RegexOption.DOT_MATCHES_ALL
@@ -475,13 +495,15 @@ object YprProductYamlModel {
             if (localYmsJsonPath != null) {
                 val normalizedPath = localYmsJsonPath.toAbsolutePath().toString().replace("\\", "\\\\")
                 appendLine("yms.config.path=$normalizedPath")
+                if (config.ymsConfig.ymsConsoleUrl.isNotBlank()) {
+                    appendLine("yms.console.url=${config.ymsConfig.ymsConsoleUrl.trim()}")
+                    appendLine("yms.console.accessKey=${config.ymsConfig.ymsConsoleAccessKey.trim()}")
+                    appendLine("yms.console.accessSecret=${config.ymsConfig.ymsConsoleAccessSecret.trim()}")
+                }
             }
-            if (config.ymsConfig.ymsConsoleUrl.isNotBlank()) {
-                appendLine("yms.console.url=${config.ymsConfig.ymsConsoleUrl.trim()}")
-                appendLine("yms.console.env=${config.ymsConfig.ymsConsoleEnv.ifBlank { "dev" }}")
-                appendLine("yms.console.accessKey=${config.ymsConfig.ymsConsoleAccessKey.trim()}")
-                appendLine("yms.console.accessSecret=${config.ymsConfig.ymsConsoleAccessSecret.trim()}")
-            }
+            // Keep yms.console.env for patch metadata while omitting yms.console.url when localYmsJsonPath is absent,
+            // preventing legacy v1 iuap-ypr-ctl from calling the deprecated V3 `/api/v2/ymsConfig/installer/generator/config` (HTTP 404 on V5/V6).
+            appendLine("yms.console.env=${config.ymsConfig.ymsConsoleEnv.ifBlank { "dev" }}")
             appendLine("productLine=$lineCode")
             appendLine("productLineName=${config.productLine.ifBlank { linePreset.lineName }}")
             appendLine("domain=${config.domainCloud.ifBlank { linePreset.domainCloud.ifBlank { "udm-domain" } }}")
@@ -498,34 +520,71 @@ object YprProductYamlModel {
         }
     }
 
+    /**
+     * Mirrors `com.yonyou.iuap.ypr.ctl.plugins.po.enums.YPRVersionEnum.getInnerCode(showVersion)` and
+     * `YPRUtils.calculationMarjorVersionInnerCode` / `calculationVersionInnerCode`:
+     * - R6 (`c.V3.R6_2407`) -> `majorVersion="V3"`, `version="R6_2407"`, `innerCode="0403062407"` (10 digits)
+     * - V5 (`c.5.0.2507`)   -> `majorVersion="5"`,  `version="0.2507"`,  `innerCode="10405002507"` (11 digits, leading `1`)
+     * - V6 (`c.6.0.2605`)   -> `majorVersion="6"`,  `version="0.2605"`,  `innerCode="10406002605"` (11 digits, leading `1`)
+     */
+    @JvmStatic
+    @JvmOverloads
+    fun computeInnerCode(showVersion: String, fallbackProductLineCode: String = "c"): String =
+        splitVersionAndInnerCode(showVersion, fallbackProductLineCode).third
+
     internal fun splitVersionAndInnerCode(showVersion: String, productLineCode: String): Triple<String, String, String> {
-        val linePrefixNum = when (productLineCode.lowercase()) {
-            "p" -> "03"
-            "i" -> "05"
-            else -> "04"
+        val cleanShow = showVersion.trim()
+        val parts = cleanShow.split(".").filter { it.isNotEmpty() }
+        val resolvedLine = (parts.firstOrNull()?.takeIf { PRODUCT_LINE_INNER_PREFIX.containsKey(it.lowercase()) }
+            ?: productLineCode.trim().ifEmpty { "c" })
+        val basePrefix = PRODUCT_LINE_INNER_PREFIX[resolvedLine.lowercase()] ?: "04"
+
+        FIXED_VERSION_INNER_CODES[cleanShow]?.let { fixedInner ->
+            val maj = parts.getOrNull(1) ?: "V3"
+            val ver = if (parts.size >= 3) parts.drop(2).joinToString(".") else "R6_2407"
+            return Triple(maj, ver, fixedInner)
         }
-        val stripped = showVersion.trim().removePrefix("$productLineCode.")
-        val segments = stripped.split(".")
+
+        if (parts.size >= 3 && PRODUCT_LINE_INNER_PREFIX.containsKey(parts[0].lowercase())) {
+            val seg1 = parts[1]
+            return if (seg1.contains('V', ignoreCase = true)) {
+                val maj = seg1
+                val ver = parts.drop(2).joinToString(".")
+                val majInner = formatInnerCodeDigits(maj, maxDigits = 2, padWidth = 2, fallback = 3)
+                val verInner = formatInnerCodeDigits(ver, maxDigits = 6, padWidth = 6, fallback = 62407)
+                Triple(maj, ver, "$basePrefix$majInner$verInner")
+            } else {
+                val maj = seg1
+                val ver = parts.drop(2).joinToString(".")
+                val majInner = formatInnerCodeDigits(maj, maxDigits = 2, padWidth = 2, fallback = 5)
+                val verInner = formatInnerCodeDigits(ver, maxDigits = 6, padWidth = 6, fallback = 2507)
+                Triple(maj, ver, "1$basePrefix$majInner$verInner")
+            }
+        }
+
+        val stripped = cleanShow.removePrefix("$productLineCode.")
         return when {
-            stripped.startsWith("V3.R6_2407") || showVersion.contains("R6_2407") ->
-                Triple("V3", "R6_2407", "${linePrefixNum}03062407")
-            stripped.startsWith("V3.R5_2312") || showVersion.contains("R5_2312") ->
-                Triple("V3", "R5_2312", "${linePrefixNum}03052312")
-            segments.size == 3 && segments[0].all { it.isDigit() } && segments[1].all { it.isDigit() } -> {
-                // e.g. 5.0.2507 -> majorVersion="5.0", version="2507", innerCode="0405002507"
-                val majNum = segments[0].padStart(2, '0')
-                val minNum = segments[1].padStart(2, '0')
-                val mile = segments[2]
-                val mileDigits = mile.filter { it.isDigit() }.takeLast(4).padStart(4, '0')
-                Triple("${segments[0]}.${segments[1]}", mile, "$linePrefixNum$majNum$minNum$mileDigits")
+            stripped.contains("R6_2407") -> Triple("V3", "R6_2407", "${basePrefix}03062407")
+            stripped.contains("R5_2312") -> Triple("V3", "R5_2312", "${basePrefix}03052312")
+            else -> {
+                val sub = stripped.split(".")
+                if (sub.size >= 2 && !sub[0].contains('V', ignoreCase = true) && sub[0].any { it.isDigit() }) {
+                    val maj = sub[0]
+                    val ver = sub.drop(1).joinToString(".")
+                    val majInner = formatInnerCodeDigits(maj, maxDigits = 2, padWidth = 2, fallback = 5)
+                    val verInner = formatInnerCodeDigits(ver, maxDigits = 6, padWidth = 6, fallback = 2507)
+                    Triple(maj, ver, "1$basePrefix$majInner$verInner")
+                } else {
+                    Triple("V3", stripped.ifEmpty { "R6_2407" }, "${basePrefix}03062407")
+                }
             }
-            segments.size >= 2 -> {
-                val maj = segments.first()
-                val ver = segments.drop(1).joinToString(".")
-                Triple(maj, ver, "${linePrefixNum}03062407")
-            }
-            else -> Triple("V3", stripped.ifEmpty { "R6_2407" }, "${linePrefixNum}03062407")
         }
+    }
+
+    private fun formatInnerCodeDigits(raw: String, maxDigits: Int, padWidth: Int, fallback: Int): String {
+        val digits = raw.filter { it.isDigit() }
+        val num = if (digits.isEmpty()) fallback else digits.take(maxDigits).toIntOrNull() ?: fallback
+        return num.toString().padStart(padWidth, '0')
     }
 
     /**

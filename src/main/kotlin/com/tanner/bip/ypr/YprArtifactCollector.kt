@@ -1,5 +1,8 @@
 package com.tanner.bip.ypr
 
+import com.google.gson.GsonBuilder
+import com.google.gson.JsonObject
+import com.google.gson.JsonParser
 import com.intellij.execution.configurations.GeneralCommandLine
 import com.intellij.openapi.progress.ProgressIndicator
 import com.intellij.openapi.project.Project
@@ -7,15 +10,14 @@ import com.tanner.base.BusinessException
 import com.tanner.base.YonDevToolsPaths
 import com.tanner.bip.client.BipEndpointResolver
 import com.tanner.bip.client.BipHttpClient
+import com.tanner.bip.config.BipCredentialStore
 import com.tanner.bip.config.BipProjectSettings
 import com.tanner.bip.deps.BipFrontendDepsService
 import com.tanner.bip.deps.BipFrontendProjectScanner
 import com.tanner.bip.deps.BipMavenRunner
 import com.tanner.bip.deps.BipMavenSettingsService
 import com.tanner.bip.deps.BipProcessConsoleRunner
-import com.tanner.bip.script.EngineScriptDownloader
 import com.tanner.bip.yms.YmsWorkspaceScanner
-import java.io.File
 import java.nio.charset.StandardCharsets
 import java.nio.file.FileVisitResult
 import java.nio.file.Files
@@ -23,6 +25,9 @@ import java.nio.file.Path
 import java.nio.file.SimpleFileVisitor
 import java.nio.file.StandardCopyOption
 import java.nio.file.attribute.BasicFileAttributes
+import java.time.LocalDateTime
+import java.time.format.DateTimeFormatter
+import java.util.TreeSet
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 import kotlin.io.path.exists
@@ -35,6 +40,10 @@ import kotlin.io.path.isRegularFile
  */
 object YprArtifactCollector {
 
+    const val LOCAL_YMS_APPS_DIR_REL: String = "setup/.yms-apps"
+    private val FE_VERSION_TS_FORMATTER: DateTimeFormatter = DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss")
+    private val COMPACT_GSON = GsonBuilder().disableHtmlEscaping().serializeNulls().create()
+
     @JvmStatic
     @JvmOverloads
     @Throws(BusinessException::class)
@@ -46,7 +55,8 @@ object YprArtifactCollector {
         workspaceRoot: Path,
         indicator: ProgressIndicator? = null,
         scriptSourceDirectory: Path? = null,
-        sqlModules: List<BipSqlModuleScanner.SqlScriptModule> = emptyList()
+        sqlModules: List<BipSqlModuleScanner.SqlScriptModule> = emptyList(),
+        legacyV1Jar: Boolean = false
     ) {
         Files.createDirectories(discDirectory.resolve("package"))
         Files.createDirectories(discDirectory.resolve("scripts"))
@@ -59,11 +69,11 @@ object YprArtifactCollector {
         }
         if (sqlModules.isNotEmpty()) {
             indicator?.text = "正在归集引擎脚本模块 (${sqlModules.size} 项)…"
-            stageSqlScriptModules(sqlModules, discDirectory)
+            stageSqlScriptModules(sqlModules, discDirectory, legacyV1Jar)
         }
 
         // 1. Sync explicit or default workspace raw script directory (preserving YPR top-level subdirs like 0270_iuap_metadata/)
-        stageWorkspaceAndExternalScripts(workspaceRoot, discDirectory, scriptSourceDirectory)
+        stageWorkspaceAndExternalScripts(workspaceRoot, discDirectory, scriptSourceDirectory, legacyV1Jar)
 
         // 2. Sync per-module database scripts if present
         backendModules.forEach { ms ->
@@ -72,23 +82,54 @@ object YprArtifactCollector {
                     syncDatabaseScripts(modDb, discDirectory.resolve("scripts/db"))
                 }
             }
-            // Also stage per-module DB scripts under package/<moduleName>/db/<moduleName>/ (official YPR layout)
-            val moduleScriptsDir = listOf(
-                ms.moduleDir.resolve("scripts"),
-                ms.rootParentPomDir.resolve("scripts")
-            ).firstOrNull { it.resolve("db/DBDescribe.xml").isRegularFile() || it.resolve("DBDescribe.xml").isRegularFile() }
-            if (moduleScriptsDir != null) {
-                val targetModDb = discDirectory.resolve("package").resolve(ms.moduleName).resolve("db").resolve(ms.moduleName)
-                syncDatabaseScripts(moduleScriptsDir, targetModDb)
-            }
+            stageBackendModulePackageDbScripts(ms, discDirectory, legacyV1Jar)
         }
 
-        // Pre-fetch YMS config JSON into setup/yms.json so v1 iuap-ypr-ctl works against V5/V6 confcenter v2
-        val backendNames = backendModules.map { it.moduleName }.distinct()
-        prefetchDiscYmsJson(project, discDirectory, backendNames, indicator)
+        // 3. Pre-fetch per-application YMS `[{"treeVo": ...}]` configs (`generate/ymsjson`, `onlyModule=true`)
+        val allSelectedAppCodes = buildList {
+            backendModules.forEach { add(it.moduleName) }
+            frontendProjects.forEach { add(it.moduleCode.ifBlank { it.name }) }
+            sqlModules.forEach { add(it.moduleCode) }
+        }.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        prefetchDiscYmsJson(project, discDirectory, allSelectedAppCodes, indicator)
 
         purgeDsStoreFiles(discDirectory.resolve("package"))
         purgeDsStoreFiles(discDirectory.resolve("scripts"))
+    }
+
+    @JvmStatic
+    fun stageBackendModulePackageDbScripts(
+        ms: YmsWorkspaceScanner.YmsMicroserviceProject,
+        discDirectory: Path,
+        legacyV1Jar: Boolean
+    ) {
+        val pkgDbRoot = discDirectory.resolve("package").resolve(ms.moduleName).resolve("db")
+        YonDevToolsPaths.deleteRecursivelyQuietly(pkgDbRoot)
+
+        val moduleScriptsDir = listOf(
+            ms.moduleDir.resolve("scripts"),
+            ms.rootParentPomDir.resolve("scripts")
+        ).firstOrNull {
+            it.resolve("db/DBDescribe.xml").isRegularFile() || it.resolve("DBDescribe.xml").isRegularFile()
+        } ?: return
+
+        if (legacyV1Jar) {
+            // v1 copies `package/<mod>/db/*` directly into `Application/<mod>/.../resources/db/*`
+            val srcDbDir = if (moduleScriptsDir.resolve("db/DBDescribe.xml").isRegularFile()) {
+                moduleScriptsDir.resolve("db")
+            } else {
+                moduleScriptsDir
+            }
+            syncDatabaseScripts(srcDbDir, pkgDbRoot)
+        } else {
+            // v2 copies `package/<mod>/db/<mod>/db/*` into `Application/<mod>/.../resources/db/*`
+            val targetModDb = pkgDbRoot.resolve(ms.moduleName)
+            if (moduleScriptsDir.resolve("db/DBDescribe.xml").isRegularFile()) {
+                syncDatabaseScripts(moduleScriptsDir, targetModDb)
+            } else {
+                syncDatabaseScripts(moduleScriptsDir, targetModDb.resolve("db"))
+            }
+        }
     }
 
     /**
@@ -140,61 +181,88 @@ object YprArtifactCollector {
     }
 
     /**
-     * Aligned bit-for-bit with official YonCode (`Xoe` -> `kUe` + `RUe`):
-     * Stages each `<pkgCode>-scripts` (`<service_type>sql</service_type>`) module into:
-     * - `<discDirectory>/package/<moduleCode>/module.xml`
-     * - `<discDirectory>/package/<moduleCode>/db/<moduleCode>/...` (copied from `<moduleDir>/scripts/`)
+     * Stages each `<pkgCode>-scripts` (`<service_type>sql</service_type>`) module according to the active YPR engine:
+     * - **v2 (`legacyV1Jar == false`)**: official YonCode layout `package/<code >/module.xml` + `package/<code >/db/<code >/db/...`
+     * - **v1 (`legacyV1Jar == true`)**: `package/<code >/<code >.zip` (containing `module.xml`, eliminating 4x
+     *   `ZipException: zip END header not found` in `YPRUtils.queryModuleXmlPath`) + `package/<code >/db/...`
+     *   (so `DBDescribe.xml` lands directly at `Application/<code >/.../resources/db/DBDescribe.xml`).
      */
     @JvmStatic
+    @JvmOverloads
     fun stageSqlScriptModules(
         sqlModules: List<BipSqlModuleScanner.SqlScriptModule>,
-        discDirectory: Path
+        discDirectory: Path,
+        legacyV1Jar: Boolean = false
     ): Int {
         var totalCopied = 0
         for (sqlMod in sqlModules) {
             val code = sqlMod.moduleCode.trim()
             if (code.isEmpty()) continue
             val pkgModDir = discDirectory.resolve("package").resolve(code)
+            YonDevToolsPaths.deleteRecursivelyQuietly(pkgModDir)
             Files.createDirectories(pkgModDir)
 
-            val targetDbDir = pkgModDir.resolve("db").resolve(code)
-            YonDevToolsPaths.deleteRecursivelyQuietly(targetDbDir)
-            Files.createDirectories(targetDbDir)
-
             val srcScriptsSubDir = sqlMod.moduleDir.resolve("scripts")
-            totalCopied += when {
-                srcScriptsSubDir.isDirectory() -> syncDatabaseScripts(srcScriptsSubDir, targetDbDir)
-                sqlMod.moduleDir.resolve("db").isDirectory() ->
-                    syncDatabaseScripts(sqlMod.moduleDir.resolve("db"), targetDbDir.resolve("db"))
-                else -> 0
+            if (legacyV1Jar) {
+                val targetDbDir = pkgModDir.resolve("db")
+                Files.createDirectories(targetDbDir)
+                totalCopied += when {
+                    srcScriptsSubDir.resolve("db").isDirectory() ->
+                        syncDatabaseScripts(srcScriptsSubDir.resolve("db"), targetDbDir)
+                    sqlMod.moduleDir.resolve("db").isDirectory() ->
+                        syncDatabaseScripts(sqlMod.moduleDir.resolve("db"), targetDbDir)
+                    srcScriptsSubDir.isDirectory() ->
+                        syncDatabaseScripts(srcScriptsSubDir, targetDbDir)
+                    else -> 0
+                }
+            } else {
+                val targetDbDir = pkgModDir.resolve("db").resolve(code)
+                Files.createDirectories(targetDbDir)
+                totalCopied += when {
+                    srcScriptsSubDir.isDirectory() -> syncDatabaseScripts(srcScriptsSubDir, targetDbDir)
+                    sqlMod.moduleDir.resolve("db").isDirectory() ->
+                        syncDatabaseScripts(sqlMod.moduleDir.resolve("db"), targetDbDir.resolve("db"))
+                    else -> 0
+                }
             }
 
             val srcModuleXml = sqlMod.moduleDir.resolve("module.xml")
-            val destModuleXml = pkgModDir.resolve("module.xml")
-            if (srcModuleXml.isRegularFile()) {
-                Files.copy(srcModuleXml, destModuleXml, StandardCopyOption.REPLACE_EXISTING)
+            val moduleXmlContent = if (srcModuleXml.isRegularFile()) {
+                Files.readString(srcModuleXml, StandardCharsets.UTF_8)
             } else {
                 val desc = sqlMod.description.ifBlank { code }
-                val synthetic = """<?xml version="1.0" encoding="UTF-8"?>
+                """<?xml version="1.0" encoding="UTF-8"?>
 <module name="$code" description="$desc">
   <service_type>sql</service_type>
 </module>
 """
-                Files.writeString(destModuleXml, synthetic, StandardCharsets.UTF_8)
+            }
+
+            if (legacyV1Jar) {
+                val sqlZip = pkgModDir.resolve("$code.zip")
+                ZipOutputStream(Files.newOutputStream(sqlZip), StandardCharsets.UTF_8).use { zos ->
+                    zos.putNextEntry(ZipEntry("module.xml"))
+                    zos.write(moduleXmlContent.toByteArray(StandardCharsets.UTF_8))
+                    zos.closeEntry()
+                }
+            } else {
+                Files.writeString(pkgModDir.resolve("module.xml"), moduleXmlContent, StandardCharsets.UTF_8)
             }
         }
         return totalCopied
     }
 
     @JvmStatic
+    @JvmOverloads
     @Throws(BusinessException::class)
     fun stageWorkspaceAndExternalScripts(
         workspaceRoot: Path,
         discDirectory: Path,
-        scriptSourceDirectory: Path? = null
+        scriptSourceDirectory: Path? = null,
+        legacyV1Jar: Boolean = false
     ) {
         if (scriptSourceDirectory != null) {
-            syncExternalScriptSourceToDisc(scriptSourceDirectory, discDirectory, workspaceRoot)
+            syncExternalScriptSourceToDisc(scriptSourceDirectory, discDirectory, workspaceRoot, legacyV1Jar)
         } else {
             val rawScriptsDir = workspaceRoot.resolve("scripts")
             if (rawScriptsDir.isDirectory() && !BipSqlModuleScanner.isSqlScriptModuleDirectory(rawScriptsDir)) {
@@ -209,11 +277,13 @@ object YprArtifactCollector {
     }
 
     @JvmStatic
+    @JvmOverloads
     @Throws(BusinessException::class)
     fun syncExternalScriptSourceToDisc(
         scriptSourceDir: Path?,
         discDirectory: Path,
-        workspaceRoot: Path? = null
+        workspaceRoot: Path? = null,
+        legacyV1Jar: Boolean = false
     ): Int {
         if (scriptSourceDir == null) return 0
         val normalizedSrc = scriptSourceDir.toAbsolutePath().normalize()
@@ -226,7 +296,7 @@ object YprArtifactCollector {
         }
         // If pointed at an official `<pkgCode>-scripts` SQL module, stage it into `package/<moduleCode>/`
         BipSqlModuleScanner.detectSqlModuleAt(normalizedSrc)?.let { sqlMod ->
-            return stageSqlScriptModules(listOf(sqlMod), discDirectory)
+            return stageSqlScriptModules(listOf(sqlMod), discDirectory, legacyV1Jar)
         }
         val targetScriptsDir = discDirectory.resolve("scripts").toAbsolutePath().normalize()
         if (normalizedSrc == targetScriptsDir || targetScriptsDir.startsWith(normalizedSrc)) {
@@ -237,35 +307,127 @@ object YprArtifactCollector {
     }
 
     /**
-     * Pre-fetches the merged YMS config center JSON (`yonbip_config.json`, `yms_middleware.json`, `module_config.json`)
-     * into `<discDirectory>/setup/yms.json` and updates `application.properties` with `yms.config.path=...`.
+     * Pre-fetches each application's YPR installer config tree (`[{"treeVo": ...}]`) from
+     * `POST /iuap-yms-manage/confcenter/api/v2/config/generate/ymsjson` (`onlyModule = true`)
+     * into `<discDirectory>/setup/.yms-apps/<appCode>.json`.
+     *
+     * Also deletes any legacy `setup/yms.json` (which was previously fetched from `config/new/file`) so
+     * `iuap-ypr-ctl` v1 does not place an unsplit `yms.json` at `Product/.../resources/yms.json`.
      * Best-effort: never aborts offline builds if the server is unreachable.
      */
     @JvmStatic
     fun prefetchDiscYmsJson(
         project: Project,
         discDirectory: Path,
-        backendModuleNames: List<String>,
+        applicationCodes: List<String>,
         indicator: ProgressIndicator? = null
     ): Path? {
-        if (backendModuleNames.isEmpty()) return null
-        val settings = BipProjectSettings.getInstance(project)
-        if (!settings.isPlatformConfigured(project)) return null
-        val origin = settings.effectiveYmsCloudOrigin(project)
-        val envCode = settings.state.envCode.ifBlank { "dev" }
-        val candidates = BipEndpointResolver.buildYmsConfigPullCandidateUrls(origin, envCode, backendModuleNames)
-
-        indicator?.text = "正在拉取平台 YMS 出盘配置 (setup/yms.json)…"
-        for (url in candidates) {
-            val raw = runCatching { BipHttpClient.getWithAkSk(project, url) }.getOrNull()
-            if (raw != null && raw.trimStart().startsWith("{") && !raw.contains("\"error_message\"")) {
-                val ymsJsonPath = discDirectory.resolve(YprProductYamlModel.LOCAL_YMS_JSON_REL)
-                Files.createDirectories(ymsJsonPath.parent)
-                Files.writeString(ymsJsonPath, raw, StandardCharsets.UTF_8)
-                // Re-sync application.properties so yms.config.path points to setup/yms.json
+        // Purge any stale legacy setup/yms.json from older plugin runs
+        val staleRootYms = discDirectory.resolve(YprProductYamlModel.LOCAL_YMS_JSON_REL)
+        if (staleRootYms.isRegularFile()) {
+            runCatching { Files.deleteIfExists(staleRootYms) }
+            runCatching {
                 val cfg = YprProductYamlModel.loadDiscConfig(discDirectory)
                 YprProductYamlModel.saveDiscConfig(discDirectory, cfg)
-                return ymsJsonPath
+            }
+        }
+
+        val cleanCodes = applicationCodes.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        if (cleanCodes.isEmpty()) return null
+
+        val discCfg = runCatching { YprProductYamlModel.loadDiscConfig(discDirectory) }.getOrNull()
+        val settings = BipProjectSettings.getInstance(project)
+        settings.hydrateFromVsCodeIfMissing(project)
+
+        val origin = discCfg?.ymsConfig?.ymsConsoleUrl?.trim()?.takeIf { it.isNotEmpty() }
+            ?: settings.effectiveYmsCloudOrigin(project).ifBlank { settings.effectiveWorkbenchOrigin(project) }
+        if (origin.isBlank()) return null
+
+        val envCode = discCfg?.ymsConfig?.ymsConsoleEnv?.trim()?.takeIf { it.isNotEmpty() }
+            ?: settings.state.envCode.ifBlank { "dev" }
+        val ak = discCfg?.ymsConfig?.ymsConsoleAccessKey?.trim()?.takeIf { it.isNotEmpty() }
+            ?: settings.state.accessKey.trim()
+        val sk = discCfg?.ymsConfig?.ymsConsoleAccessSecret?.trim()?.takeIf { it.isNotEmpty() }
+            ?: BipCredentialStore.getAccessSecret(project).trim()
+
+        val candidates = BipEndpointResolver.buildYprGenerateYmsJsonCandidateUrls(origin)
+        if (candidates.isEmpty()) return null
+
+        val appsDir = discDirectory.resolve(LOCAL_YMS_APPS_DIR_REL)
+        Files.createDirectories(appsDir)
+
+        indicator?.text = "正在拉取平台微服务出盘配置 (generate/ymsjson)…"
+        var anySaved = false
+        for (appCode in cleanCodes) {
+            val reqJson = buildGenerateYmsJsonRequestBody(listOf(appCode), envCode, onlyModule = true)
+            val treeArrayJson = fetchSingleAppYmsTreeJson(project, candidates, origin, reqJson, ak, sk)
+            if (!treeArrayJson.isNullOrBlank()) {
+                Files.writeString(appsDir.resolve("$appCode.json"), treeArrayJson, StandardCharsets.UTF_8)
+                anySaved = true
+            }
+        }
+        return if (anySaved) appsDir else null
+    }
+
+    @JvmStatic
+    fun buildGenerateYmsJsonRequestBody(
+        groupCodes: List<String>,
+        envCode: String,
+        onlyModule: Boolean = true
+    ): String {
+        val payload = LinkedHashMap<String, Any?>()
+        payload["exclusiveMiddleware"] = null
+        payload["groupCodes"] = groupCodes
+        payload["env"] = envCode.ifBlank { "dev" }
+        payload["onlyModule"] = onlyModule
+        return COMPACT_GSON.toJson(payload)
+    }
+
+    @JvmStatic
+    fun extractYmsTreeDataArrayJson(rawResponse: String?): String? {
+        val text = rawResponse?.trim().orEmpty()
+        if (text.isEmpty()) return null
+        return runCatching {
+            val elem = JsonParser.parseString(text)
+            when {
+                elem.isJsonArray -> if (elem.asJsonArray.size() > 0) COMPACT_GSON.toJson(elem) else null
+                elem.isJsonObject -> {
+                    val data = elem.asJsonObject.get("data") ?: return@runCatching null
+                    if (data.isJsonArray && data.asJsonArray.size() > 0) {
+                        COMPACT_GSON.toJson(data)
+                    } else {
+                        null
+                    }
+                }
+                else -> null
+            }
+        }.getOrNull()
+    }
+
+    private fun fetchSingleAppYmsTreeJson(
+        project: Project,
+        candidateUrls: List<String>,
+        origin: String,
+        requestJson: String,
+        accessKey: String,
+        accessSecret: String
+    ): String? {
+        if (accessKey.isNotEmpty() && accessSecret.isNotEmpty()) {
+            for (url in candidateUrls) {
+                val raw = runCatching {
+                    BipHttpClient.postJsonWithAkSk(url, requestJson, accessKey, accessSecret)
+                }.getOrNull()
+                val extracted = extractYmsTreeDataArrayJson(raw)
+                if (extracted != null) return extracted
+            }
+        }
+        for (url in candidateUrls) {
+            val resp = runCatching {
+                BipHttpClient.postJsonBytesWithCookie(project, url, requestJson, origin)
+            }.getOrNull()
+            if (resp != null && resp.statusCode in 200..299) {
+                val extracted = extractYmsTreeDataArrayJson(resp.bodyAsUtf8())
+                if (extracted != null) return extracted
             }
         }
         return null
@@ -427,57 +589,170 @@ object YprArtifactCollector {
         val zipPath = targetAppDir.resolve("$cleanCode.zip")
 
         val isYonyouBuildProduct = outputBuildDir.fileName?.toString() == "yonyoucloud-buildproduct"
-        val effectiveDomain = domainKey.trim().ifEmpty { cleanCode.removeSuffix("-fe") }
+        val effectiveDomain = domainKey.trim().ifEmpty {
+            if (cleanCode.startsWith("ynf-")) cleanCode else cleanCode.removeSuffix("-fe").ifEmpty { cleanCode }
+        }
+        val pkgJson = feDirectory.resolve("package.json")
+        val isMdfProject = isYonyouBuildProduct || inferFrontendNginxMode(feDirectory, cleanCode) == "mdf"
+        val moduleXmlBytes = resolveFrontendModuleXmlBytes(feDirectory, outputBuildDir, cleanCode, effectiveDomain)
 
         ZipOutputStream(Files.newOutputStream(zipPath), StandardCharsets.UTF_8).use { zos ->
             val addedEntries = HashSet<String>()
 
-            // 1. Add built static assets
-            Files.walkFileTree(outputBuildDir, object : SimpleFileVisitor<Path>() {
-                override fun visitFile(file: Path, attrs: BasicFileAttributes): FileVisitResult {
-                    if (file.fileName?.toString() == ".DS_Store") {
-                        return FileVisitResult.CONTINUE
-                    }
-                    val rel = outputBuildDir.relativize(file).toString().replace('\\', '/')
-                    if (rel.isNotEmpty() && addedEntries.add(rel)) {
-                        zos.putNextEntry(ZipEntry(rel))
-                        Files.copy(file, zos)
+            fun ensureZipDir(dirPath: String) {
+                val trimmed = dirPath.trim('/').replace('\\', '/')
+                if (trimmed.isEmpty()) return
+                val segments = trimmed.split('/')
+                val acc = StringBuilder()
+                for (seg in segments) {
+                    if (seg.isEmpty()) continue
+                    acc.append(seg).append('/')
+                    val entryName = acc.toString()
+                    if (addedEntries.add(entryName)) {
+                        zos.putNextEntry(ZipEntry(entryName))
                         zos.closeEntry()
                     }
-                    return FileVisitResult.CONTINUE
                 }
-            })
-
-            // 2. Ensure package.json at root if not a yonyoucloud-buildproduct bundle
-            val pkgJson = feDirectory.resolve("package.json")
-            if (!isYonyouBuildProduct && pkgJson.isRegularFile() && addedEntries.add("package.json")) {
-                zos.putNextEntry(ZipEntry("package.json"))
-                Files.copy(pkgJson, zos)
-                zos.closeEntry()
             }
 
-            // 3. Ensure module.xml at root (required by both v1 and v2 YPR ctl extractors)
-            val existingModuleXml = listOf(
-                outputBuildDir.resolve("module.xml"),
-                outputBuildDir.resolve(effectiveDomain).resolve("module.xml"),
-                feDirectory.resolve("module.xml"),
-                feDirectory.resolve("yonyoucloud-buildproduct/module.xml")
-            ).firstOrNull { it.isRegularFile() }
-
-            if (addedEntries.add("module.xml")) {
-                zos.putNextEntry(ZipEntry("module.xml"))
-                if (existingModuleXml != null) {
-                    Files.copy(existingModuleXml, zos)
-                } else {
-                    val syntheticXml = """<?xml version="1.0" encoding="UTF-8"?>
-<module name="$cleanCode" context="/$cleanCode" type="fe"/>
-"""
-                    zos.write(syntheticXml.toByteArray(StandardCharsets.UTF_8))
+            fun putBytesEntry(entryPath: String, bytes: ByteArray) {
+                val normalized = entryPath.trimStart('/').replace('\\', '/')
+                if (normalized.isEmpty()) return
+                val slashIdx = normalized.lastIndexOf('/')
+                if (slashIdx > 0) {
+                    ensureZipDir(normalized.substring(0, slashIdx))
                 }
-                zos.closeEntry()
+                if (addedEntries.add(normalized)) {
+                    zos.putNextEntry(ZipEntry(normalized))
+                    zos.write(bytes)
+                    zos.closeEntry()
+                }
+            }
+
+            fun putFileEntry(entryPath: String, file: Path) {
+                val normalized = entryPath.trimStart('/').replace('\\', '/')
+                if (normalized.isEmpty()) return
+                val slashIdx = normalized.lastIndexOf('/')
+                if (slashIdx > 0) {
+                    ensureZipDir(normalized.substring(0, slashIdx))
+                }
+                if (addedEntries.add(normalized)) {
+                    zos.putNextEntry(ZipEntry(normalized))
+                    Files.copy(file, zos)
+                    zos.closeEntry()
+                }
+            }
+
+            if (isYonyouBuildProduct) {
+                // Preserve `yonyoucloud-buildproduct` layout (<domainKey>/<ts>/..., <domainKey>/module.xml, <domainKey>/version/private_version.json)
+                // with explicit directory entries so both v1 YPRUtils.queryModuleXmlPath and v2 parse `<domainKey>/module.xml` directly.
+                val sortedDirs = TreeSet<String>()
+                val sortedFiles = ArrayList<Pair<String, Path>>()
+                Files.walkFileTree(outputBuildDir, object : SimpleFileVisitor<Path>() {
+                    override fun preVisitDirectory(dir: Path, attrs: BasicFileAttributes): FileVisitResult {
+                        if (dir != outputBuildDir) {
+                            val relDir = outputBuildDir.relativize(dir).toString().replace('\\', '/')
+                            if (relDir.isNotEmpty()) sortedDirs.add(relDir)
+                        }
+                        return FileVisitResult.CONTINUE
+                    }
+
+                    override fun visitFile(file: Path, attrs: BasicFileAttributes): FileVisitResult {
+                        if (file.fileName?.toString() != ".DS_Store") {
+                            val rel = outputBuildDir.relativize(file).toString().replace('\\', '/')
+                            if (rel.isNotEmpty()) sortedFiles.add(rel to file)
+                        }
+                        return FileVisitResult.CONTINUE
+                    }
+                })
+                sortedDirs.forEach(::ensureZipDir)
+                sortedFiles.sortedBy { it.first }.forEach { (rel, file) -> putFileEntry(rel, file) }
+                putBytesEntry("$effectiveDomain/module.xml", moduleXmlBytes)
+            } else {
+                // Wrap dist/ or build/ (YNF / TNE / Web) in official `yonyoucloud-buildproduct` versioned hierarchy:
+                // <root>/<yyyyMMdd-HHmmss>/* + package.json + module.xml + version.json
+                // <root>/module.xml
+                // <root>/version/private_version.json
+                val versionTs = LocalDateTime.now().format(FE_VERSION_TS_FORMATTER)
+                val versionObj = JsonObject().apply {
+                    addProperty("version", versionTs)
+                    addProperty("buildEnv", "")
+                    addProperty("env", "")
+                    addProperty("project", cleanCode)
+                    addProperty("isMdf", isMdfProject)
+                    addProperty("isCi", true)
+                }
+                val versionJsonBytes = COMPACT_GSON.toJson(versionObj).toByteArray(StandardCharsets.UTF_8)
+
+                ensureZipDir(effectiveDomain)
+                ensureZipDir("$effectiveDomain/$versionTs")
+
+                val sortedFiles = ArrayList<Pair<String, Path>>()
+                Files.walkFileTree(outputBuildDir, object : SimpleFileVisitor<Path>() {
+                    override fun visitFile(file: Path, attrs: BasicFileAttributes): FileVisitResult {
+                        if (file.fileName?.toString() != ".DS_Store") {
+                            val rel = outputBuildDir.relativize(file).toString().replace('\\', '/')
+                            if (rel.isNotEmpty()) sortedFiles.add(rel to file)
+                        }
+                        return FileVisitResult.CONTINUE
+                    }
+                })
+                sortedFiles.sortedBy { it.first }.forEach { (rel, file) ->
+                    putFileEntry("$effectiveDomain/$versionTs/$rel", file)
+                }
+                if (pkgJson.isRegularFile()) {
+                    putFileEntry("$effectiveDomain/$versionTs/package.json", pkgJson)
+                }
+                putBytesEntry("$effectiveDomain/$versionTs/module.xml", moduleXmlBytes)
+                putBytesEntry("$effectiveDomain/$versionTs/version.json", versionJsonBytes)
+                putBytesEntry("$effectiveDomain/module.xml", moduleXmlBytes)
+                ensureZipDir("$effectiveDomain/version")
+                putBytesEntry("$effectiveDomain/version/private_version.json", versionJsonBytes)
             }
         }
         return zipPath
+    }
+
+    private fun resolveFrontendModuleXmlBytes(
+        feDirectory: Path,
+        outputBuildDir: Path,
+        cleanCode: String,
+        effectiveDomain: String
+    ): ByteArray {
+        val existingModuleXml = listOf(
+            outputBuildDir.resolve(effectiveDomain).resolve("module.xml"),
+            outputBuildDir.resolve("module.xml"),
+            feDirectory.resolve("module.xml"),
+            feDirectory.resolve("yonyoucloud-buildproduct").resolve(effectiveDomain).resolve("module.xml"),
+            feDirectory.resolve("yonyoucloud-buildproduct/module.xml")
+        ).firstOrNull { it.isRegularFile() }
+        if (existingModuleXml != null) {
+            return Files.readAllBytes(existingModuleXml)
+        }
+        val nginxMode = inferFrontendNginxMode(feDirectory, cleanCode)
+        val syntheticXml = """<?xml version="1.0" encoding="utf-8"?>
+<module name="$cleanCode" description="$cleanCode">
+  <nginx_mode>$nginxMode</nginx_mode>
+</module>
+"""
+        return syntheticXml.toByteArray(StandardCharsets.UTF_8)
+    }
+
+    private fun inferFrontendNginxMode(feDirectory: Path, cleanCode: String): String {
+        if (cleanCode.startsWith("ynf-", ignoreCase = true)) {
+            return "ucf"
+        }
+        val pkgJson = feDirectory.resolve("package.json")
+        if (pkgJson.isRegularFile()) {
+            val content = runCatching { Files.readString(pkgJson, StandardCharsets.UTF_8) }.getOrDefault("")
+            if (content.contains("@mdf/")) return "mdf"
+            if (content.contains("@tinper/next") || content.contains("\"ynf")) return "ucf"
+        }
+        return if (cleanCode.endsWith("-fe", ignoreCase = true) && feDirectory.resolve("build.js").isRegularFile()) {
+            "mdf"
+        } else {
+            "ucf"
+        }
     }
 
     @JvmStatic
