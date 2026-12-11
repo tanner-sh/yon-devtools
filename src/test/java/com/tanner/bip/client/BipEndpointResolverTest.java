@@ -79,4 +79,31 @@ public class BipEndpointResolverTest {
                 mappingUrl
         );
     }
+
+    @Test
+    public void enforcesCookieOnlyEndpointsAndNormalizesSessionCookieHeaders() {
+        Assert.assertTrue(BipEndpointResolver.requiresSessionCookie(
+                "http://10.16.53.50/iuap-apcom-migration/project/git_upload/yds/download?projectCode=i-fi-fi-qsjk"
+        ));
+        Assert.assertTrue(BipEndpointResolver.requiresSessionCookie(
+                "https://c2.yonyoucloud.com/iuap-yonbuilder-designer/ybpro/engine/projectToZip?engineCode=demo"
+        ));
+        Assert.assertFalse(BipEndpointResolver.requiresSessionCookie(
+                "http://10.16.53.50/iuap-yms-manage/confcenter/api/v2/config/new/file?env=dev"
+        ));
+
+        // Rejects pre-login cookies lacking yht_access_token
+        Assert.assertNull(BipHttpClient.normalizeSessionCookieHeader("JSESSIONID=abc; _yht_code_uuid=123; rdbga=ZGVtbw=="));
+        Assert.assertNull(BipHttpClient.normalizeSessionCookieHeader("yht_access_token=   ; tenantid=t1"));
+
+        // Accepts full Cookie header containing yht_access_token or wraps bare token value
+        Assert.assertEquals(
+                "JSESSIONID=abc; yht_access_token=tok_999; tenantid=t1",
+                BipHttpClient.normalizeSessionCookieHeader("JSESSIONID=abc; yht_access_token=tok_999; tenantid=t1")
+        );
+        Assert.assertEquals(
+                "yht_access_token=bare_token_value_123",
+                BipHttpClient.normalizeSessionCookieHeader("  bare_token_value_123  ")
+        );
+    }
 }

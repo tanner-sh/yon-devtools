@@ -97,6 +97,9 @@ object BipHttpClient {
         rawUrl: String,
         extraHeaders: Map<String, String> = emptyMap()
     ): BinaryResponse {
+        if (BipEndpointResolver.requiresSessionCookie(rawUrl)) {
+            throw BusinessException("该工作台接口不支持 AK/SK (YYCToken) 鉴权，必须使用工作台登录会话 Cookie (yht_access_token)")
+        }
         val (ak, sk) = requireAkSk(project)
         val translatedUrl = BipEndpointResolver.translateEndpointUrl(rawUrl, BipEndpointResolver.AuthMode.AK_SK)
         val uri = URI.create(translatedUrl)
@@ -113,21 +116,23 @@ object BipHttpClient {
     }
 
     @JvmStatic
+    @JvmOverloads
     @Throws(BusinessException::class)
     fun getBytesWithCookie(
         project: Project,
         rawUrl: String,
-        originUrl: String
+        originUrl: String,
+        extraHeaders: Map<String, String> = emptyMap()
     ): BinaryResponse {
         val cookie = resolveCookieOrThrow(project, originUrl)
         val translated = BipEndpointResolver.translateEndpointUrl(rawUrl, BipEndpointResolver.AuthMode.COOKIE)
-        val req = HttpRequest.newBuilder(URI.create(translated))
+        val reqBuilder = HttpRequest.newBuilder(URI.create(translated))
             .timeout(Duration.ofMinutes(3))
             .GET()
             .header("Cookie", cookie)
             .header("Origin", BipEndpointResolver.normalizeOrigin(originUrl))
-            .build()
-        val resp = sendSafely(req, HttpResponse.BodyHandlers.ofByteArray())
+        extraHeaders.forEach { (k, v) -> reqBuilder.header(k, v) }
+        val resp = sendSafely(reqBuilder.build(), HttpResponse.BodyHandlers.ofByteArray())
         val contentType = resp.headers().firstValue("content-type").orElse("")
         return BinaryResponse(resp.statusCode(), contentType, resp.body())
     }
@@ -176,18 +181,50 @@ object BipHttpClient {
     @JvmStatic
     @Throws(BusinessException::class)
     fun resolveCookieOrThrow(project: Project, originUrl: String): String {
-        val fromCdp = cdpCookieResolver?.invoke(project, originUrl)?.trim().orEmpty()
+        val fromCdp = cdpCookieResolver?.invoke(project, originUrl)
+            ?.let(::normalizeSessionCookieHeader)
+            .orEmpty()
         if (fromCdp.isNotEmpty()) {
             BipCredentialStore.setSessionCookie(project, fromCdp)
             return fromCdp
         }
-        val stored = BipCredentialStore.getSessionCookie(project).trim()
-        if (stored.isNotEmpty()) {
-            return stored
+        val rawStored = BipCredentialStore.getSessionCookie(project).trim()
+        val normalizedStored = normalizeSessionCookieHeader(rawStored)
+        if (!normalizedStored.isNullOrEmpty()) {
+            return normalizedStored
+        }
+        if (rawStored.isNotEmpty()) {
+            BipCredentialStore.setSessionCookie(project, "")
         }
         throw BusinessException(
             "该接口需要工作台登录会话 Cookie (yht_access_token)。请先通过「打开联调工作台 (Chrome)」登录一次，或在旗舰版高级设置中填入会话 Cookie。"
         )
+    }
+
+    /**
+     * Validates that a Cookie header string carries a non-empty `yht_access_token` (aligned with official YonCode),
+     * or wraps a bare token string pasted manually by the user into `yht_access_token=<token>`.
+     * Rejects unauthenticated pre-login cookie snapshots (e.g. `rdbga` / `JSESSIONID` only).
+     */
+    @JvmStatic
+    fun normalizeSessionCookieHeader(rawCookie: String?): String? {
+        val trimmed = rawCookie?.trim()?.trimEnd(';')?.trim().orEmpty()
+        if (trimmed.isEmpty()) return null
+        if (!trimmed.contains('=')) {
+            return "${ChromeCdpLauncher.SESSION_TOKEN_COOKIE_NAME}=$trimmed"
+        }
+        val hasAccessToken = trimmed.split(';')
+            .any { segment ->
+                val eq = segment.indexOf('=')
+                if (eq <= 0) {
+                    false
+                } else {
+                    val name = segment.substring(0, eq).trim()
+                    val value = segment.substring(eq + 1).trim()
+                    name.equals(ChromeCdpLauncher.SESSION_TOKEN_COOKIE_NAME, ignoreCase = true) && value.isNotEmpty()
+                }
+            }
+        return if (hasAccessToken) trimmed else null
     }
 
     private fun requireAkSk(project: Project): Pair<String, String> {

@@ -103,9 +103,22 @@ public class ChromeCdpProtocolTest {
                 """).getAsJsonArray();
         assertNull(ChromeCdpLauncher.filterAndFormatCookiesForOrigin(rdbgaOnly, "https://c2.yonyoucloud.com"));
 
+        JsonArray preLoginCasOnly = JsonParser.parseString("""
+                [
+                  {"name": "rdbga", "value": "ZGVtbw==", "domain": "10.16.53.50", "path": "/"},
+                  {"name": "JSESSIONID", "value": "pre_login_sid", "domain": "10.16.53.50", "path": "/"},
+                  {"name": "_yht_code_uuid", "value": "uuid_1", "domain": "10.16.53.50", "path": "/"}
+                ]
+                """).getAsJsonArray();
+        assertNull("Pre-login cookies without yht_access_token must not be treated as authenticated session",
+                ChromeCdpLauncher.filterAndFormatCookiesForOrigin(preLoginCasOnly, "http://10.16.53.50"));
+
         JsonArray loggedIn = JsonParser.parseString("""
                 [
-                  {"name": "rdbga", "value": "ZGVtbw==", "domain": "c2.yonyoucloud.com"},
+                  {"name": "rdbga", "value": "ZGVtbw==", "domain": "c2.yonyoucloud.com", "path": "/"},
+                  {"name": "JSESSIONID", "value": "root_sid", "domain": "c2.yonyoucloud.com", "path": "/"},
+                  {"name": "JSESSIONID", "value": "cas_sid_should_skip", "domain": "c2.yonyoucloud.com", "path": "/cas"},
+                  {"name": "TGC", "value": "tgt_secret", "domain": "c2.yonyoucloud.com", "path": "/cas"},
                   {"name": "yht_access_token", "value": "tok_12345", "domain": ".yonyoucloud.com"},
                   {"name": "foreign_cookie", "value": "nope", "domain": ".otherdomain.com"}
                 ]
@@ -114,6 +127,9 @@ public class ChromeCdpProtocolTest {
         assertNotNull(formatted);
         assertTrue(formatted.contains("yht_access_token=tok_12345"));
         assertTrue(formatted.contains("rdbga=ZGVtbw=="));
+        assertTrue(formatted.contains("JSESSIONID=root_sid"));
+        assertFalse(formatted.contains("cas_sid_should_skip"));
+        assertFalse(formatted.contains("TGC="));
         assertFalse(formatted.contains("foreign_cookie"));
     }
 

@@ -4,6 +4,7 @@ import com.google.gson.JsonParser
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.vfs.LocalFileSystem
 import com.tanner.base.BusinessException
+import com.tanner.base.YonDevToolsPaths
 import com.tanner.bip.client.BipEndpointResolver
 import com.tanner.bip.client.BipHttpClient
 import com.tanner.bip.config.BipProjectSettings
@@ -50,6 +51,49 @@ object EngineScriptDownloader {
         return null
     }
 
+    /**
+     * Aligned with official YonCode: prefers `yonbuilder.json` (`pkgCode || code`), falling back to
+     * the workspace folder basename when no `yonbuilder.json` is present.
+     */
+    @JvmStatic
+    fun resolveDefaultProjectCode(workspaceRoot: Path): String {
+        return detectProjectCode(workspaceRoot)
+            ?: workspaceRoot.toAbsolutePath().normalize().fileName?.toString().orEmpty()
+    }
+
+    /**
+     * Resolves the active scripts directory in [workspaceRoot], recognizing both `<workspace>/scripts`
+     * and official YonCode's `<workspace>/<pkgCode>-scripts` layout.
+     */
+    @JvmStatic
+    fun resolveWorkspaceScriptsDir(workspaceRoot: Path): Path {
+        val standardDir = YonDevToolsPaths.defaultScriptsDir(workspaceRoot)
+        if (standardDir.isDirectory()) {
+            return standardDir
+        }
+        val pkgCode = detectProjectCode(workspaceRoot)
+        if (!pkgCode.isNullOrBlank()) {
+            val yoncodeScriptsDir = workspaceRoot.resolve("$pkgCode-scripts")
+            if (yoncodeScriptsDir.isDirectory()) {
+                return yoncodeScriptsDir
+            }
+        }
+        if (workspaceRoot.exists() && workspaceRoot.isDirectory()) {
+            val existingDashScripts = runCatching {
+                Files.list(workspaceRoot).use { stream ->
+                    stream.filter { it.isDirectory() && it.fileName.toString().endsWith("-scripts") }
+                        .sorted()
+                        .findFirst()
+                        .orElse(null)
+                }
+            }.getOrNull()
+            if (existingDashScripts != null) {
+                return existingDashScripts
+            }
+        }
+        return standardDir
+    }
+
     @JvmStatic
     fun parseProjectCodeFromJson(jsonContent: String): String? {
         return try {
@@ -92,9 +136,16 @@ object EngineScriptDownloader {
         }
         val url = buildDownloadUrl(origin, projectCode)
 
-        val response = tryDownloadWithAkSkOrCookieFallback(project, url, origin)
+        // Aligned with official YonCode (`useToken: true` on `/iuap-apcom-migration/project/git_upload/yds/download`):
+        // always authenticate via workbench session cookie (`yht_access_token` + tenant context), never AK/SK.
+        val response = BipHttpClient.getBytesWithCookie(
+            project = project,
+            rawUrl = url,
+            originUrl = origin,
+            extraHeaders = mapOf("Content-Type" to "application/zip")
+        )
         validateZipResponseOrThrow(response)
-        val count = extractZipSafely(response.body, targetDirectory)
+        val count = extractZipSafely(response.body, targetDirectory, projectCode)
         LocalFileSystem.getInstance().refreshAndFindFileByNioFile(targetDirectory)?.refresh(true, true)
         return count
     }
@@ -106,6 +157,11 @@ object EngineScriptDownloader {
             return
         }
         val bodyText = response.bodyAsUtf8().trim()
+        if (response.statusCode == 401 || response.statusCode == 403 || isHtmlLoginResponse(response.contentType, bodyText)) {
+            throw BusinessException(
+                "工作台登录会话 (yht_access_token) 已失效或未登录，请重新通过「打开联调工作台 (Chrome)」登录后再下载脚本"
+            )
+        }
         val parsedMsg = extractJsonErrorMessage(bodyText)
         if (!parsedMsg.isNullOrBlank()) {
             throw BusinessException("下载平台脚本失败: $parsedMsg")
@@ -129,16 +185,31 @@ object EngineScriptDownloader {
     }
 
     @JvmStatic
+    @JvmOverloads
     @Throws(BusinessException::class)
-    fun extractZipSafely(zipBytes: ByteArray, targetDirectory: Path): Int {
+    fun extractZipSafely(
+        zipBytes: ByteArray,
+        targetDirectory: Path,
+        projectCode: String? = null
+    ): Int {
         val normalizedTarget = targetDirectory.toAbsolutePath().normalize()
         Files.createDirectories(normalizedTarget)
+        val wrapperPrefixToStrip = detectRedundantWrapperPrefix(zipBytes, normalizedTarget, projectCode)
         var extractedFiles = 0
 
         ZipInputStream(ByteArrayInputStream(zipBytes), StandardCharsets.UTF_8).use { zis ->
             while (true) {
                 val entry = zis.nextEntry ?: break
-                val cleanEntryName = entry.name.replace('\\', '/').trimStart('/')
+                var cleanEntryName = entry.name.replace('\\', '/').trimStart('/')
+                if (wrapperPrefixToStrip != null) {
+                    cleanEntryName = when {
+                        cleanEntryName.equals(wrapperPrefixToStrip, ignoreCase = true) ||
+                            cleanEntryName.equals("$wrapperPrefixToStrip/", ignoreCase = true) -> ""
+                        cleanEntryName.startsWith("$wrapperPrefixToStrip/", ignoreCase = true) ->
+                            cleanEntryName.substring(wrapperPrefixToStrip.length + 1)
+                        else -> cleanEntryName
+                    }
+                }
                 if (cleanEntryName.isEmpty()) {
                     zis.closeEntry()
                     continue
@@ -160,11 +231,67 @@ object EngineScriptDownloader {
         return extractedFiles
     }
 
+    /**
+     * Official `/iuap-apcom-migration/project/git_upload/yds/download` archives scripts under a top-level
+     * `<pkgCode>-scripts/` folder inside `db.zip`. When extracting into `<project>/scripts` or
+     * `<project>/<pkgCode>-scripts`, strip that single wrapper directory so YPR top-level folders
+     * (`db/`, `0270_iuap_metadata/`, etc.) land directly inside [normalizedTarget].
+     */
+    private fun detectRedundantWrapperPrefix(
+        zipBytes: ByteArray,
+        normalizedTarget: Path,
+        projectCode: String?
+    ): String? {
+        val allowedWrapperNames = linkedSetOf("scripts")
+        val cleanCode = projectCode?.trim().orEmpty()
+        if (cleanCode.isNotEmpty()) {
+            allowedWrapperNames.add("$cleanCode-scripts".lowercase())
+        }
+        val targetName = normalizedTarget.fileName?.toString()?.trim().orEmpty()
+        if (targetName.endsWith("-scripts", ignoreCase = true)) {
+            allowedWrapperNames.add(targetName.lowercase())
+        }
+
+        var commonRoot: String? = null
+        var hasContent = false
+        ZipInputStream(ByteArrayInputStream(zipBytes), StandardCharsets.UTF_8).use { zis ->
+            while (true) {
+                val entry = zis.nextEntry ?: break
+                val clean = entry.name.replace('\\', '/').trim('/')
+                zis.closeEntry()
+                if (clean.isEmpty()) continue
+                val slashIdx = clean.indexOf('/')
+                if (slashIdx < 0) {
+                    if (!entry.isDirectory) {
+                        // A root-level file exists outside any wrapper directory -> do not strip
+                        return null
+                    }
+                    val dirName = clean
+                    if (commonRoot == null) {
+                        commonRoot = dirName
+                    } else if (!commonRoot.equals(dirName, ignoreCase = true)) {
+                        return null
+                    }
+                } else {
+                    val firstSegment = clean.substring(0, slashIdx)
+                    hasContent = true
+                    if (commonRoot == null) {
+                        commonRoot = firstSegment
+                    } else if (!commonRoot.equals(firstSegment, ignoreCase = true)) {
+                        return null
+                    }
+                }
+            }
+        }
+        val detected = commonRoot ?: return null
+        return if (hasContent && detected.lowercase() in allowedWrapperNames) detected else null
+    }
+
     internal fun extractJsonErrorMessage(bodyText: String): String? {
         if (!bodyText.startsWith("{")) return null
         return try {
             val obj = JsonParser.parseString(bodyText).asJsonObject
-            listOf("message", "msg", "error", "detailMessage")
+            listOf("detailMsg", "message", "msg", "error", "detailMessage")
                 .firstNotNullOfOrNull { key ->
                     obj.get(key)?.takeIf { !it.isJsonNull && it.isJsonPrimitive }?.asString?.trim()
                         ?.takeIf { it.isNotEmpty() }
@@ -174,27 +301,11 @@ object EngineScriptDownloader {
         }
     }
 
-    private fun tryDownloadWithAkSkOrCookieFallback(
-        project: Project,
-        url: String,
-        origin: String
-    ): BipHttpClient.BinaryResponse {
-        val settings = BipProjectSettings.getInstance(project)
-        val hasAk = settings.state.accessKey.isNotBlank()
-        if (hasAk) {
-            val akResp = runCatching { BipHttpClient.downloadBytesWithAkSk(project, url) }.getOrNull()
-            if (akResp != null && akResp.statusCode in 200..299 && isZipBytes(akResp.body)) {
-                return akResp
-            }
-            val cookieResp = runCatching { BipHttpClient.getBytesWithCookie(project, url, origin) }.getOrNull()
-            if (cookieResp != null) {
-                return cookieResp
-            }
-            if (akResp != null) {
-                return akResp
-            }
-        }
-        return BipHttpClient.getBytesWithCookie(project, url, origin)
+    private fun isHtmlLoginResponse(contentType: String, bodyText: String): Boolean {
+        val ct = contentType.lowercase()
+        if (ct.contains("text/html")) return true
+        return bodyText.startsWith("<!DOCTYPE html", ignoreCase = true) ||
+            bodyText.startsWith("<html", ignoreCase = true)
     }
 
     private fun parseProjectCodeFromJsonFile(path: Path): String? {

@@ -12,6 +12,7 @@ import com.tanner.base.BusinessException
 import com.tanner.base.YonDevToolsPaths
 import com.tanner.bip.client.BipEndpointResolver
 import com.tanner.bip.client.BipNetworkUtil
+import com.tanner.bip.config.BipCredentialStore
 import com.tanner.bip.config.BipProjectSettings
 import java.io.File
 import java.net.ServerSocket
@@ -42,6 +43,7 @@ import kotlin.io.path.isRegularFile
  */
 object ChromeCdpLauncher {
 
+    const val SESSION_TOKEN_COOKIE_NAME: String = "yht_access_token"
     private const val CDP_PORT_START: Int = 9222
     private const val CDP_PORT_END: Int = 9399
     private const val PORT_MARKER_FILE: String = ".cdp-port"
@@ -50,6 +52,7 @@ object ChromeCdpLauncher {
     private val activePortsByProfile = ConcurrentHashMap<String, Int>()
     private val activeWatchdogsByProfile = ConcurrentHashMap<String, ScheduledFuture<*>>()
     private val mirroredCookieKeysByProfile = ConcurrentHashMap<String, Set<Pair<String, String>>>()
+    private val persistedSessionCookiesByProfile = ConcurrentHashMap<String, String>()
 
     private val localHttpClient: HttpClient by lazy {
         HttpClient.newBuilder()
@@ -235,6 +238,7 @@ object ChromeCdpLauncher {
             val getResp = session.send("Storage.getCookies", JsonObject())
             val allCookies = getResp.getAsJsonObject("result")?.getAsJsonArray("cookies") ?: return
             val profileKey = resolveProfileDirectory(project).toAbsolutePath().normalize().toString()
+            persistWorkbenchSessionCookieIfChanged(project, profileKey, allCookies, workbenchOrigin)
             val previousKeys = mirroredCookieKeysByProfile[profileKey].orEmpty()
             val plan = computeCookieSyncPlan(
                 allCookies = allCookies,
@@ -546,13 +550,31 @@ object ChromeCdpLauncher {
         }
     }
 
+    private fun persistWorkbenchSessionCookieIfChanged(
+        project: Project,
+        profileKey: String,
+        allCookies: JsonArray,
+        workbenchOrigin: String
+    ) {
+        val formatted = filterAndFormatCookiesForOrigin(allCookies, workbenchOrigin)
+        if (!formatted.isNullOrBlank()) {
+            val prev = persistedSessionCookiesByProfile.put(profileKey, formatted)
+            if (prev != formatted) {
+                runCatching { BipCredentialStore.setSessionCookie(project, formatted) }
+            }
+        } else if (persistedSessionCookiesByProfile.remove(profileKey) != null) {
+            // Workbench logged out while debug Chrome was running -> revoke cached session cookie
+            runCatching { BipCredentialStore.setSessionCookie(project, "") }
+        }
+    }
+
     @JvmStatic
     fun filterAndFormatCookiesForOrigin(cookiesArray: JsonArray, originUrl: String): String? {
         val normalizedOrigin = BipEndpointResolver.normalizeOrigin(originUrl)
         val targetHost = runCatching { URI.create(normalizedOrigin).host?.lowercase() }.getOrNull()
             ?.takeIf { it.isNotBlank() } ?: return null
 
-        val matched = LinkedHashMap<String, String>()
+        val matched = LinkedHashMap<String, Pair<String, Int>>()
         for (el in cookiesArray) {
             if (!el.isJsonObject) continue
             val obj = el.asJsonObject
@@ -560,21 +582,30 @@ object ChromeCdpLauncher {
             val value = obj.get("value")?.asString.orEmpty()
             val rawDomain = obj.get("domain")?.asString?.trim()?.lowercase().orEmpty()
             val cleanDomain = rawDomain.trimStart('.')
+            val rawPath = obj.get("path")?.asString?.trim().orEmpty()
             if (name.isEmpty()) continue
+            // Only send root-scoped cookies ("/" or unspecified) to origin-wide endpoints so sub-path
+            // cookies like CAS `/cas` TGC/JSESSIONID do not leak or clobber the root session cookie.
+            if (rawPath.isNotEmpty() && rawPath != "/") continue
             val domainMatches = cleanDomain.isEmpty() ||
                 targetHost == cleanDomain ||
                 targetHost.endsWith(".$cleanDomain")
             if (domainMatches) {
-                matched[name] = value
+                val prev = matched[name]
+                if (prev == null || cleanDomain.length >= prev.second) {
+                    matched[name] = value to cleanDomain.length
+                }
             }
         }
 
-        // Only treat as valid web session if at least one non-rdbga cookie exists
-        val hasSessionCookie = matched.keys.any { !it.equals(RdbgaCodec.COOKIE_NAME, ignoreCase = true) }
-        if (!hasSessionCookie) {
+        // Aligned with official YonCode (`Xm`): only treat as authenticated when `yht_access_token` is present
+        val hasAccessToken = matched.entries.any { (name, pair) ->
+            name.equals(SESSION_TOKEN_COOKIE_NAME, ignoreCase = true) && pair.first.isNotBlank()
+        }
+        if (!hasAccessToken) {
             return null
         }
-        return matched.entries.joinToString("; ") { "${it.key}=${it.value}" }
+        return matched.entries.joinToString("; ") { "${it.key}=${it.value.first}" }
     }
 
     @JvmStatic
@@ -657,6 +688,7 @@ object ChromeCdpLauncher {
         val key = profileDir.toAbsolutePath().normalize().toString()
         activePortsByProfile.remove(key)
         mirroredCookieKeysByProfile.remove(key)
+        persistedSessionCookiesByProfile.remove(key)
         YonDevToolsPaths.deleteRecursivelyQuietly(profileDir)
     }
 

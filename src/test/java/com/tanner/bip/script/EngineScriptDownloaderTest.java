@@ -2,6 +2,7 @@ package com.tanner.bip.script;
 
 import com.tanner.base.BusinessException;
 import com.tanner.bip.client.BipHttpClient;
+import com.tanner.bip.ypr.YprArtifactCollector;
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
@@ -87,6 +88,60 @@ public class EngineScriptDownloaderTest {
             assertTrue(ex.getMessage().contains("路径穿越"));
             assertFalse(Files.exists(safeTarget.resolve("../../outside_evil.sql").normalize()));
         }
+    }
+
+    @Test
+    public void stripsOfficialYoncodePkgScriptsWrapperDirectoryWithoutAffectingYprFolders() throws Exception {
+        byte[] yoncodeWrappedZip = createZip(
+                "i-fi-fi-qsjk-scripts/db/mysql/001_ddl.sql", "CREATE TABLE t_qsjk(id INT);",
+                "i-fi-fi-qsjk-scripts/0270_iuap_metadata/voucher.xml", "<meta/>"
+        );
+        Path scriptsDir = tempFolder.newFolder("scripts").toPath();
+        int count = EngineScriptDownloader.extractZipSafely(yoncodeWrappedZip, scriptsDir, "i-fi-fi-qsjk");
+        assertEquals(2, count);
+        assertTrue(Files.isRegularFile(scriptsDir.resolve("db/mysql/001_ddl.sql")));
+        assertTrue(Files.isRegularFile(scriptsDir.resolve("0270_iuap_metadata/voucher.xml")));
+        assertFalse(Files.exists(scriptsDir.resolve("i-fi-fi-qsjk-scripts")));
+
+        // Single YPR top-level folder (e.g. 0270_iuap_metadata/) must NOT be stripped
+        byte[] singleYprDirZip = createZip("0270_iuap_metadata/only_meta.xml", "<only/>");
+        Path yprOut = tempFolder.newFolder("ypr-scripts").toPath();
+        EngineScriptDownloader.extractZipSafely(singleYprDirZip, yprOut, "i-fi-fi-qsjk");
+        assertTrue(Files.isRegularFile(yprOut.resolve("0270_iuap_metadata/only_meta.xml")));
+    }
+
+    @Test
+    public void detectsExpiredHtmlLoginRedirectsAndResolvesYoncodeScriptsDir() throws Exception {
+        BipHttpClient.BinaryResponse htmlLoginResp = new BipHttpClient.BinaryResponse(
+                200,
+                "text/html;charset=UTF-8",
+                "<!DOCTYPE html><html><body>CAS Login</body></html>".getBytes(StandardCharsets.UTF_8)
+        );
+        try {
+            EngineScriptDownloader.validateZipResponseOrThrow(htmlLoginResp);
+            fail("Expected expired session exception on HTML login redirect");
+        } catch (BusinessException ex) {
+            assertTrue(ex.getMessage().contains("yht_access_token"));
+        }
+
+        // Fallback project code uses workspace folder name when yonbuilder.json is absent;
+        // existing <pkgCode>-scripts folder downloaded via official YonCode is recognized for YPR staging.
+        Path ws = tempFolder.newFolder("c-fi-demo").toPath();
+        assertEquals("c-fi-demo", EngineScriptDownloader.resolveDefaultProjectCode(ws));
+
+        Files.writeString(
+                Files.createDirectories(ws.resolve("i-fi-fi-qsjk-be")).resolve("yonbuilder.json"),
+                "{\"pkgCode\":\"i-fi-fi-qsjk\"}",
+                StandardCharsets.UTF_8
+        );
+        Path yoncodeScripts = Files.createDirectories(ws.resolve("i-fi-fi-qsjk-scripts/db/mysql"));
+        Files.writeString(yoncodeScripts.resolve("init.sql"), "SELECT 1;", StandardCharsets.UTF_8);
+
+        assertEquals(ws.resolve("i-fi-fi-qsjk-scripts"), EngineScriptDownloader.resolveWorkspaceScriptsDir(ws));
+
+        Path discDir = Files.createDirectories(ws.resolve("disks/qsjk"));
+        YprArtifactCollector.stageWorkspaceAndExternalScripts(ws, discDir, null);
+        assertTrue(Files.isRegularFile(discDir.resolve("scripts/db/mysql/init.sql")));
     }
 
     private byte[] createZip(String... pathAndContentPairs) throws Exception {

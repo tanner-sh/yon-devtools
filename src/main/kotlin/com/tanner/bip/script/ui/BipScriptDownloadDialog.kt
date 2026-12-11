@@ -36,7 +36,7 @@ class BipScriptDownloadDialog(private val project: Project) : DialogWrapper(proj
     private val bipSettings = BipProjectSettings.getInstance(project)
     private val tabbedPane = JBTabbedPane()
 
-    // Tab 1: Engine Scripts (YPR directory layout -> defaults to <project>/scripts)
+    // Tab 1: Engine Scripts (YPR directory layout -> defaults to <project>/scripts or existing <pkgCode>-scripts)
     private val detectedPkgCode = EngineScriptDownloader.detectProjectCode(workspaceRoot).orEmpty()
     private val enginePkgCodeField = JBTextField(detectedPkgCode).apply {
         emptyText.text = "例如 yonbip-fi-demo（自动识别自 yonbuilder.json）"
@@ -47,7 +47,7 @@ class BipScriptDownloadDialog(private val project: Project) : DialogWrapper(proj
         emptyText = "默认解压到 <工程根目录>/scripts"
     ).apply {
         val saved = bipSettings.state.lastEngineScriptDir.trim()
-        text = if (saved.isNotEmpty()) saved else YonDevToolsPaths.defaultScriptsDir(workspaceRoot).toString()
+        text = if (saved.isNotEmpty()) saved else EngineScriptDownloader.resolveWorkspaceScriptsDir(workspaceRoot).toString()
     }
 
     // Tab 2: UIMeta Mongo Zip (standalone zip -> defaults to ~/Desktop)
@@ -120,7 +120,7 @@ class BipScriptDownloadDialog(private val project: Project) : DialogWrapper(proj
         group("通道 1：YonBuilder 应用引擎全量脚本包") {
             row("应用工程编码 (pkgCode)：") {
                 cell(enginePkgCodeField).align(AlignX.FILL)
-                    .comment("自动读取工程内 yonbuilder.json 的 pkgCode / code 字段，支持 AK/SK (YYCToken) 直接下载")
+                    .comment("自动读取工程内 yonbuilder.json 的 pkgCode / code 字段；对齐官方 YonCode 走工作台会话 Cookie (yht_access_token) 下载")
             }
             row("解压目标目录：") {
                 cell(engineOutDirField).align(AlignX.FILL)
@@ -176,10 +176,14 @@ class BipScriptDownloadDialog(private val project: Project) : DialogWrapper(proj
     public override fun doValidate(): ValidationInfo? {
         return when (tabbedPane.selectedIndex) {
             0 -> {
+                val outPath = runCatching { Paths.get(engineOutDirField.text.trim()).toAbsolutePath().normalize() }.getOrNull()
+                val normRoot = workspaceRoot.toAbsolutePath().normalize()
                 if (enginePkgCodeField.text.isNullOrBlank()) {
                     ValidationInfo("请填写应用工程编码 (pkgCode)", enginePkgCodeField)
-                } else if (engineOutDirField.text.isBlank()) {
+                } else if (engineOutDirField.text.isBlank() || outPath == null) {
                     ValidationInfo("请选择解压目标目录", engineOutDirField)
+                } else if (outPath == normRoot) {
+                    ValidationInfo("解压目标目录不能直接为工程根目录，请选择 scripts 子目录", engineOutDirField)
                 } else {
                     null
                 }

@@ -12,6 +12,7 @@ import com.tanner.bip.deps.BipFrontendProjectScanner
 import com.tanner.bip.deps.BipMavenRunner
 import com.tanner.bip.deps.BipMavenSettingsService
 import com.tanner.bip.deps.BipProcessConsoleRunner
+import com.tanner.bip.script.EngineScriptDownloader
 import com.tanner.bip.yms.YmsWorkspaceScanner
 import java.io.File
 import java.nio.charset.StandardCharsets
@@ -94,7 +95,7 @@ object YprArtifactCollector {
         if (scriptSourceDirectory != null) {
             syncExternalScriptSourceToDisc(scriptSourceDirectory, discDirectory, workspaceRoot)
         } else {
-            val defaultWorkspaceScripts = workspaceRoot.resolve("scripts")
+            val defaultWorkspaceScripts = EngineScriptDownloader.resolveWorkspaceScriptsDir(workspaceRoot)
             if (defaultWorkspaceScripts.isDirectory()) {
                 syncDatabaseScripts(defaultWorkspaceScripts, discDirectory.resolve("scripts"))
             }

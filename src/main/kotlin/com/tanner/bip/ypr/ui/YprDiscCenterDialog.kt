@@ -24,6 +24,7 @@ import com.tanner.bip.config.BipProjectSettings
 import com.tanner.bip.deps.BipFrontendProjectScanner
 import com.tanner.bip.deps.BipMavenSettingsService
 import com.tanner.bip.deps.BipProcessConsoleRunner
+import com.tanner.bip.script.EngineScriptDownloader
 import com.tanner.bip.yms.YmsWorkspaceScanner
 import com.tanner.bip.ypr.YprArtifactCollector
 import com.tanner.bip.ypr.YprCtlMavenResolver
@@ -187,7 +188,7 @@ class YprDiscCenterDialog(private val project: Project) : DialogWrapper(project,
 
     private fun initDefaultScriptSourceDir() {
         val saved = BipProjectSettings.getInstance(project).state.yprScriptSourceDir.trim()
-        val defaultWorkspaceScripts = YonDevToolsPaths.defaultScriptsDir(workspaceRoot)
+        val defaultWorkspaceScripts = EngineScriptDownloader.resolveWorkspaceScriptsDir(workspaceRoot)
         scriptSourceDirField.text = when {
             saved.isNotEmpty() && runCatching { Paths.get(saved).isDirectory() }.getOrDefault(false) -> saved
             defaultWorkspaceScripts.isDirectory() -> defaultWorkspaceScripts.toString()

@@ -46,6 +46,25 @@ object BipEndpointResolver {
             )
     )
 
+    /**
+     * Workbench endpoints marked `useToken: true` in official YonCode (`yonbuilder-development-studio-explorer`),
+     * which require an authenticated user/tenant session cookie (`yht_access_token`) even when AK/SK is configured.
+     */
+    private val COOKIE_ONLY_PATHS: Set<String> = setOf(
+        "/iuap-apcom-migration/project/git_upload/yds/download",
+        "/iuap-yonbuilder-designer/ybpro/engine/projectToZip",
+        "/iuap-yonbuilder-designer/ybpro/engine/add"
+    )
+
+    @JvmStatic
+    fun requiresSessionCookie(rawUrl: String): Boolean {
+        val path = runCatching { URI.create(rawUrl.trim()).path }.getOrNull().orEmpty()
+        if (path.isNotEmpty()) {
+            return COOKIE_ONLY_PATHS.any { path.endsWith(it) }
+        }
+        return COOKIE_ONLY_PATHS.any { rawUrl.contains(it) }
+    }
+
     @JvmStatic
     fun normalizeOrigin(rawUrl: String?): String {
         val trimmed = rawUrl?.trim().orEmpty()
