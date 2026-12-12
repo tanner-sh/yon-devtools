@@ -125,6 +125,18 @@ public class DictionaryRendererTest {
     }
 
     @Test
+    public void customNameAndLateCollisionAreHandled() throws Exception {
+        Path dir = temporaryFolder.getRoot().toPath();
+        Path output = DataDictionaryExportTool.outputPath(dir, "订单.pdf", "markdown");
+        assertEquals("订单.md", output.getFileName().toString());
+        assertThrows(IllegalArgumentException.class, () -> DataDictionaryExportTool.outputPath(dir, "../a", "html"));
+        Files.writeString(output, "existing");
+        assertThrows(java.nio.file.FileAlreadyExistsException.class, () ->
+                DataDictionaryExportTool.writeTo(List.of(sampleTable()), output, "markdown", null, false));
+        assertEquals("existing", Files.readString(output));
+    }
+
+    @Test
     public void unsupportedFormatDoesNotCreateAnOutputFile() {
         Path dir = temporaryFolder.getRoot().toPath();
         assertThrows(IllegalArgumentException.class,

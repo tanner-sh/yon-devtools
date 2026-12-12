@@ -9,7 +9,6 @@ import com.intellij.ui.jcef.JBCefBrowser
 import com.tanner.base.BusinessException
 import java.nio.file.Files
 import java.nio.file.Path
-import java.nio.file.StandardCopyOption
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.TimeUnit
 import org.cef.browser.CefBrowser
@@ -20,7 +19,7 @@ import org.cef.misc.CefPdfPrintSettings
 object JcefPdfExporter {
     private val log = Logger.getInstance(JcefPdfExporter::class.java)
 
-    fun export(outputPdfPath: Path, render: (Appendable) -> Unit) {
+    fun export(outputPdfPath: Path, replace: Boolean, render: (Appendable) -> Unit) {
         if (!isJcefPdfAvailable()) {
             throw BusinessException("当前 IDE 无法使用 JCEF，请导出 HTML 后用浏览器打印为 PDF")
         }
@@ -29,7 +28,7 @@ object JcefPdfExporter {
         val tempPdf = Files.createTempFile(target.parent, ".datadictionary-", ".pdf")
         try {
             printHtmlViaJcef(render, tempPdf)
-            Files.move(tempPdf, target, StandardCopyOption.REPLACE_EXISTING)
+            DataDictionaryExportTool.publish(tempPdf, target, replace)
         } finally {
             Files.deleteIfExists(tempPdf)
         }

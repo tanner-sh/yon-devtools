@@ -75,6 +75,17 @@ open class BulkTableModel(
         fireTableDataChanged()
     }
 
+    fun updateChecks(column: Int, selection: (Int, Boolean) -> Boolean) {
+        var count = 0
+        rows.forEachIndexed { index, row ->
+            val checked = selection(index, row[column] == true)
+            row[column] = checked
+            if (checked) count++
+        }
+        checkedCounts[column] = count
+        if (rows.isNotEmpty()) fireTableRowsUpdated(0, rowCount - 1)
+    }
+
     fun setBooleanColumn(column: Int, selected: Boolean) {
         if (rows.isEmpty()) {
             return

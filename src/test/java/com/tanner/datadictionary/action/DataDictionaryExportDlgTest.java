@@ -42,6 +42,17 @@ public class DataDictionaryExportDlgTest extends BasePlatformTestCase {
             var sourceB = DataSourceUtil.getConnectionSettings(dialog);
             dialog.showLoadedTables(sourceB, rows);
             assertEquals(sourceB, dialog.connectionForExport());
+            var all = List.of(new Object[]{1, true, "orders", "订单"}, new Object[]{2, true, "items", "物料"});
+            dialog.showLoadedTables(sourceB, all);
+            dialog.filterLoaded("物料", false);
+            assertEquals(1, dialog.table().getRowCount());
+            dialog.changeVisible(false);
+            dialog.filterLoaded("", true);
+            assertEquals("items", dialog.table().getValueAt(0, 2));
+            dialog.showLoadedTables(sourceB, all);
+            assertEquals(1, dialog.table().getRowCount());
+            dialog.changeVisible(true);
+            assertEquals(0, dialog.table().getRowCount());
         } finally {
             dialog.close(DialogWrapper.CANCEL_EXIT_CODE);
             environment.setUapHomePath(previousHome);

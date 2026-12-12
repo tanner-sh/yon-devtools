@@ -36,7 +36,10 @@ import com.tanner.ui.CheckableTablePanel
 import com.tanner.ui.UapBackgroundTasks
 import com.tanner.ui.UapNotifications
 import com.tanner.ui.UapUiComponents
-import java.io.File
+import com.intellij.ui.components.JBTextField
+import java.nio.file.LinkOption
+import javax.swing.RowFilter
+import javax.swing.table.TableRowSorter
 import java.nio.file.Files
 import java.nio.file.Path
 import javax.swing.Action
@@ -80,6 +83,14 @@ class DataDictionaryExportDlg private constructor(
         columnWidths = intArrayOf(52, 56, 260, 340)
     )
 
+    private val quickFilter = JBTextField()
+    private val onlyChecked = JBCheckBox("仅显示已选")
+    private val fileName = JBTextField(prefs["file"].ifBlank { "datadictionary" })
+    private val sorter = TableRowSorter(checkableTable.model)
+    private val choices = mutableMapOf<String, Boolean>()
+    private var requestedNames: Set<String>? = null
+    private var loadingTables = false
+
     private val progressBar = JProgressBar().apply {
         preferredSize = JBUI.size(150, 16)
         isVisible = false
@@ -103,7 +114,10 @@ class DataDictionaryExportDlg private constructor(
         filterField.text = prefs["pattern"]
         exportAsBox.selectedItem = prefs["format"].ifEmpty { "pdf" }
         needFilterDefField.isSelected = prefs.flag("filterDef", true)
-        filterField.textEditor.emptyText.text = "输入表名过滤（支持通配，多条件以分号 ; 分隔），按回车加载"
+        filterField.textEditor.emptyText.text = "数据库筛选，如 BD_%;SM_% · 回车加载"
+        quickFilter.emptyText.text = "本地筛选表名或中文注释"
+        checkableTable.table.rowSorter = sorter
+        sorter.sortsOnUpdates = true
 
         centerPanel = panel {
             group("数据源选择") {
@@ -119,6 +133,13 @@ class DataDictionaryExportDlg private constructor(
                     cell(checkableTable.toolbarComponent)
                 }
                 row {
+                    cell(quickFilter).align(AlignX.FILL).resizableColumn()
+                    cell(onlyChecked)
+                    button("反选") { changeVisible(true) }
+                    button("仅选筛选结果") { changeVisible(false) }
+                    button("粘贴表名…") { pasteNames() }
+                }
+                row {
                     cell(checkableTable.scrollPane).align(Align.FILL).resizableColumn()
                 }.resizableRow()
             }
@@ -129,15 +150,17 @@ class DataDictionaryExportDlg private constructor(
                 }
                 row("输出格式：") {
                     cell(exportAsBox)
+                    label("文件名：")
+                    cell(fileName).align(AlignX.FILL).resizableColumn()
                     cell(needFilterDefField)
-                    cell(progressBar).align(AlignX.RIGHT).resizableColumn()
+                    cell(progressBar).align(AlignX.RIGHT)
                 }
                 row {
                     cell(statusLabel)
                 }
             }
         }.apply {
-            preferredSize = JBUI.size(820, 560)
+            preferredSize = JBUI.size(880, 620)
         }
 
         title = "导出数据字典"
@@ -150,7 +173,63 @@ class DataDictionaryExportDlg private constructor(
         dataSourceComponent.reloadAsync()
     }
 
+    fun prefill(names: List<String>) {
+        filterField.text = names.joinToString(";")
+        requestedNames = names.map { it.uppercase() }.toSet()
+    }
+
+    fun filterLoaded(text: String, checkedOnly: Boolean) {
+        val query = text.trim()
+        sorter.rowFilter = object : RowFilter<BulkTableModel, Int>() {
+            override fun include(entry: Entry<out BulkTableModel, out Int>): Boolean =
+                (!checkedOnly || entry.getValue(1) == true) && (query.isEmpty() ||
+                    entry.getStringValue(2).contains(query, true) || entry.getStringValue(3).contains(query, true))
+        }
+        if (loadedConnection != null) refreshSelectionSummary()
+    }
+
+    fun changeVisible(invert: Boolean) {
+        val visible = BooleanArray(checkableTable.totalCount())
+        for (i in 0 until sorter.viewRowCount) visible[sorter.convertRowIndexToModel(i)] = true
+        checkableTable.model.updateChecks(1) { i, selected ->
+            if (invert) selected xor visible[i] else visible[i]
+        }
+    }
+
+    private fun pasteNames() {
+        val text = com.intellij.openapi.ide.CopyPasteManager.getInstance()
+            .getContents<String>(java.awt.datatransfer.DataFlavor.stringFlavor).orEmpty()
+        val names = text.split(Regex("[,;，；\\s]+")).filter { it.isNotBlank() }.distinct()
+        if (names.isEmpty()) {
+            UapNotifications.warn(project, "未找到表名", "请先复制表名，以逗号、分号或换行分隔")
+            return
+        }
+        if (loadedConnection == null) {
+            prefill(names)
+            return
+        }
+        val keys = names.map { it.uppercase() }.toSet()
+        val model = checkableTable.model
+        val matched = (0 until model.rowCount).filter { model.getValueAt(it, 2).toString().uppercase() in keys }.toSet()
+        if (matched.isEmpty()) {
+            UapNotifications.warn(project, "当前结果中没有匹配表", "请检查数据库筛选范围，原有选择已保留")
+            return
+        }
+        if (Messages.showOkCancelDialog(project, "剪贴板中有 ${keys.size} 个表名，匹配 ${matched.size} 张表。替换当前勾选？",
+                "批量选择", "替换勾选", "取消", Messages.getQuestionIcon()) == Messages.OK) {
+            model.updateChecks(1) { i, _ -> i in matched }
+        }
+    }
+
     private fun installListeners() {
+        quickFilter.document.addDocumentListener(object : com.intellij.ui.DocumentAdapter() {
+            override fun textChanged(e: javax.swing.event.DocumentEvent) = filterLoaded(quickFilter.text, onlyChecked.isSelected)
+        })
+        filterField.textEditor.document.addDocumentListener(object : com.intellij.ui.DocumentAdapter() {
+            override fun textChanged(e: javax.swing.event.DocumentEvent) { requestedNames = null }
+        })
+        onlyChecked.addActionListener { filterLoaded(quickFilter.text, onlyChecked.isSelected) }
+        sorter.addRowSorterListener { if (loadedConnection != null) refreshSelectionSummary() }
         loadBtn.addActionListener { loadTablesAsync() }
         filterField.textEditor.addActionListener { loadTablesAsync() }
 
@@ -183,10 +262,11 @@ class DataDictionaryExportDlg private constructor(
         total: Int = checkableTable.totalCount()
     ) {
         statusLabel.foreground = UIUtil.getContextHelpForeground()
+        setOKButtonText("导出 $checked 张表")
         statusLabel.text = if (total == 0) {
             "当前条件下未找到匹配的数据表"
         } else {
-            "已加载 $total 张表，当前勾选 $checked 张"
+            "共 $total 张表 · 当前显示 ${sorter.viewRowCount} 张 · 已选 $checked 张（含隐藏项）"
         }
     }
 
@@ -204,9 +284,12 @@ class DataDictionaryExportDlg private constructor(
         val patterns = if (trimmedFilter.isEmpty()) {
             emptyArray()
         } else {
-            trimmedFilter.split(';').filter { it.isNotEmpty() }.toTypedArray()
+            trimmedFilter.split(';', '；').map { it.trim() }.filter { it.isNotEmpty() }.toTypedArray()
         }
-        clearTableList("正在加载数据表…")
+        if (loadedConnection != settings) clearTableList("正在加载数据表…")
+        prefs["pattern"] = trimmedFilter
+        loadingTables = true
+        updateExportButton()
 
         UapBackgroundTasks.runModalSafe(
             project = project,
@@ -217,6 +300,8 @@ class DataDictionaryExportDlg private constructor(
                 checkableTable.setBusy(true)
             },
             onUiRestore = {
+                loadingTables = false
+                updateExportButton()
                 loadBtn.isEnabled = !dataSourceComponent.isDataSourceLoading
                 filterField.isEnabled = true
                 checkableTable.setBusy(false)
@@ -270,7 +355,7 @@ class DataDictionaryExportDlg private constructor(
                 selectedTables.add(TableInfo(name, comment))
             }
         }
-         if (selectedTables.isEmpty()) {
+        if (selectedTables.isEmpty()) {
             UapNotifications.warn(project, "未勾选数据表", "请至少勾选一张需要导出的数据表")
             return
         }
@@ -285,7 +370,7 @@ class DataDictionaryExportDlg private constructor(
         val exportFormat = if (requestedFormat == "pdf" && !JcefPdfExporter.isJcefPdfAvailable()) {
             val choice = Messages.showOkCancelDialog(
                 project,
-                "当前 IDE 不支持 JCEF，无法直接生成 PDF。是否改为导出带表格样式的 datadictionary.html？" +
+                "当前 IDE 不支持 JCEF，无法直接生成 PDF。是否改为导出带表格样式的 HTML 文件？" +
                     "\n用浏览器打开后，选择“打印 → 另存为 PDF”即可。已有 PDF 将保持不变。",
                 "无法直接导出 PDF",
                 "导出 HTML",
@@ -298,6 +383,37 @@ class DataDictionaryExportDlg private constructor(
             requestedFormat
         }
         val filterDefFields = needFilterDefField.isSelected
+        val target = try {
+            DataDictionaryExportTool.outputPath(Path.of(targetDirPath).toAbsolutePath(), fileName.text, exportFormat)
+        } catch (e: IllegalArgumentException) {
+            UapNotifications.warn(project, "导出路径无效", e.message.orEmpty())
+            return
+        }
+        UapBackgroundTasks.runModalSafe(
+            project = project, isDisposedCheck = { isHostDisposed },
+            onUiPrepare = { setExporting(true) }, onUiRestore = { setExporting(false) },
+            backgroundWork = {
+                val exists = Files.exists(target, LinkOption.NOFOLLOW_LINKS)
+                require(!exists || Files.isRegularFile(target, LinkOption.NOFOLLOW_LINKS)) { "目标不是普通文件：$target" }
+                exists
+            },
+            onSuccess = { exists ->
+                if (!isCurrentConnection(settings)) return@runModalSafe
+                if (exists && !com.intellij.openapi.ui.MessageDialogBuilder.yesNo(
+                        "覆盖数据字典", "文件已存在，确认覆盖？\n$target"
+                    ).yesText("覆盖").noText("取消").asWarning().ask(centerPanel)) return@runModalSafe
+                startExport(settings, selectedTables, target, exportFormat, requestedFormat, filterDefFields, exists)
+            },
+            errorNotificationTitle = "无法写入导出位置"
+        )
+    }
+
+    private fun startExport(
+        settings: ConnectionSettings, selectedTables: List<TableInfo>, target: Path,
+        exportFormat: String, requestedFormat: String, filterDefFields: Boolean, replace: Boolean
+    ) {
+        val targetDirPath = target.parent.toString()
+        prefs["file"] = target.fileName.toString().substringBeforeLast('.')
         prefs["filterDef"] = filterDefFields
         prefs["pattern"] = filterField.text.trim()
         prefs["format"] = requestedFormat
@@ -309,7 +425,8 @@ class DataDictionaryExportDlg private constructor(
             title = "正在导出数据字典…",
             cancellable = true,
             backgroundWork = { indicator ->
-                Files.createDirectories(Path.of(targetDirPath))
+                val start = System.nanoTime()
+                Files.createDirectories(target.parent)
                 val tables = ClassLoaderUtil.getUapJdbcClassLoader(settings.homePath).use { classLoader ->
                     DbUtil.getConnection(
                         classLoader,
@@ -325,23 +442,35 @@ class DataDictionaryExportDlg private constructor(
                 indicator.checkCanceled()
                 indicator.text = "正在组装导出数据"
                 indicator.isIndeterminate = true
-                DataDictionaryExportTool.write(tables, Path.of(targetDirPath), exportFormat, indicator)
+                DataDictionaryExportTool.writeTo(tables, target, exportFormat, indicator, replace)
+                val stats = UapNotifications.exportStats(start, Files.size(target))
+                "${tables.size} 张表 · ${tables.sumOf { it.columnInfoList.orEmpty().size }} 个字段 · $stats"
             },
-            onSuccess = {
+            onSuccess = { summary ->
                 UapNotifications.notifyFileExported(
                     project,
                     "数据字典导出完成",
-                    "已导出 ${selectedTables.size} 张表的数据字典 ($exportFormat)",
-                    File(targetDirPath)
+                    "${target.fileName} · $summary",
+                    target.toFile()
                 )
             },
-            errorNotificationTitle = "导出数据字典失败"
+            onFailure = { error ->
+                val names = selectedTables.mapNotNull { it.tableName }
+                val owner = project
+                UapNotifications.exportFailed(owner, "导出数据字典失败", error) {
+                    DataDictionaryExportDlg(owner).apply {
+                        requestedNames = names.map { it.uppercase() }.toSet()
+                    }.show()
+                }
+            }
         )
     }
 
     fun clearTableList(status: String) {
         loadedConnection = null
+        choices.clear()
         checkableTable.clearRows()
+        setOKButtonText("导出…")
         statusLabel.foreground = UIUtil.getContextHelpForeground()
         statusLabel.text = status
         updateExportButton()
@@ -359,8 +488,17 @@ class DataDictionaryExportDlg private constructor(
         if (!isCurrentConnection(settings)) {
             return
         }
+        val model = checkableTable.model
+        if (loadedConnection == settings) {
+            for (i in 0 until model.rowCount) choices[model.getValueAt(i, 2).toString()] = model.getValueAt(i, 1) == true
+        } else choices.clear()
         loadedConnection = settings
-        checkableTable.replaceRows(rows)
+        val requested = requestedNames
+        requestedNames = null
+        checkableTable.replaceRows(rows.map { row ->
+            val name = row[2].toString()
+            row.clone().apply { this[1] = requested?.contains(name.uppercase()) ?: choices[name] ?: row[1] }
+        })
         refreshSelectionSummary()
         updateExportButton()
     }
@@ -382,7 +520,7 @@ class DataDictionaryExportDlg private constructor(
     }
 
     private fun updateExportButton() {
-        isOKActionEnabled = !exporting &&
+        isOKActionEnabled = !exporting && !loadingTables &&
             !dataSourceComponent.isDataSourceLoading &&
             loadedConnection != null &&
             checkableTable.countChecked() > 0
