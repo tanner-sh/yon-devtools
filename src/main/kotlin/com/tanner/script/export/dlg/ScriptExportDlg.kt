@@ -1,5 +1,6 @@
 package com.tanner.script.export.dlg
 
+import com.tanner.ui.UiPrefs
 import com.intellij.openapi.actionSystem.AnActionEvent
 import com.intellij.openapi.ui.ComboBox
 import com.intellij.openapi.ui.DialogPanel
@@ -30,9 +31,8 @@ import javax.swing.JComboBox
 import javax.swing.JComponent
 import javax.swing.JTextField
 
-class ScriptExportDlg(event: AnActionEvent) : DialogWrapper(event.project) {
-
-    private val project = event.project
+class ScriptExportDlg private constructor(private val project: com.intellij.openapi.project.Project?) : DialogWrapper(project) {
+    constructor(event: AnActionEvent) : this(event.project)
     private val dataSourceComponent = UapDataSourceComponent(project, UapDataSourceComponent.Mode.SELECTOR)
 
     private val exportPathField: TextFieldWithBrowseButton = UapUiComponents.createDirectoryBrowseField(
@@ -56,6 +56,13 @@ class ScriptExportDlg(event: AnActionEvent) : DialogWrapper(event.project) {
         )
         exportPathField.text = FileUtil.toSystemDependentName(defaultDir.toString())
 
+        val prefs = UiPrefs(project, "script")
+        splitGoCheckBox.isSelected = prefs.flag("split", true)
+        exportModeComboBox.selectedIndex = prefs["mode"].toIntOrNull()?.takeIf { it in 0..2 } ?: 0
+        heavyNodeCodeText.text = prefs["heavy"]
+        lightNodeCodeText.text = prefs["light"]
+        mdNameText.text = prefs["name"]
+        mdModuleText.text = prefs["module"]
         heavyNodeCodeText.emptyText.text = "多个编码以逗号分隔"
         lightNodeCodeText.emptyText.text = "多个编码以逗号分隔"
         mdNameText.emptyText.text = "元数据名称，逗号分隔"
@@ -147,6 +154,14 @@ class ScriptExportDlg(event: AnActionEvent) : DialogWrapper(event.project) {
         val exportMode = exportModeComboBox.selectedIndex
         val splitGo = splitGoCheckBox.isSelected
 
+        UiPrefs(project, "script").apply {
+            this["mode"] = exportMode
+            this["split"] = splitGo
+            this["heavy"] = heavyNodeCode
+            this["light"] = lightNodeCode
+            this["name"] = mdName
+            this["module"] = mdModule
+        }
         project?.let { UapProjectEnvironment.getInstance(it)?.lastScriptExportPath = exportPath }
         close(OK_EXIT_CODE)
 
@@ -156,7 +171,8 @@ class ScriptExportDlg(event: AnActionEvent) : DialogWrapper(event.project) {
             cancellable = true,
             backgroundWork = { indicator ->
                 indicator.isIndeterminate = true
-                ScriptExportTool(
+                val start = System.nanoTime()
+                val files = ScriptExportTool(
                     settings.homePath,
                     settings.driverClass,
                     settings.jdbcUrl,
@@ -165,17 +181,21 @@ class ScriptExportDlg(event: AnActionEvent) : DialogWrapper(event.project) {
                     exportMode,
                     splitGo
                 ).export(exportPath, heavyNodeCode, lightNodeCode, mdName, mdModule, indicator)
+                val summary = UapNotifications.exportStats(start, files.sumOf { it.length() })
+                files to summary
             },
-            onSuccess = {
+            onSuccess = { (files, stats) ->
                 dataSourceComponent.rememberPasswordIfFallback(settings)
                 UapNotifications.notifyFileExported(
                     project,
                     "SQL 脚本导出完成",
-                    "脚本已导出至 $exportPath",
-                    File(exportPath)
+                    "${files.size} 个 SQL 文件 · $stats",
+                    files.singleOrNull() ?: File(exportPath)
                 )
             },
-            errorNotificationTitle = "导出脚本失败"
+            onFailure = { error ->
+                UapNotifications.exportFailed(project, "导出脚本失败", error) { ScriptExportDlg(project).show() }
+            }
         )
     }
 

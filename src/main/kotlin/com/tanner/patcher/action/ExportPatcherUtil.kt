@@ -49,7 +49,9 @@ class ExportPatcherUtil @JvmOverloads @Throws(BusinessException::class) construc
     configDescription: String?,
     developer: String?,
     uapVersion: String?,
-    explicitPackType: WebAppPackType? = null
+    explicitPackType: WebAppPackType? = null,
+    private val compression: Int = -1,
+    shortName: Boolean = false
 ) {
 
     enum class WebAppPackType {
@@ -96,7 +98,8 @@ class ExportPatcherUtil @JvmOverloads @Throws(BusinessException::class) construc
         val dateStr = simpleDateFormat.format(Date())
         val basePath = Path.of(exportPath).toAbsolutePath().normalize()
         val archiveBaseName = "patch_" + uapVersion + "_" + dateStr + "_" + developer
-        val resolvedZipPath = basePath.resolve(archiveBaseName + "_" + patchName + ".zip").normalize()
+        val name = if (shortName) "$patchName.zip" else "${archiveBaseName}_$patchName.zip"
+        val resolvedZipPath = basePath.resolve(name).normalize()
         if (basePath != resolvedZipPath.parent) {
             throw BusinessException("invalid export path")
         }
@@ -360,7 +363,7 @@ class ExportPatcherUtil @JvmOverloads @Throws(BusinessException::class) construc
         //导出readme
         createReadMe(moduleSet, javaVersion)
         //创建zip压缩包（直接从系统临时目录输出至目标目录，不在用户目录产生半成品文件夹）
-        zipName = ZipUtil.toZip(Path.of(exportPath), targetZipPath, replaceExisting)
+        zipName = ZipUtil.toZip(Path.of(exportPath), targetZipPath, replaceExisting, compression)
     }
 
     @Throws(Exception::class)

@@ -36,12 +36,15 @@ class ScriptExportTool() {
         this.spiltGo = spiltGo
     }
 
+    private val written = linkedSetOf<File>()
+
     @JvmOverloads
     @Throws(Exception::class)
     fun export(
         exportPath: String, heavyNodeCode: String?, lightNodeCode: String?, mdName: String?,
         mdModule: String?, indicator: ProgressIndicator? = null
-    ) {
+    ): List<File> {
+        written.clear()
         this.progressIndicator = indicator
         try {
             ClassLoaderUtil.getUapJdbcClassLoader(homePath).use { classLoader ->
@@ -61,6 +64,7 @@ class ScriptExportTool() {
             connection = null
             progressIndicator = null
         }
+        return written.toList()
     }
 
     /**
@@ -316,6 +320,7 @@ class ScriptExportTool() {
     private fun writeSqlLines(file: File, lines: List<String>) {
         val content = if (lines.isEmpty()) "" else lines.joinToString(System.lineSeparator()) + System.lineSeparator()
         Files.writeString(file.toPath(), content, StandardCharsets.UTF_8)
+        written.add(file)
     }
 
     companion object {

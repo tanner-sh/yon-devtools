@@ -1,5 +1,6 @@
 package com.tanner.devconfig
 
+import com.tanner.ui.UiPrefs
 import com.intellij.icons.AllIcons
 import com.intellij.ide.actions.RevealFileAction
 import com.intellij.openapi.Disposable
@@ -81,6 +82,7 @@ class UapDevConfigPanel(
         isEditable = false
         toolTipText = "选择本地调试与类路径作用域对应的 hotwebs 目标应用（零侵入原位加载，不修改 NC Home 文件）"
     }
+    private val uiPrefs = UiPrefs(project, "uap")
     val tabbedPane = JBTabbedPane()
 
     val dataSourceComponent = UapDataSourceComponent(
@@ -206,12 +208,14 @@ class UapDevConfigPanel(
             preferredSize = JBUI.size(860, 580)
         }
 
+        tabbedPane.selectedIndex = uiPrefs["tab"].toIntOrNull()?.takeIf { it in 0..1 } ?: 0
         installListeners()
         reset()
     }
 
     private fun installListeners() {
         tabbedPane.addChangeListener {
+            uiPrefs["tab"] = tabbedPane.selectedIndex
             if (tabbedPane.selectedIndex == 1) {
                 loadModulesAsync(force = false)
             }

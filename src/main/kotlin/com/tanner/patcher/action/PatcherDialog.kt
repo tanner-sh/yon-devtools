@@ -1,5 +1,6 @@
 package com.tanner.patcher.action
 
+import com.tanner.ui.UiPrefs
 import com.intellij.openapi.actionSystem.AnActionEvent
 import com.intellij.openapi.actionSystem.CommonDataKeys
 import com.intellij.openapi.application.ApplicationManager
@@ -164,6 +165,8 @@ class PatcherDialog(private val event: AnActionEvent) : DialogWrapper(event.proj
     private val uapVersionField = JBTextField()
     private val serverNameField = JBTextField("nccloud")
 
+    private val compression = com.intellij.openapi.ui.ComboBox(arrayOf("标准", "快速", "最小体积"))
+    private val naming = com.intellij.openapi.ui.ComboBox(arrayOf("版本 + 日期 + 开发者 + 补丁名", "仅补丁名"))
     private val autoCompileCheckBox = JBCheckBox("导出前自动增量编译", true)
     private val srcFlagCheckBox = JBCheckBox("包含 Java 源文件", true)
     private val cloudFlagCheckBox = JBCheckBox("Cloud 前端补丁模式")
@@ -250,6 +253,11 @@ class PatcherDialog(private val event: AnActionEvent) : DialogWrapper(event.proj
             }
 
             group("导出选项") {
+                row("ZIP 压缩：") {
+                    cell(compression)
+                    label("命名规则：")
+                    cell(naming)
+                }
                 row {
                     cell(autoCompileCheckBox)
                     cell(srcFlagCheckBox)
@@ -377,6 +385,15 @@ class PatcherDialog(private val event: AnActionEvent) : DialogWrapper(event.proj
             userName = System.getProperty("user.name", "developer")
         }
         savePathField.text = FileUtil.toSystemDependentName(defaultDir.toString())
+        val prefs = UiPrefs(event.project, "patch")
+        compression.selectedIndex = prefs["compression"].toIntOrNull()?.takeIf { it in 0..2 } ?: 0
+        naming.selectedIndex = if (prefs.flag("short")) 1 else 0
+        projectNameField.text = prefs["project"]
+        patcherNameField.text = prefs["name"]
+        srcFlagCheckBox.isSelected = prefs.flag("source", true)
+        autoCompileCheckBox.isSelected = prefs.flag("compile", true)
+        cloudFlagCheckBox.isSelected = prefs.flag("cloud")
+        needDeployCheckBox.isSelected = prefs.flag("deploy")
         developerField.text = userName
         uapVersionField.text = version
         val configuredActiveWebApp = environment?.activeWebApp?.trim().orEmpty()
@@ -428,7 +445,9 @@ class PatcherDialog(private val event: AnActionEvent) : DialogWrapper(event.proj
                 functionDescription.text,
                 configDescription.text,
                 developerName,
-                versionText
+                versionText,
+                compression = intArrayOf(-1, 1, 9)[compression.selectedIndex],
+                shortName = naming.selectedIndex == 1
             )
             output = util.zipPath
         } catch (exception: Exception) {
@@ -458,6 +477,16 @@ class PatcherDialog(private val event: AnActionEvent) : DialogWrapper(event.proj
             environment.uapVersion = versionText
         }
 
+        UiPrefs(project, "patch").apply {
+            this["compression"] = compression.selectedIndex
+            this["short"] = naming.selectedIndex == 1
+            this["name"] = patchName
+            this["project"] = projectNameField.text.trim()
+            this["source"] = srcFlagCheckBox.isSelected
+            this["compile"] = autoCompileCheckBox.isSelected
+            this["cloud"] = cloudFlagCheckBox.isSelected
+            this["deploy"] = needDeployCheckBox.isSelected
+        }
         val shouldAutoCompile = autoCompileCheckBox.isSelected
         val javaFilesToCompile = if (shouldAutoCompile) collectJavaFilesToCompile(selectedFiles, project) else emptyList()
 
@@ -519,13 +548,15 @@ class PatcherDialog(private val event: AnActionEvent) : DialogWrapper(event.proj
             title = "正在打包导出 UAP 补丁…",
             cancellable = true,
             backgroundWork = { indicator ->
+                val start = System.nanoTime()
                 util.exportPatcher(indicator, replaceExisting)
+                UapNotifications.exportStats(start, output.toFile().length())
             },
             onSuccess = {
                 UapNotifications.notifyFileExported(
                     project,
                     "UAP 补丁导出成功",
-                    util.zipName,
+                    "${util.zipName} · $it",
                     output.toFile()
                 )
             },

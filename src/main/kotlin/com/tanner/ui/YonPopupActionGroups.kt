@@ -4,6 +4,8 @@ import com.intellij.openapi.actionSystem.ActionUpdateThread
 import com.intellij.openapi.actionSystem.AnAction
 import com.intellij.openapi.actionSystem.AnActionEvent
 import com.intellij.openapi.actionSystem.DefaultActionGroup
+import com.intellij.openapi.actionSystem.ActionManager
+import com.intellij.openapi.actionSystem.Separator
 import com.intellij.openapi.options.ShowSettingsUtil
 import com.intellij.openapi.project.DumbAware
 import com.tanner.base.YonProjectStackDetector
@@ -36,6 +38,32 @@ class BipProjectPopupActionGroup : CompactPopupActionGroup() {
         super.update(e)
         val visible = YonProjectStackDetector.isBipFlagshipProject(e.project)
         e.presentation.isEnabledAndVisible = visible
+    }
+}
+
+class YonToolsMenu : DefaultActionGroup(), DumbAware {
+    override fun getActionUpdateThread() = ActionUpdateThread.BGT
+
+    override fun getChildren(e: AnActionEvent?): Array<AnAction> {
+        val project = e?.project ?: return super.getChildren(e)
+        val manager = ActionManager.getInstance()
+        val stack = YonProjectStackDetector.detectStack(project)
+        val ids = when (stack) {
+            YonProjectStackDetector.ProjectStack.UAP_CLASSIC -> listOf(
+                "dev.openuaphome", "dev.set.libraries", "dev.patcher.export", "dev.script.export",
+                "dev.datadictionary.export", "", "dev.actionsearch", "dev.langsearch", "dev.clearclientcache",
+                "", "dev.bip.group", "dev.config"
+            )
+            YonProjectStackDetector.ProjectStack.YONBIP_FLAGSHIP -> listOf(
+                "dev.bip.yms.launch", "dev.bip.yms.workbench", "dev.bip.yms.copyrdbga", "dev.bip.yms.syncconfig",
+                "dev.bip.yms.clean", "", "dev.bip.deps.backend", "dev.bip.deps.frontend", "dev.bip.fe.start",
+                "dev.bip.script.download", "dev.bip.ypr.center", "", "dev.classic.group", "dev.bip.config"
+            )
+            else -> return super.getChildren(e)
+        }
+        return (ids + "dev.overview.settings").mapNotNull {
+            if (it.isEmpty()) Separator.getInstance() else manager.getAction(it)
+        }.toTypedArray()
     }
 }
 

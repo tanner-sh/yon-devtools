@@ -300,7 +300,7 @@ class BipScriptDownloadDialog(private val project: Project) : DialogWrapper(proj
                 PlatformWebScriptExporter.exportUiMetaMongoZip(project, domain, ypd, ynf, outDir)
             },
             onSuccess = { savedZip ->
-                UapNotifications.info(project, "UIMeta 单据模板导出成功", "已保存至 $savedZip")
+                UapNotifications.notifyFileExported(project, "UIMeta 单据模板导出成功", "已保存至 $savedZip", savedZip.toFile())
                 RevealFileAction.openFile(savedZip.toFile())
             },
             errorNotificationTitle = "导出 UIMeta 单据模板失败"

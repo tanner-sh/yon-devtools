@@ -1,5 +1,6 @@
 package com.tanner.datadictionary.action
 
+import com.tanner.ui.UiPrefs
 import com.intellij.icons.AllIcons
 import com.intellij.openapi.progress.EmptyProgressIndicator
 import com.intellij.openapi.project.Project
@@ -58,6 +59,7 @@ class DataDictionaryExportDlg private constructor(
         UapDataSourceComponent(project, UapDataSourceComponent.Mode.SELECTOR)
     )
 
+    private val prefs = UiPrefs(project, "dictionary")
     private val loadBtn = JButton("加载数据表", AllIcons.Actions.Refresh)
     private val filterField = SearchTextField(true)
     private val exportPathField: TextFieldWithBrowseButton = UapUiComponents.createDirectoryBrowseField(
@@ -98,6 +100,9 @@ class DataDictionaryExportDlg private constructor(
             environment?.mostRecentExportPath()
         )
         exportPathField.text = FileUtil.toSystemDependentName(defaultDir.toString())
+        filterField.text = prefs["pattern"]
+        exportAsBox.selectedItem = prefs["format"].ifEmpty { "pdf" }
+        needFilterDefField.isSelected = prefs.flag("filterDef", true)
         filterField.textEditor.emptyText.text = "输入表名过滤（支持通配，多条件以分号 ; 分隔），按回车加载"
 
         centerPanel = panel {
@@ -293,6 +298,9 @@ class DataDictionaryExportDlg private constructor(
             requestedFormat
         }
         val filterDefFields = needFilterDefField.isSelected
+        prefs["filterDef"] = filterDefFields
+        prefs["pattern"] = filterField.text.trim()
+        prefs["format"] = requestedFormat
         project?.let { UapProjectEnvironment.getInstance(it)?.lastDataDictExportPath = targetDirPath }
         close(OK_EXIT_CODE)
 

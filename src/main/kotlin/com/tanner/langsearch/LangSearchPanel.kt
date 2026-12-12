@@ -1,5 +1,6 @@
 package com.tanner.langsearch
 
+import com.tanner.ui.UiPrefs
 import com.intellij.icons.AllIcons
 import com.intellij.ide.actions.RevealFileAction
 import com.intellij.openapi.Disposable
@@ -45,6 +46,8 @@ class LangSearchPanel(
     parentDisposable: Disposable? = null
 ) : SimpleToolWindowPanel(true, true), Disposable {
 
+    private val prefs = UiPrefs(project, "language")
+    private val language = com.intellij.openapi.ui.ComboBox(arrayOf("全部语言", "简体中文", "繁体中文", "英文", "其他"))
     val searchField = SearchTextField(true)
     val searchBtn = JButton("搜索", AllIcons.Actions.Find)
     val statusLabel = JBLabel("输入多语键或文本后按回车开始检索").apply {
@@ -76,6 +79,19 @@ class LangSearchPanel(
             com.intellij.openapi.util.Disposer.register(parentDisposable, this)
         }
 
+        language.selectedItem = prefs["language"].ifBlank { "全部语言" }
+        searchField.history = prefs["history"].lines().filter { it.isNotEmpty() }
+        val sorter = javax.swing.table.TableRowSorter(resultTable.model)
+        resultTable.rowSorter = sorter
+        fun filterLanguage() {
+            val selected = language.selectedItem.toString()
+            prefs["language"] = selected
+            sorter.rowFilter = if (language.selectedIndex == 0) null else javax.swing.RowFilter.regexFilter(
+                "^" + java.util.regex.Pattern.quote(if (selected == "其他") "-" else selected) + "$", 2
+            )
+        }
+        language.addActionListener { filterLanguage() }
+        filterLanguage()
         searchField.textEditor.emptyText.text = "搜索 NC Home/langlib 语言包中的编码或显示文本"
 
         TableUiSupport.configureNativeTable(
@@ -115,6 +131,7 @@ class LangSearchPanel(
         val topHeader = panel {
             row {
                 cell(searchField).align(AlignX.FILL).resizableColumn()
+                cell(language)
                 cell(searchBtn)
                 cell(rowActionsToolbar)
             }
@@ -207,6 +224,7 @@ class LangSearchPanel(
         }
 
         searchField.addCurrentTextToHistory()
+        prefs["history"] = searchField.history.take(15).joinToString("\n")
         (resultTable.model as BulkTableModel).clearRows()
         statusLabel.text = "正在扫描 $homePath/langlib 下的语言包…"
 

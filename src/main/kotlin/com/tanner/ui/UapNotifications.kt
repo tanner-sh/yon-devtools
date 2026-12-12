@@ -14,6 +14,9 @@ import com.intellij.openapi.util.text.StringUtil
 import com.intellij.ui.awt.RelativePoint
 import com.tanner.bip.config.BipDevConfigurable
 import com.tanner.devconfig.UapDevConfigurable
+import com.intellij.openapi.ide.CopyPasteManager
+import com.intellij.openapi.ui.Messages
+import java.awt.datatransfer.StringSelection
 import java.io.File
 import javax.swing.JComponent
 
@@ -43,6 +46,20 @@ object UapNotifications {
         runOnEdt {
             val group = NotificationGroupManager.getInstance().getNotificationGroup(GROUP_ID) ?: return@runOnEdt
             val notification = group.createNotification(title, content, NotificationType.INFORMATION)
+            if (target.extension.lowercase() in setOf("pdf", "html", "md", "sql", "zip", "tar", "gz", "qp")) {
+                notification.addAction(NotificationAction.createSimpleExpiring("打开文件") {
+                    ApplicationManager.getApplication().executeOnPooledThread {
+                        try {
+                            java.awt.Desktop.getDesktop().open(target)
+                        } catch (ex: Exception) {
+                            warn(project, "无法打开文件", ex.message ?: target.name)
+                        }
+                    }
+                })
+            }
+            notification.addAction(NotificationAction.createSimpleExpiring("复制路径") {
+                CopyPasteManager.getInstance().setContents(StringSelection(target.absolutePath))
+            })
             notification.addAction(
                 NotificationAction.createSimpleExpiring(RevealFileAction.getActionName()) {
                     if (target.isDirectory) {
@@ -56,6 +73,32 @@ object UapNotifications {
             )
             notification.notify(project)
         }
+    }
+
+    fun exportFailed(project: Project?, title: String, error: Throwable, bip: Boolean = false, retry: () -> Unit) {
+        val detail = error.message?.takeIf { it.isNotBlank() } ?: error.javaClass.simpleName
+        runOnEdt {
+            val group = NotificationGroupManager.getInstance().getNotificationGroup(GROUP_ID) ?: return@runOnEdt
+            val message = StringUtil.escapeXmlEntities(detail.lineSequence().first().take(220))
+            val notification = group.createNotification(title, message, NotificationType.ERROR)
+            notification.addAction(NotificationAction.createSimpleExpiring("重新执行…") {
+                if (project?.isDisposed != true) retry()
+            })
+            notification.addAction(NotificationAction.createSimpleExpiring("打开配置") {
+                val settings = ShowSettingsUtil.getInstance()
+                if (bip) settings.showSettingsDialog(project, BipDevConfigurable::class.java)
+                else settings.showSettingsDialog(project, UapDevConfigurable::class.java)
+            })
+            notification.addAction(NotificationAction.createSimple("查看详情") {
+                Messages.showErrorDialog(project, detail, title)
+            })
+            notification.notify(project)
+        }
+    }
+
+    fun exportStats(start: Long, bytes: Long): String {
+        val elapsed = (System.nanoTime() - start) / 1_000_000
+        return "${StringUtil.formatFileSize(bytes)} · ${elapsed} ms"
     }
 
     @JvmStatic

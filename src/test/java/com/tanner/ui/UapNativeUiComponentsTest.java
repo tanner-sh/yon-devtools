@@ -107,6 +107,16 @@ public class UapNativeUiComponentsTest extends BasePlatformTestCase {
         }
     }
 
+    public void testUiChoicesAreScopedAndClearedWithBlankValues() {
+        UiPrefs a = new UiPrefs(getProject(), "test.a");
+        UiPrefs b = new UiPrefs(getProject(), "test.b");
+        a.set("filter", true);
+        assertTrue(a.flag("filter", false));
+        assertFalse(b.flag("filter", false));
+        a.set("filter", "");
+        assertEquals("", a.get("filter"));
+    }
+
     public void testSharedCheckableTablePanelTracksBulkCheckChanges() {
         BulkTableModel model = new BulkTableModel(
                 new String[]{"序号", "选中", "名称"},

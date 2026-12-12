@@ -212,7 +212,7 @@
             <reference id="dev.bip.project.group"/>
         </group>
 
-        <group icon="/img/logo.svg"
+        <group class="com.tanner.ui.YonToolsMenu" icon="/img/logo.svg"
                id="dev.group"
                popup="true">
             <add-to-group anchor="first" group-id="ToolbarRunGroup"/>

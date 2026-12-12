@@ -48,7 +48,8 @@ object ZipUtil {
 
     @JvmStatic
     @Throws(BusinessException::class)
-    fun toZip(sourceDirectory: Path, zipPath: Path, replaceExisting: Boolean): String {
+    @JvmOverloads
+    fun toZip(sourceDirectory: Path, zipPath: Path, replaceExisting: Boolean, compression: Int = -1): String {
         val sourcePath = sourceDirectory.toAbsolutePath().normalize()
         val normalizedZipPath = zipPath.toAbsolutePath().normalize()
         val file = sourcePath.toFile()
@@ -66,6 +67,7 @@ object ZipUtil {
             FileOutputStream(tempFile.toFile()).use { fileOutputStream ->
                 CheckedOutputStream(fileOutputStream, CRC32()).use { cos ->
                     ZipOutputStream(cos).use { out ->
+                        out.setLevel(compression)
                         compress(file, out, sourcePath)
                     }
                 }

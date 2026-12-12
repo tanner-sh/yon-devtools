@@ -1,5 +1,6 @@
 package com.tanner.bip.ypr.ui
 
+import com.tanner.ui.UiPrefs
 import com.intellij.icons.AllIcons
 import com.intellij.ide.actions.RevealFileAction
 import com.intellij.openapi.fileEditor.FileEditorManager
@@ -63,6 +64,8 @@ class YprDiscCenterDialog(private val project: Project) : DialogWrapper(project,
     )
 
     private val workspaceRoot: Path = Paths.get(project.basePath ?: ".")
+    private val prefs = UiPrefs(project, "ypr")
+    private val moduleFilter = JBTextField()
     private val discCombo = ComboBox<String>()
     private val newDiscBtn = JButton("新建盘目录…")
     private val openYamlBtn = JButton("编辑 product.yaml")
@@ -186,7 +189,10 @@ class YprDiscCenterDialog(private val project: Project) : DialogWrapper(project,
             existing.add(defaultName)
         }
         discCombo.model = DefaultComboBoxModel(existing.toTypedArray())
-        discCombo.selectedIndex = 0
+        discCombo.selectedIndex = existing.indexOf(prefs["disc"]).coerceAtLeast(0)
+        buildModeCombo.selectedItem = YprCtlMavenResolver.YprBuildMode.entries.firstOrNull {
+            it.name == prefs["mode"]
+        } ?: YprCtlMavenResolver.YprBuildMode.PRODUCT_DISC
         initDefaultScriptSourceDir()
         loadSelectedDiscIntoForm()
     }
@@ -296,10 +302,24 @@ class YprDiscCenterDialog(private val project: Project) : DialogWrapper(project,
     }
 
     private fun buildExecutionAndModulesTab(): JComponent {
+        val sorter = javax.swing.table.TableRowSorter(moduleTableModel)
+        moduleCheckTable.table.rowSorter = sorter
+        moduleFilter.emptyText.text = "按模块名、类型或路径筛选（不改变勾选）"
+        moduleFilter.document.addDocumentListener(object : com.intellij.ui.DocumentAdapter() {
+            override fun textChanged(e: javax.swing.event.DocumentEvent) {
+                val text = moduleFilter.text.trim()
+                sorter.rowFilter = if (text.isBlank()) null else javax.swing.RowFilter.regexFilter(
+                    "(?i)" + java.util.regex.Pattern.quote(text), 2, 3, 4
+                )
+                prefs["filter"] = text
+            }
+        })
+        moduleFilter.text = prefs["filter"]
         val tableCard = moduleCheckTable.createTitledCard("选择要纳入本次制盘或补丁的前后端制品").apply {
             preferredSize = Dimension(JBUI.scale(720), JBUI.scale(215))
         }
         return panel {
+            row { cell(moduleFilter).align(AlignX.FILL) }
             row {
                 cell(tableCard).align(Align.FILL).resizableColumn()
             }.resizableRow()
@@ -506,6 +526,8 @@ class YprDiscCenterDialog(private val project: Project) : DialogWrapper(project,
                 project,
                 runtimeConfigSnapshot.ymsConfig.ymsConsoleAccessKey
             ).trim()
+            prefs["disc"] = discName
+            prefs["mode"] = mode.name
             super.doOKAction()
         } catch (ex: BusinessException) {
             cleanupBuildWorkspace()
