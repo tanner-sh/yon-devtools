@@ -85,14 +85,68 @@ public class MySqlEngineTest {
                 new MySqlEngine().getAllTableInfo(plainSchema, "demo", null).getFirst().getComment());
     }
 
+    @Test
+    public void fiveHundredTablesUseBoundedBatchesOnBothEngines() throws Exception {
+        var tables = new ArrayList<TableInfo>();
+        for (int i = 0; i < 500; i++) tables.add(new TableInfo("TAB_" + i, ""));
+        for (String product : List.of("Oracle", "MySQL")) {
+            var queries = new AtomicInteger();
+            Connection connection = connectionReturning(product, sql -> {
+                queries.incrementAndGet();
+                assertEquals(sql.contains("INFORMATION_SCHEMA") ? 101L : 100L,
+                        sql.chars().filter(c -> c == '?').count());
+                return List.of();
+            });
+            var tool = new com.tanner.datadictionary.tool.DataDictionaryExportTool(
+                    connection, new com.intellij.openapi.progress.EmptyProgressIndicator());
+            var result = tool.load(tables, false);
+            assertEquals(500, result.size());
+            assertEquals("TAB_499", result.get(499).getTableInfo().getTableName());
+            assertEquals(product.equals("Oracle") ? 20 : 10, queries.get());
+        }
+    }
+
+    @Test
+    public void sameColumnNamesKeepPerTableCommentsAndEnums() throws Exception {
+        for (IEngine engine : List.of(new OracleEngine(), new MySqlEngine())) {
+            Connection connection = connectionReturning(sql -> {
+                if (sql.contains("JOIN MD_ENUMVALUE")) return List.of(
+                        row("TABLE_NAME", "B", "PROPERTY_NAME", "FLAG", "ENUM_NAME", "停用", "ENUM_VALUE", "0"),
+                        row("TABLE_NAME", "A", "PROPERTY_NAME", "FLAG", "ENUM_NAME", "启用", "ENUM_VALUE", "1"));
+                if (sql.contains("MD_COLUMN")) return List.of(
+                        row("TABLE_NAME", "A", "NAME", "flag", "DISPLAYNAME", "NC"));
+                if (sql.contains("USER_COL_COMMENTS")) return List.of(
+                        row("TABLE_NAME", "B", "COLUMN_NAME", "FLAG", "COMMENTS", "B"));
+                return List.of(row("TABLE_NAME", "B", "COLUMN_NAME", "FLAG", "COLUMN_ID", 2, "COMMENTS", "B"),
+                        row("TABLE_NAME", "A", "COLUMN_NAME", "FLAG", "COLUMN_ID", 1, "COMMENTS", "A"),
+                        row("TABLE_NAME", "A", "COLUMN_NAME", "DEF12", "COLUMN_ID", 2, "COMMENTS", null));
+            });
+            var result = engine.loadColumnBatch(connection, List.of("A", "B"), true, null);
+            assertEquals(1, result.get("A").size());
+            assertEquals(engine instanceof OracleEngine ? "NC" : "A", result.get("A").get(0).getComment());
+            assertEquals("B", result.get("B").get(0).getComment());
+            assertEquals("1=启用;", result.get("A").get(0).getEnumValue());
+            assertEquals("0=停用;", result.get("B").get(0).getEnumValue());
+        }
+    }
+
     @FunctionalInterface
     private interface Query {
         List<Map<String, Object>> rows(String sql) throws SQLException;
     }
 
     private Connection connectionReturning(Query query) {
+        return connectionReturning("MySQL", query);
+    }
+
+    private Connection connectionReturning(String product, Query query) {
         return (Connection) Proxy.newProxyInstance(getClass().getClassLoader(),
                 new Class[]{Connection.class}, (proxy, method, args) -> {
+                    if ("getMetaData".equals(method.getName())) {
+                        return Proxy.newProxyInstance(getClass().getClassLoader(),
+                                new Class[]{java.sql.DatabaseMetaData.class}, (p, m, a) ->
+                                        "getDatabaseProductName".equals(m.getName()) ? product : defaultValue(m.getReturnType()));
+                    }
                     if ("getCatalog".equals(method.getName())) {
                         return "demo";
                     }

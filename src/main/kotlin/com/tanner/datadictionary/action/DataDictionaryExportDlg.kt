@@ -302,7 +302,7 @@ class DataDictionaryExportDlg private constructor(
             cancellable = true,
             backgroundWork = { indicator ->
                 Files.createDirectories(Path.of(targetDirPath))
-                ClassLoaderUtil.getUapJdbcClassLoader(settings.homePath).use { classLoader ->
+                val tables = ClassLoaderUtil.getUapJdbcClassLoader(settings.homePath).use { classLoader ->
                     DbUtil.getConnection(
                         classLoader,
                         settings.driverClass,
@@ -311,9 +311,13 @@ class DataDictionaryExportDlg private constructor(
                         settings.password
                     ).use { connection ->
                         DataDictionaryExportTool(connection, indicator)
-                            .export(targetDirPath, selectedTables, exportFormat, filterDefFields)
+                            .load(selectedTables, filterDefFields)
                     }
                 }
+                indicator.checkCanceled()
+                indicator.text = "正在组装导出数据"
+                indicator.isIndeterminate = true
+                DataDictionaryExportTool.write(tables, Path.of(targetDirPath), exportFormat)
             },
             onSuccess = {
                 UapNotifications.notifyFileExported(

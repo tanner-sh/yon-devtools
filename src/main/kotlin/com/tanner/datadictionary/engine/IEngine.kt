@@ -36,6 +36,12 @@ interface IEngine {
         connection: Connection, tableName: String,
         needFilterDefField: Boolean,
         indicator: ProgressIndicator?
-    ): List<ColumnInfo>
+    ): List<ColumnInfo> {
+        return loadColumnBatch(connection, listOf(tableName), needFilterDefField, indicator).getValue(tableName)
+    }
 
+    @Throws(BusinessException::class)
+    fun loadColumnBatch(
+        connection: Connection, names: List<String>, needFilterDefField: Boolean, indicator: ProgressIndicator?
+    ): Map<String, List<ColumnInfo>>
 }

@@ -12,27 +12,25 @@ class DataDictionaryExportTool(
     private val connection: Connection,
     private val progressIndicator: ProgressIndicator
 ) {
-    @Throws(Exception::class)
-    fun export(exportDirPath: String, selectedTables: List<TableInfo>, exportAs: String, needFilterDefField: Boolean) {
+    fun load(selectedTables: List<TableInfo>, needFilterDefField: Boolean): List<AggTable> {
         progressIndicator.text = "正在查询数据字典"
         progressIndicator.isIndeterminate = selectedTables.isEmpty()
         val engine = DbUtil.getEngine(connection)
-        val tables = selectedTables.mapIndexed { index, table ->
+        val result = ArrayList<AggTable>(selectedTables.size)
+        for (batch in selectedTables.chunked(100)) {
             progressIndicator.checkCanceled()
-            progressIndicator.text = "正在查询数据字典(${index + 1}/${selectedTables.size})"
-            val columns = engine.getAllColumnInfo(
-                connection, checkNotNull(table.tableName), needFilterDefField, progressIndicator
-            )
-            progressIndicator.fraction = (index + 1).toDouble() / selectedTables.size
-            AggTable().apply {
-                tableInfo = table
-                columnInfoList = columns
+            progressIndicator.text = "正在查询数据字典 (${result.size + 1}–${result.size + batch.size}/${selectedTables.size})"
+            val names = batch.map { checkNotNull(it.tableName) }
+            val columns = engine.loadColumnBatch(connection, names.distinct(), needFilterDefField, progressIndicator)
+            batch.forEachIndexed { index, table ->
+                result.add(AggTable().apply {
+                    tableInfo = table
+                    columnInfoList = columns.getValue(names[index])
+                })
             }
+            progressIndicator.fraction = result.size.toDouble() / selectedTables.size
         }
-        progressIndicator.checkCanceled()
-        progressIndicator.text = "正在组装导出数据"
-        write(tables, Path.of(exportDirPath), exportAs)
-        progressIndicator.fraction = 1.0
+        return result
     }
 
     companion object {

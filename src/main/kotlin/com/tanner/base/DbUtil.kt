@@ -50,13 +50,14 @@ object DbUtil {
                 checkCanceled(indicator)
                 preparedStatement.executeQuery().use { resultSet ->
                     val resultList = ArrayList<MutableMap<String, Any?>>()
-                    val resultSetMetaData = resultSet.metaData
+                    val meta = resultSet.metaData
+                    val labels = Array(meta.columnCount) { meta.getColumnLabel(it + 1) }
                     while (resultSet.next()) {
                         checkCanceled(indicator)
                         val map: MutableMap<String, Any?> = TreeMap(String.CASE_INSENSITIVE_ORDER)
-                        for (i in 1..resultSetMetaData.columnCount) {
-                            val columnName = resultSetMetaData.getColumnLabel(i)
-                            val columnValue = resultSet.getObject(i)
+                        for (i in labels.indices) {
+                            val columnName = labels[i]
+                            val columnValue = resultSet.getObject(i + 1)
                             map[columnName] = columnValue
                         }
                         resultList.add(map)
@@ -111,18 +112,20 @@ object DbUtil {
                     }
                 }
                 preparedStatement.executeQuery().use { resultSet ->
-                    val resultSetMetaData = resultSet.metaData
+                    val meta = resultSet.metaData
+                    val labels = Array(meta.columnCount) { meta.getColumnLabel(it + 1) }
+                    val types = IntArray(labels.size) { meta.getColumnType(it + 1) }
+                    val columnNames = labels.joinToString(",", "(", ")")
                     while (resultSet.next()) {
                         checkCanceled(indicator)
                         val exportSql = StringBuilder("insert into ")
                             .append(tableName).append(" ")
-                        val columnNames = StringBuilder("(")
                         val columnValues = StringBuilder()
                         var guardLiteral: String? = null
-                        for (i in 1..resultSetMetaData.columnCount) {
-                            val columnName = resultSetMetaData.getColumnLabel(i)
-                            val columnType = resultSetMetaData.getColumnType(i)
-                            val columnValue = resultSet.getObject(i)
+                        for (i in labels.indices) {
+                            val columnName = labels[i]
+                            val columnType = types[i]
+                            val columnValue = resultSet.getObject(i + 1)
                             val formattedValue = getColumnValue(columnType, columnValue, mysqlDialect)
                             if (notExistsGuard != null &&
                                 columnName.equals(notExistsGuard.sourceColumn, ignoreCase = true) &&
@@ -130,10 +133,8 @@ object DbUtil {
                             ) {
                                 guardLiteral = formattedValue
                             }
-                            columnNames.append(columnName).append(",")
                             columnValues.append(formattedValue).append(",")
                         }
-                        columnNames.deleteCharAt(columnNames.length - 1).append(")")
                         columnValues.deleteCharAt(columnValues.length - 1)
                         if (notExistsGuard != null && guardLiteral != null) {
                             collectedGuardLiterals?.add(guardLiteral)
