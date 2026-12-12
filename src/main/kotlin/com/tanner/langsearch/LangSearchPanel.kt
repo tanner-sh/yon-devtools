@@ -21,6 +21,7 @@ import com.intellij.ui.dsl.builder.panel
 import com.intellij.ui.table.JBTable
 import com.intellij.util.ui.JBUI
 import com.intellij.util.ui.UIUtil
+import com.tanner.actionsearch.ProjectSearchIndexes
 import com.tanner.base.UapProjectEnvironment
 import com.tanner.ui.BulkTableModel
 import com.tanner.ui.TableUiSupport
@@ -227,7 +228,8 @@ class LangSearchPanel(
             },
             backgroundWork = { indicator ->
                 indicator.isIndeterminate = true
-                SearchAction.scanLanguageJars(homePath, keyword, indicator, warnings)
+                val index = project?.getService(ProjectSearchIndexes::class.java)?.languages ?: SearchAction.Index()
+                index.scanLanguageJars(homePath, keyword, indicator, warnings)
             },
             onSuccess = { results ->
                 val rows = results.mapIndexed { idx, info ->

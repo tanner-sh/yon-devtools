@@ -21,6 +21,7 @@ import com.intellij.ui.dsl.builder.AlignX
 import com.intellij.ui.dsl.builder.panel
 import com.intellij.util.ui.JBUI
 import com.intellij.util.ui.UIUtil
+import com.tanner.actionsearch.ProjectSearchIndexes
 import com.tanner.base.BusinessException
 import com.tanner.base.ModuleFileUtil
 import com.tanner.base.UapHomeProfileDetector
@@ -883,6 +884,7 @@ class UapDevConfigPanel(
             }
             throw t
         }
+        if (homeChanged || prevActiveWebApp != selectedApp) project?.getServiceIfCreated(ProjectSearchIndexes::class.java)?.clear()
         if (classpathChanged) {
             manualSyncedUnsavedChange = false
             savedLibrarySnapshot = null
@@ -926,6 +928,7 @@ class UapDevConfigPanel(
         savedSyncedSnapshot = null
         dataSourceDirty = false
         modulesDirty = false
+        if (hadSavedHome) project?.getServiceIfCreated(ProjectSearchIndexes::class.java)?.clear()
         return if (hadSavedHome) SaveOutcome.CLEARED_HOME else SaveOutcome.NO_OP
     }
 

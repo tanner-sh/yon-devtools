@@ -7,18 +7,21 @@ import com.intellij.openapi.util.NlsSafe
 import javax.swing.Icon
 
 class NccActionItem(
-    private var name: String?,
-    var label: String?,
-    var clazz: String?
+    private val name: String?,
+    val label: String?,
+    val clazz: String?
 ) : NavigationItem {
 
     override fun getName(): String? {
         return name
     }
 
-    fun setName(name: String?) {
-        this.name = name
-    }
+    private val searchName = name.orEmpty().lowercase()
+    private val searchLabel = label.orEmpty().lowercase()
+    private val searchClass = clazz.orEmpty().lowercase()
+
+    internal fun matches(pattern: String): Boolean =
+        searchName.contains(pattern) || searchLabel.contains(pattern) || searchClass.contains(pattern)
 
     override fun getPresentation(): ItemPresentation? {
         return object : ItemPresentation {

@@ -2,7 +2,6 @@ package com.tanner.langsearch
 
 import com.intellij.openapi.diagnostic.Logger
 import com.intellij.openapi.progress.ProgressIndicator
-import java.io.File
 import java.io.IOException
 import java.nio.ByteBuffer
 import java.nio.charset.CharacterCodingException
@@ -11,119 +10,120 @@ import java.nio.charset.CodingErrorAction
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.nio.file.Path
-import java.util.concurrent.ConcurrentHashMap
+import java.nio.file.FileVisitResult
+import java.nio.file.SimpleFileVisitor
+import java.nio.file.attribute.BasicFileAttributes
+import java.nio.file.attribute.FileTime
+import java.util.concurrent.atomic.AtomicReference
 import java.util.jar.JarFile
 import java.util.regex.Pattern
 
 object SearchAction {
 
     private val LOG = Logger.getInstance(SearchAction::class.java)
-    private const val MAX_CACHED_JARS = 512
-    private val JAR_CACHE: MutableMap<String, CachedJarResources> = ConcurrentHashMap()
     private val LINE_BREAK: Pattern = Pattern.compile("\\R")
 
-    @JvmStatic
-    fun scanLanguageJars(
-        homePath: String?,
-        searchValue: String?,
-        indicator: ProgressIndicator?,
-        warnings: MutableList<String>
-    ): List<LangInfo> {
-        if (homePath == null || homePath.isBlank() || searchValue == null || searchValue.isEmpty()) {
-            return emptyList()
-        }
-        val langDir = Path.of(homePath, "langlib")
-        if (!Files.isDirectory(langDir)) {
-            return emptyList()
-        }
-        val jarFiles: List<File> = try {
-            Files.walk(langDir).use { walk ->
-                walk.filter { Files.isRegularFile(it) }
-                    .filter { it.fileName.toString().endsWith(".jar") }
-                    .map { it.toFile() }
-                    .toList()
+    /** Keep the portion that fits, rather than evicting the previous JAR on every sequential scan. */
+    class Index(private val budget: Long = 64L * 1024 * 1024) {
+        private val cache = AtomicReference<Map<String, CachedJarResources>>(emptyMap())
+
+        fun clear() = cache.set(emptyMap())
+
+        fun cachedJarCount(): Int = cache.get().size
+
+        fun invalidate(paths: Set<String>) {
+            if (paths.isEmpty()) return
+            cache.updateAndGet { current ->
+                if (paths.any { it in current }) current - paths else current
             }
-        } catch (e: IOException) {
-            warnings.add(langDir.toString() + ": " + e.message)
-            LOG.warn("Failed to list language directory: $langDir", e)
-            return emptyList()
         }
 
-        val matchedLangs = ArrayList<LangInfo>()
-        for (file in jarFiles) {
-            checkCanceled(indicator)
-            val entries = loadOrGetCachedJarEntries(file, indicator, warnings)
-            val jarPath = file.path
-            for (entry in entries) {
-                checkCanceled(indicator)
-                val lines = entry.lines
-                for (i in lines.indices) {
-                    if (lines[i].contains(searchValue)) {
-                        matchedLangs.add(
-                            LangInfo(
-                                i + 1,
-                                jarPath,
-                                entry.entryName,
-                                entry.language,
-                                lines[i]
-                            )
-                        )
-                    }
+        fun scanLanguageJars(
+            homePath: String?,
+            searchValue: String?,
+            indicator: ProgressIndicator?,
+            warnings: MutableList<String>
+        ): List<LangInfo> {
+            if (homePath.isNullOrBlank() || searchValue.isNullOrEmpty()) return emptyList()
+            val root = Path.of(homePath, "langlib").toAbsolutePath().normalize()
+            if (!Files.isDirectory(root)) {
+                clear()
+                return emptyList()
+            }
+            val previous = cache.get()
+            val next = HashMap<String, CachedJarResources>()
+            var remaining = budget
+            val matches = ArrayList<LangInfo>()
+            Files.walkFileTree(root, object : SimpleFileVisitor<Path>() {
+                override fun preVisitDirectory(dir: Path, attrs: BasicFileAttributes): FileVisitResult {
+                    indicator?.checkCanceled()
+                    return FileVisitResult.CONTINUE
                 }
-            }
-        }
-        return matchedLangs
-    }
 
-    private fun loadOrGetCachedJarEntries(
-        file: File,
-        indicator: ProgressIndicator?,
-        warnings: MutableList<String>
-    ): List<DecodedPropertyEntry> {
-        val normalizedPath = file.toPath().toAbsolutePath().normalize().toString()
-        val lastModified = file.lastModified()
-        val size = file.length()
-        val cached = JAR_CACHE[normalizedPath]
-        if (cached != null && cached.lastModified == lastModified && cached.size == size) {
-            return cached.entries
-        }
-
-        val parsed = ArrayList<DecodedPropertyEntry>()
-        try {
-            JarFile(file).use { jarFile ->
-                val entries = jarFile.entries()
-                val displayPath = file.path
-                while (entries.hasMoreElements()) {
-                    checkCanceled(indicator)
-                    val entry = entries.nextElement()
-                    if (!entry.isDirectory && entry.name.endsWith(".properties")) {
-                        jarFile.getInputStream(entry).use { input ->
-                            val lines = decodeLines(input.readAllBytes())
-                            if (lines.isNotEmpty()) {
-                                val language = detectLanguage(displayPath, entry.name)
-                                parsed.add(DecodedPropertyEntry(entry.name, language, lines))
+                override fun visitFile(file: Path, attrs: BasicFileAttributes): FileVisitResult {
+                    indicator?.checkCanceled()
+                    if (!file.fileName.toString().endsWith(".jar")) return FileVisitResult.CONTINUE
+                    val actual = if (attrs.isSymbolicLink) {
+                        try {
+                            Files.readAttributes(file, BasicFileAttributes::class.java)
+                        } catch (e: IOException) {
+                            return visitFileFailed(file, e)
+                        }
+                    } else attrs
+                    if (!actual.isRegularFile) return FileVisitResult.CONTINUE
+                    val path = file.toFile().invariantSeparatorsPath
+                    val cached = previous[path]
+                    val jar = if (cached != null && cached.modified == actual.lastModifiedTime() &&
+                        cached.size == actual.size() && cached.key == actual.fileKey()
+                    ) cached else {
+                        try {
+                            readJar(file, actual, indicator)
+                        } catch (e: IOException) {
+                            return visitFileFailed(file, e)
+                        }
+                    }
+                    if (jar.weight <= remaining) {
+                        next[path] = jar
+                        remaining -= jar.weight
+                    }
+                    for (entry in jar.entries) {
+                        for ((index, line) in entry.lines.withIndex()) {
+                            if (index % 512 == 0) indicator?.checkCanceled()
+                            if (line.contains(searchValue)) {
+                                matches.add(LangInfo(index + 1, file.toString(), entry.entryName, entry.language, line))
                             }
                         }
                     }
+                    return FileVisitResult.CONTINUE
                 }
-            }
-        } catch (exception: IOException) {
-            val warning = file.path + ": " + exception.message
-            warnings.add(warning)
-            LOG.warn("Failed to read language JAR: $file", exception)
-            return emptyList()
-        }
 
-        if (JAR_CACHE.size >= MAX_CACHED_JARS) {
-            JAR_CACHE.clear()
+                override fun visitFileFailed(file: Path, exc: IOException): FileVisitResult {
+                    warnings.add("$file: ${exc.message}")
+                    LOG.warn("Failed to read language resources: $file", exc)
+                    return FileVisitResult.CONTINUE
+                }
+            })
+            // Only retain files still present in this Home, unless a VFS event raced this scan.
+            cache.compareAndSet(previous, next)
+            return matches
         }
-        val immutableEntries = parsed.toList()
-        JAR_CACHE[normalizedPath] = CachedJarResources(lastModified, size, immutableEntries)
-        return immutableEntries
     }
 
-    private fun checkCanceled(indicator: ProgressIndicator?) {
-        indicator?.checkCanceled()
+    private fun readJar(file: Path, attrs: BasicFileAttributes, indicator: ProgressIndicator?): CachedJarResources {
+        val parsed = ArrayList<DecodedPropertyEntry>()
+        var weight = 512L + 2L * file.toString().length
+        JarFile(file.toFile()).use { jar ->
+            for (entry in jar.entries()) {
+                indicator?.checkCanceled()
+                if (entry.isDirectory || !entry.name.endsWith(".properties")) continue
+                val lines = jar.getInputStream(entry).use { decodeLines(it.readAllBytes()) }
+                if (lines.isEmpty()) continue
+                // Approximate decoded UTF-16 data, strings, array references and entry metadata.
+                weight += 192L + 2L * entry.name.length + lines.sumOf { 56L + 2L * it.length }
+                parsed.add(DecodedPropertyEntry(entry.name, detectLanguage(file.toString(), entry.name), lines))
+            }
+        }
+        return CachedJarResources(attrs.lastModifiedTime(), attrs.size(), attrs.fileKey(), parsed, weight)
     }
 
     private fun detectLanguage(path: String, text: String): String {
@@ -230,19 +230,15 @@ object SearchAction {
                 content.copyOf(prefix.size).contentEquals(prefix)
     }
 
-    @JvmStatic
-    fun cachedJarCountForTest(): Int {
-        return JAR_CACHE.size
-    }
-
-    @JvmStatic
-    fun clearCacheForTest() {
-        JAR_CACHE.clear()
-    }
-
     private class DecodedPropertyEntry(val entryName: String, val language: String, val lines: Array<String>)
 
-    private class CachedJarResources(val lastModified: Long, val size: Long, val entries: List<DecodedPropertyEntry>)
+    private class CachedJarResources(
+        val modified: FileTime,
+        val size: Long,
+        val key: Any?,
+        val entries: List<DecodedPropertyEntry>,
+        val weight: Long
+    )
 
     @JvmRecord
     data class LineMatch(val lineNumber: Int, val text: String)

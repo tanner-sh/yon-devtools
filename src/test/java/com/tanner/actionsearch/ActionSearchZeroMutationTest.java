@@ -118,6 +118,27 @@ public class ActionSearchZeroMutationTest {
         );
     }
 
+    @Test
+    public void hotSearchReusesResultsAndVfsRefreshesOnlyChangedSource() throws Exception {
+        var cache = new ActionFileCache();
+        String home = tempFolder.newFolder().getAbsolutePath();
+        Path src = tempFolder.newFolder().toPath();
+        Path dir = Files.createDirectories(src.resolve("yyconfig/modules/m/action"));
+        Path a = Files.writeString(dir.resolve("a.xml"), "<actions><action name='a' label='Old'/></actions>");
+        Files.writeString(dir.resolve("b.xml"), "<actions><action name='b'/></actions>");
+        var first = cache.load(home, null, src.toString(), null);
+        org.junit.Assert.assertSame(first, cache.load(home, null, src.toString(), null));
+        var stamp = Files.getLastModifiedTime(a);
+        Files.writeString(a, "<actions><action name='a' label='New'/></actions>");
+        Files.setLastModifiedTime(a, stamp);
+        cache.invalidate(kotlin.sequences.SequencesKt.sequenceOf(a.toString().replace('\\', '/')));
+        var next = cache.load(home, null, src.toString(), null);
+        assertEquals("New", next.get(0).getLabel());
+        org.junit.Assert.assertSame(first.get(1), next.get(1));
+        assertEquals(true, MyChooseByNameItemProvider.matches(next.get(0), "new"));
+        assertEquals(0, cache.load(home, null, null, null).size());
+    }
+
     private static void writeJarWithXml(Path jarPath, String entryName, String xmlContent) throws IOException {
         Files.createDirectories(jarPath.getParent());
         try (OutputStream fos = Files.newOutputStream(jarPath);

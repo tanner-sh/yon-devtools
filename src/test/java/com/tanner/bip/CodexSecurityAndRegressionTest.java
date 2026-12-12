@@ -212,12 +212,13 @@ public class CodexSecurityAndRegressionTest {
         writeLangJar(jarPath, "lang/simpchn/demo.properties", "btn.save=保存单据\nbtn.cancel=取消\n");
 
         List<String> warnings = new ArrayList<>();
-        List<LangInfo> matches1 = SearchAction.scanLanguageJars(ncHome.toString(), "保存单据", null, warnings);
+        var index = new SearchAction.Index();
+        List<LangInfo> matches1 = index.scanLanguageJars(ncHome.toString(), "保存单据", null, warnings);
         assertEquals(1, matches1.size());
         assertEquals("简体中文", matches1.get(0).getLanguage());
 
         // Second query hits in-memory decoded lines cache
-        List<LangInfo> matches2 = SearchAction.scanLanguageJars(ncHome.toString(), "取消", null, warnings);
+        List<LangInfo> matches2 = index.scanLanguageJars(ncHome.toString(), "取消", null, warnings);
         assertEquals(1, matches2.size());
         assertEquals(2, matches2.get(0).getLineNumber());
     }

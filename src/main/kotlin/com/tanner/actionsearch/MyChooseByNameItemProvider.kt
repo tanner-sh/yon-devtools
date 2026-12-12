@@ -5,7 +5,7 @@ import com.intellij.ide.util.gotoByName.ChooseByNameViewModel
 import com.intellij.openapi.progress.ProgressIndicator
 import com.intellij.openapi.project.Project
 import com.intellij.util.Processor
-import com.intellij.util.containers.ContainerUtil
+import com.intellij.openapi.progress.ProcessCanceledException
 import com.tanner.actionsearch.entity.Action
 import com.tanner.base.UapHomeProfileDetector
 import com.tanner.base.UapProjectEnvironment
@@ -38,9 +38,11 @@ class MyChooseByNameItemProvider : ChooseByNameItemProvider {
     ): Boolean {
         val normalizedPattern = pattern.lowercase()
         val allItems = loadAllNccActionItems(base.project, cancelled)
-        val matched = allItems.filter { item -> matches(item, normalizedPattern) }
-        cancelled.checkCanceled()
-        return ContainerUtil.process(matched, consumer)
+        for (item in allItems) {
+            cancelled.checkCanceled()
+            if (matches(item, normalizedPattern) && !consumer.process(item)) return false
+        }
+        return true
     }
 
     companion object {
@@ -49,22 +51,8 @@ class MyChooseByNameItemProvider : ChooseByNameItemProvider {
             ".git", ".idea", ".gradle", "build", "target", "out", "node_modules"
         )
 
-        @Volatile
-        private var sharedCache: ActionIndexCache? = null
-
         @JvmStatic
-        fun matches(item: NccActionItem, normalizedPattern: String): Boolean {
-            if (normalizedPattern.isEmpty()) {
-                return true
-            }
-            return containsIgnoreCase(item.name, normalizedPattern) ||
-                containsIgnoreCase(item.label, normalizedPattern) ||
-                containsIgnoreCase(item.clazz, normalizedPattern)
-        }
-
-        private fun containsIgnoreCase(value: String?, normalizedPattern: String): Boolean {
-            return value != null && value.lowercase().contains(normalizedPattern)
-        }
+        fun matches(item: NccActionItem, normalizedPattern: String): Boolean = item.matches(normalizedPattern)
 
         @JvmStatic
         fun loadAllNccActionItems(project: Project?, indicator: ProgressIndicator?): List<NccActionItem> {
@@ -72,12 +60,13 @@ class MyChooseByNameItemProvider : ChooseByNameItemProvider {
                 return emptyList()
             }
             val instance = UapProjectEnvironment.getInstance(project) ?: return emptyList()
-            return loadAllNccActionItemsFromHome(
-                uapHomePath = instance.uapHomePath,
-                activeWebApp = instance.activeWebApp,
-                projectBasePath = project.basePath,
-                indicator = indicator
-            )
+            val cache = project.getService(ProjectSearchIndexes::class.java).actions
+            val home = instance.uapHomePath
+            if (home.isBlank()) {
+                cache.clear()
+                return emptyList()
+            }
+            return cache.load(home, instance.activeWebApp, project.basePath, indicator)
         }
 
         @JvmStatic
@@ -108,94 +97,60 @@ class MyChooseByNameItemProvider : ChooseByNameItemProvider {
             if (uapHomePath.isNullOrBlank()) {
                 return emptyList()
             }
+            return scan(uapHomePath, activeWebApp, projectBasePath, indicator) { _, parse -> parse() }
+        }
+
+        internal fun scan(
+            uapHomePath: String,
+            activeWebApp: String?,
+            projectBasePath: String?,
+            indicator: ProgressIndicator?,
+            read: (File, () -> List<NccActionItem>) -> List<NccActionItem>
+        ): List<NccActionItem> {
             val profile = UapHomeProfileDetector.detect(uapHomePath) ?: return emptyList()
             val libDir = profile.resolveWebInfLibDir(activeWebApp)
             val extendDir = profile.resolveExtendDir(activeWebApp)
             val extendModulesDir = extendDir?.resolve("yyconfig")?.resolve("modules")?.normalize()
 
-            val jarFiles = collectJarFiles(libDir)
-            val extendXmlFiles = collectActionXmlFiles(extendModulesDir)
-            val projectXmlFiles = collectProjectActionXmlFiles(projectBasePath)
-
-            if (jarFiles.isEmpty() && extendXmlFiles.isEmpty() && projectXmlFiles.isEmpty()) {
-                return emptyList()
-            }
-
-            val scopeKey = buildString {
-                append(profile.homeDir)
-                append('|')
-                append(profile.resolveActiveWebAppName(activeWebApp))
-                append('|')
-                append(projectBasePath.orEmpty())
-            }
-            val stamp = computeCompositeStamp(scopeKey, jarFiles, extendXmlFiles, projectXmlFiles)
-            val current = sharedCache
-            if (current != null && current.stamp == stamp) {
-                return current.items
-            }
-
-            val mergedByName = LinkedHashMap<String, NccActionItem>()
-            val unnamedItems = ArrayList<NccActionItem>()
-
-            // 1. Lowest priority: JAR-embedded yyconfig inside WEB-INF/lib (read-only, no extraction)
-            for (jarFile in jarFiles) {
-                indicator?.checkCanceled()
-                parseActionsFromJar(jarFile, indicator) { action ->
-                    mergeAction(action, mergedByName, unnamedItems)
-                }
-            }
-
-            // 2. Medium priority: WEB-INF/extend/yyconfig/modules (migrated Homes / hotfix overrides)
-            for (xmlFile in extendXmlFiles) {
-                indicator?.checkCanceled()
-                try {
-                    for (action in ActionXmlParser.parse(xmlFile)) {
-                        mergeAction(action, mergedByName, unnamedItems)
+            val merged = LinkedHashMap<String, NccActionItem>()
+            val unnamed = ArrayList<NccActionItem>()
+            fun include(files: List<File>, jar: Boolean) {
+                for (file in files) {
+                    indicator?.checkCanceled()
+                    val items = read(file) {
+                        val result = ArrayList<NccActionItem>()
+                        fun add(action: Action) {
+                            result.add(NccActionItem(action.name, action.label, action.clazz))
+                        }
+                        try {
+                            if (jar) parseActionsFromJar(file, indicator, ::add)
+                            else ActionXmlParser.parse(file).forEach(::add)
+                        } catch (e: ProcessCanceledException) {
+                            throw e
+                        } catch (_: Exception) {
+                            // A broken source should not prevent searching other modules.
+                        }
+                        result
                     }
-                } catch (_: Exception) {
-                }
-            }
-
-            // 3. Highest priority: local project yyconfig/modules XML files
-            for (xmlFile in projectXmlFiles) {
-                indicator?.checkCanceled()
-                try {
-                    for (action in ActionXmlParser.parse(xmlFile)) {
-                        mergeAction(action, mergedByName, unnamedItems)
+                    for (item in items) {
+                        val name = item.name?.trim().orEmpty()
+                        if (name.isEmpty()) unnamed.add(item) else merged[name] = item
                     }
-                } catch (_: Exception) {
                 }
             }
-
-            val combined = ArrayList<NccActionItem>(mergedByName.size + unnamedItems.size)
-            combined.addAll(mergedByName.values)
-            combined.addAll(unnamedItems)
-            val items = Collections.unmodifiableList(combined)
-            sharedCache = ActionIndexCache(stamp, items)
-            return items
+            include(collectJarFiles(libDir, indicator), true)
+            include(collectActionXmlFiles(extendModulesDir, indicator), false)
+            include(collectProjectActionXmlFiles(projectBasePath, indicator), false)
+            return Collections.unmodifiableList(merged.values + unnamed)
         }
 
-        private fun mergeAction(
-            action: Action,
-            mergedByName: MutableMap<String, NccActionItem>,
-            unnamedItems: MutableList<NccActionItem>
-        ) {
-            val item = NccActionItem(action.name, action.label, action.clazz)
-            val key = action.name?.trim().orEmpty()
-            if (key.isNotEmpty()) {
-                mergedByName[key] = item
-            } else {
-                unnamedItems.add(item)
-            }
-        }
-
-        private fun collectJarFiles(libDir: Path?): List<File> {
+        private fun collectJarFiles(libDir: Path?, indicator: ProgressIndicator?): List<File> {
             if (libDir == null || !Files.isDirectory(libDir)) {
                 return emptyList()
             }
             return try {
                 Files.list(libDir).use { stream ->
-                    stream.filter { Files.isRegularFile(it) }
+                    stream.peek { indicator?.checkCanceled() }.filter { Files.isRegularFile(it) }
                         .filter {
                             val n = it.fileName.toString()
                             n.endsWith(".jar") && !n.contains("_src")
@@ -209,13 +164,13 @@ class MyChooseByNameItemProvider : ChooseByNameItemProvider {
             }
         }
 
-        private fun collectActionXmlFiles(yyconfigModulesDir: Path?): List<File> {
+        private fun collectActionXmlFiles(yyconfigModulesDir: Path?, indicator: ProgressIndicator?): List<File> {
             if (yyconfigModulesDir == null || !Files.isDirectory(yyconfigModulesDir)) {
                 return emptyList()
             }
             return try {
                 Files.walk(yyconfigModulesDir).use { walk ->
-                    walk.filter { Files.isRegularFile(it) }
+                    walk.peek { indicator?.checkCanceled() }.filter { Files.isRegularFile(it) }
                         .filter { isActionXmlPath(it.toString()) }
                         .sorted()
                         .map { it.toFile() }
@@ -226,7 +181,7 @@ class MyChooseByNameItemProvider : ChooseByNameItemProvider {
             }
         }
 
-        private fun collectProjectActionXmlFiles(projectBasePath: String?): List<File> {
+        private fun collectProjectActionXmlFiles(projectBasePath: String?, indicator: ProgressIndicator?): List<File> {
             if (projectBasePath.isNullOrBlank()) {
                 return emptyList()
             }
@@ -238,6 +193,7 @@ class MyChooseByNameItemProvider : ChooseByNameItemProvider {
             try {
                 Files.walkFileTree(root, object : SimpleFileVisitor<Path>() {
                     override fun preVisitDirectory(dir: Path, attrs: BasicFileAttributes): FileVisitResult {
+                        indicator?.checkCanceled()
                         val name = dir.fileName?.toString().orEmpty()
                         if (dir != root && name in SKIPPED_PROJECT_DIRS) {
                             return FileVisitResult.SKIP_SUBTREE
@@ -246,6 +202,7 @@ class MyChooseByNameItemProvider : ChooseByNameItemProvider {
                     }
 
                     override fun visitFile(file: Path, attrs: BasicFileAttributes): FileVisitResult {
+                        indicator?.checkCanceled()
                         val normalized = file.toString().replace('\\', '/')
                         if (normalized.contains("/yyconfig/modules/") && isActionXmlPath(normalized)) {
                             result.add(file.toFile())
@@ -273,84 +230,21 @@ class MyChooseByNameItemProvider : ChooseByNameItemProvider {
             indicator: ProgressIndicator?,
             consumer: (Action) -> Unit
         ) {
-            try {
-                JarFile(jarFile).use { jar ->
-                    if (jar.getJarEntry("yyconfig/") == null && jar.getJarEntry("yyconfig/modules/") == null) {
-                        // Fast skip for JARs without yyconfig directory entry; still check if any entry starts with yyconfig/
-                        val entries = jar.entries()
-                        var parsedAny = false
-                        while (entries.hasMoreElements()) {
-                            indicator?.checkCanceled()
-                            val entry = entries.nextElement()
-                            if (entry.isDirectory) continue
-                            val name = entry.name
-                            if (name.startsWith("yyconfig/") && isActionXmlPath(name)) {
-                                parsedAny = true
-                                try {
-                                    jar.getInputStream(entry).use { input ->
-                                        for (action in ActionXmlParser.parse(input)) {
-                                            consumer(action)
-                                        }
-                                    }
-                                } catch (_: Exception) {
-                                }
-                            }
-                        }
-                        if (parsedAny) return
-                        return
-                    }
-                    val entries = jar.entries()
-                    while (entries.hasMoreElements()) {
-                        indicator?.checkCanceled()
-                        val entry = entries.nextElement()
-                        if (entry.isDirectory) continue
-                        val name = entry.name
-                        if (name.startsWith("yyconfig/") && isActionXmlPath(name)) {
-                            try {
-                                jar.getInputStream(entry).use { input ->
-                                    for (action in ActionXmlParser.parse(input)) {
-                                        consumer(action)
-                                    }
-                                }
-                            } catch (_: Exception) {
-                            }
-                        }
+            JarFile(jarFile).use { jar ->
+                val entries = jar.entries()
+                while (entries.hasMoreElements()) {
+                    indicator?.checkCanceled()
+                    val entry = entries.nextElement()
+                    if (entry.isDirectory || !entry.name.startsWith("yyconfig/") || !isActionXmlPath(entry.name)) continue
+                    try {
+                        jar.getInputStream(entry).use { input -> ActionXmlParser.parse(input).forEach(consumer) }
+                    } catch (e: ProcessCanceledException) {
+                        throw e
+                    } catch (_: Exception) {
+                        // Keep parsing the remaining XML entries.
                     }
                 }
-            } catch (_: Exception) {
             }
-        }
-
-        private fun computeCompositeStamp(
-            scopeKey: String,
-            jarFiles: List<File>,
-            extendXmlFiles: List<File>,
-            projectXmlFiles: List<File>
-        ): DirectoryStamp {
-            val totalExpected = jarFiles.size + extendXmlFiles.size + projectXmlFiles.size
-            val entries = ArrayList<FileEntryStamp>(totalExpected)
-            fun accumulate(files: List<File>) {
-                for (f in files) {
-                    entries.add(FileEntryStamp(f.path, f.lastModified(), f.length()))
-                }
-            }
-            accumulate(jarFiles)
-            accumulate(extendXmlFiles)
-            accumulate(projectXmlFiles)
-            return DirectoryStamp(scopeKey, entries)
         }
     }
-
-    private data class FileEntryStamp(
-        val path: String,
-        val lastModified: Long,
-        val length: Long
-    )
-
-    private data class DirectoryStamp(
-        val rootPath: String,
-        val fileStamps: List<FileEntryStamp>
-    )
-
-    private data class ActionIndexCache(val stamp: DirectoryStamp, val items: List<NccActionItem>)
 }

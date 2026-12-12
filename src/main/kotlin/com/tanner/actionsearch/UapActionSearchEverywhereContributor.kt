@@ -16,7 +16,6 @@ import com.intellij.psi.search.GlobalSearchScope
 import com.intellij.ui.ColoredListCellRenderer
 import com.intellij.ui.SimpleTextAttributes
 import com.intellij.util.Processor
-import com.tanner.base.UapProjectEnvironment
 import com.tanner.ui.UapNotifications
 import java.util.Locale
 import javax.swing.JList
@@ -49,11 +48,7 @@ class UapActionSearchEverywhereContributor(
         if (pattern.isBlank()) {
             return
         }
-        val currentHome = UapProjectEnvironment.getInstance(activeProject)?.uapHomePath.orEmpty()
-        if (currentHome.isBlank()) {
-            return
-        }
-        val items = MyChooseByNameItemProvider.loadAllNccActionItemsFromHome(currentHome, progressIndicator)
+        val items = MyChooseByNameItemProvider.loadAllNccActionItems(activeProject, progressIndicator)
         val normalized = pattern.trim().lowercase(Locale.ROOT)
         for (item in items) {
             progressIndicator.checkCanceled()
