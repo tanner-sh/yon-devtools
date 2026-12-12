@@ -56,7 +56,7 @@ class YonEnvironmentBannerProvider : EditorNotificationProvider, DumbAware {
         }
 
         val bipSettings = BipProjectSettings.getInstance(project)
-        if (bipSettings.effectiveWorkbenchOrigin(project).isBlank() && isFlagshipCached(project)) {
+        if (bipSettings.effectiveWorkbenchOrigin().isBlank() && isFlagshipCached(project)) {
             return Function { editor ->
                 buildBanner(
                     project = project,

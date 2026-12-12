@@ -28,12 +28,6 @@ class UapProjectEnvironment : PersistentStateComponent<Element> {
     var connected_data_source: String = ""
         get() = blankToEmpty(field)
 
-    var nccloudJar: String = ""
-        get() = blankToEmpty(field)
-
-    var ncchrJAR: String = ""
-        get() = blankToEmpty(field)
-
     var lastPatcherPath: String = ""
         get() = blankToEmpty(field)
 
@@ -47,13 +41,6 @@ class UapProjectEnvironment : PersistentStateComponent<Element> {
         get() = blankToEmpty(field)
 
     /**
-     * When true (default), UAP classpath sync & debug launch never move or delete any file in NC Home.
-     * Instead, target webapp WEB-INF/{classes,lib} are referenced in place and parent-first + dedup
-     * classloading is injected purely in memory for the debugged process.
-     */
-    var zeroMutationMode: Boolean = true
-
-    /**
      * Target hotwebs application name for classpath scoping and debug delegation (e.g. "nccloud" or "fbip").
      * Blank means auto-detect from [UapHomeProfileDetector].
      */
@@ -63,7 +50,7 @@ class UapProjectEnvironment : PersistentStateComponent<Element> {
     /**
      * Snapshot of the Home / WebApp / mode that most recently completed project library sync successfully.
      * Used by pre-launch consistency checks to block launches when the user switched apps/Home and chose
-     * "sync later".
+     * "sync later", or when an existing project still has libraries synced under legacy non-zero-mutation mode.
      */
     var lastSyncedHomePath: String = ""
         get() = blankToEmpty(field)
@@ -81,13 +68,10 @@ class UapProjectEnvironment : PersistentStateComponent<Element> {
         element.setAttribute(ATTR_EX_MODULES, ex_modules)
         element.setAttribute(ATTR_MUST_MODULES, must_modules)
         element.setAttribute(ATTR_CONNECTED_DATA_SOURCE, connected_data_source)
-        element.setAttribute(ATTR_NCCLOUDJAR, nccloudJar)
-        element.setAttribute(ATTR_NCCHRJAR, ncchrJAR)
         element.setAttribute(ATTR_LASTPATCHERPATH, lastPatcherPath)
         element.setAttribute(ATTR_LAST_SCRIPT_EXPORT_PATH, lastScriptExportPath)
         element.setAttribute(ATTR_LAST_DATA_DICT_EXPORT_PATH, lastDataDictExportPath)
         element.setAttribute(ATTR_DEVELOPER, developer)
-        element.setAttribute(ATTR_ZERO_MUTATION_MODE, zeroMutationMode.toString())
         element.setAttribute(ATTR_ACTIVE_WEB_APP, activeWebApp)
         element.setAttribute(ATTR_LAST_SYNCED_HOME_PATH, lastSyncedHomePath)
         element.setAttribute(ATTR_LAST_SYNCED_WEB_APP, lastSyncedWebApp)
@@ -105,13 +89,10 @@ class UapProjectEnvironment : PersistentStateComponent<Element> {
         this.ex_modules = attrOrEmpty(element, ATTR_EX_MODULES)
         this.must_modules = attrOrEmpty(element, ATTR_MUST_MODULES)
         this.connected_data_source = attrOrEmpty(element, ATTR_CONNECTED_DATA_SOURCE)
-        this.nccloudJar = attrOrEmpty(element, ATTR_NCCLOUDJAR)
-        this.ncchrJAR = attrOrEmpty(element, ATTR_NCCHRJAR)
         this.lastPatcherPath = attrOrEmpty(element, ATTR_LASTPATCHERPATH)
         this.lastScriptExportPath = attrOrEmpty(element, ATTR_LAST_SCRIPT_EXPORT_PATH)
         this.lastDataDictExportPath = attrOrEmpty(element, ATTR_LAST_DATA_DICT_EXPORT_PATH)
         this.developer = attrOrEmpty(element, ATTR_DEVELOPER)
-        this.zeroMutationMode = true
         this.activeWebApp = attrOrEmpty(element, ATTR_ACTIVE_WEB_APP)
         this.lastSyncedHomePath = attrOrEmpty(element, ATTR_LAST_SYNCED_HOME_PATH)
         this.lastSyncedWebApp = attrOrEmpty(element, ATTR_LAST_SYNCED_WEB_APP)
@@ -136,13 +117,10 @@ class UapProjectEnvironment : PersistentStateComponent<Element> {
         private const val ATTR_EX_MODULES = "ex_modules"
         private const val ATTR_MUST_MODULES = "must_modules"
         private const val ATTR_CONNECTED_DATA_SOURCE = "connectedDataSource"
-        private const val ATTR_NCCLOUDJAR = "nccloudJar"
-        private const val ATTR_NCCHRJAR = "ncchrJar"
         private const val ATTR_LASTPATCHERPATH = "lastPatcherPath"
         private const val ATTR_LAST_SCRIPT_EXPORT_PATH = "lastScriptExportPath"
         private const val ATTR_LAST_DATA_DICT_EXPORT_PATH = "lastDataDictExportPath"
         private const val ATTR_DEVELOPER = "developer"
-        private const val ATTR_ZERO_MUTATION_MODE = "zeroMutationMode"
         private const val ATTR_ACTIVE_WEB_APP = "activeWebApp"
         private const val ATTR_LAST_SYNCED_HOME_PATH = "lastSyncedHomePath"
         private const val ATTR_LAST_SYNCED_WEB_APP = "lastSyncedWebApp"

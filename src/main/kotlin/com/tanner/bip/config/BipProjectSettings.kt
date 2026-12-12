@@ -22,7 +22,6 @@ class BipProjectSettings : PersistentStateComponent<BipProjectSettings.State> {
         var yprUrl: String = "",
         var accessKey: String = "",
         var envCode: String = "dev",
-        var envCodeExplicitlySet: Boolean = false,
         var ymsHomePath: String = "",
         var ymsVersion: String = "",
         var ymsModulePluginVersion: String = "8.3.1-SNAPSHOT",
@@ -51,30 +50,27 @@ class BipProjectSettings : PersistentStateComponent<BipProjectSettings.State> {
     override fun getState(): State = myState
 
     override fun loadState(state: State) {
-        if (state.envCode.isNotBlank()) {
-            state.envCodeExplicitlySet = true
-        }
         myState = state
     }
 
-    fun effectiveWorkbenchOrigin(@Suppress("UNUSED_PARAMETER") project: Project? = null): String =
+    fun effectiveWorkbenchOrigin(): String =
         BipEndpointResolver.normalizeOrigin(myState.workbenchUrl)
 
-    fun effectiveYmsCloudOrigin(@Suppress("UNUSED_PARAMETER") project: Project? = null): String =
+    fun effectiveYmsCloudOrigin(): String =
         BipEndpointResolver.resolveYmsCloudOrigin(myState.workbenchUrl, myState.ymsCloudUrl)
 
-    fun effectiveYprOrigin(@Suppress("UNUSED_PARAMETER") project: Project? = null): String =
+    fun effectiveYprOrigin(): String =
         BipEndpointResolver.resolveYprOrigin(myState.workbenchUrl, myState.ymsCloudUrl, myState.yprUrl)
 
-    fun effectiveMavenRepoDomain(project: Project? = null): String {
+    fun effectiveMavenRepoDomain(): String {
         val explicit = myState.mavenRepoDomain.trim()
-        val wbOrigin = effectiveWorkbenchOrigin(project)
+        val wbOrigin = effectiveWorkbenchOrigin()
         return deriveEffectiveMavenRepoDomain(explicit, wbOrigin)
     }
 
-    fun effectiveNpmRegistryUrl(project: Project? = null): String {
+    fun effectiveNpmRegistryUrl(): String {
         val explicit = myState.npmRegistryUrl.trim()
-        val wbOrigin = effectiveWorkbenchOrigin(project)
+        val wbOrigin = effectiveWorkbenchOrigin()
         return deriveEffectiveNpmRegistryUrl(explicit, wbOrigin)
     }
 
@@ -93,7 +89,7 @@ class BipProjectSettings : PersistentStateComponent<BipProjectSettings.State> {
     }
 
     fun isPlatformConfigured(project: Project): Boolean {
-        return effectiveWorkbenchOrigin(project).isNotBlank() &&
+        return effectiveWorkbenchOrigin().isNotBlank() &&
             myState.accessKey.isNotBlank() &&
             BipCredentialStore.getAccessSecret(project).isNotBlank()
     }

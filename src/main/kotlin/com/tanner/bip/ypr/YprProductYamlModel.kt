@@ -1,5 +1,6 @@
 package com.tanner.bip.ypr
 
+import com.tanner.base.BusinessException
 import com.tanner.base.SafeYamlCodec
 import com.tanner.bip.deps.BipMavenSettingsService
 import org.w3c.dom.Element
@@ -712,7 +713,12 @@ object YprProductYamlModel {
         if (discDir.isDirectory()) {
             return loadDiscConfig(discDir)
         }
-        return defaultConfigSupplier?.invoke() ?: createPresetDiscConfig(cleanName, workspaceRoot.fileName?.toString())
+        return defaultConfigSupplier?.invoke()
+            ?: createPresetDiscConfig(
+                discName = cleanName,
+                projectNameHint = workspaceRoot.fileName?.toString(),
+                detectedGeneration = detectWorkspacePlatformGenerationFromPoms(workspaceRoot)
+            )
     }
 
     @JvmStatic
@@ -733,7 +739,11 @@ object YprProductYamlModel {
         val yamlPath = discDir.resolve(PRODUCT_YAML_FILE_NAME)
         if (!yamlPath.isRegularFile()) {
             val initialConfig = defaultConfigSupplier?.invoke()
-                ?: createPresetDiscConfig(cleanName, workspaceRoot.fileName?.toString())
+                ?: createPresetDiscConfig(
+                    discName = cleanName,
+                    projectNameHint = workspaceRoot.fileName?.toString(),
+                    detectedGeneration = detectWorkspacePlatformGenerationFromPoms(workspaceRoot)
+                )
             saveDiscConfig(discDir, initialConfig)
         }
         val currentCfg = loadDiscConfig(discDir)
@@ -766,9 +776,14 @@ object YprProductYamlModel {
     }
 
     @JvmStatic
-    fun createPresetDiscConfig(discName: String, projectNameHint: String? = null): YprProductConfig {
+    @JvmOverloads
+    fun createPresetDiscConfig(
+        discName: String,
+        projectNameHint: String? = null,
+        detectedGeneration: YprPlatformGeneration? = null
+    ): YprProductConfig {
         val line = YprProductLinePreset.fromCode(null, fallbackFromDiscCode = discName)
-        val gen = YprPlatformGeneration.guessDefaultForProjectName(projectNameHint ?: discName)
+        val gen = detectedGeneration ?: YprPlatformGeneration.guessDefaultForProjectName(projectNameHint ?: discName)
         return YprProductConfig(
             code = discName,
             name = discName,
@@ -785,6 +800,17 @@ object YprProductYamlModel {
     }
 
     @JvmStatic
+    fun findPlaintextSecretInDiscYaml(discDir: Path): Pair<String, String>? {
+        val yamlPath = discDir.resolve(PRODUCT_YAML_FILE_NAME)
+        if (!yamlPath.isRegularFile()) return null
+        val content = runCatching { Files.readString(yamlPath, StandardCharsets.UTF_8) }.getOrNull() ?: return null
+        val parsed = runCatching { fromYaml(content) }.getOrNull() ?: return null
+        val secret = parsed.ymsConfig.ymsConsoleAccessSecret.trim()
+        if (secret.isEmpty()) return null
+        return parsed.ymsConfig.ymsConsoleAccessKey.trim() to secret
+    }
+
+    @JvmStatic
     fun loadDiscConfig(discDir: Path): YprProductConfig {
         val yamlPath = discDir.resolve(PRODUCT_YAML_FILE_NAME)
         if (yamlPath.isRegularFile()) {
@@ -796,13 +822,25 @@ object YprProductYamlModel {
 
     @JvmStatic
     @JvmOverloads
+    @Throws(BusinessException::class)
     fun saveDiscConfig(
         discDir: Path,
         config: YprProductConfig,
-        includeSecrets: Boolean = false
+        includeSecrets: Boolean = false,
+        allowOverwriteExistingPlaintextSecret: Boolean = false
     ): Path {
         Files.createDirectories(discDir)
         val yamlPath = discDir.resolve(PRODUCT_YAML_FILE_NAME)
+        if (!includeSecrets && !allowOverwriteExistingPlaintextSecret) {
+            val existingSecret = findPlaintextSecretInDiscYaml(discDir)
+            if (existingSecret != null) {
+                val akHint = existingSecret.first.ifBlank { "(未设置 AccessKey)" }
+                throw BusinessException(
+                    "检测到现有 $yamlPath 包含明文 ymsConsoleAccessSecret（AccessKey=$akHint），且尚未确认已安全保存到项目凭据库。" +
+                        "为防止覆盖抹掉唯一密钥副本，已中止保存；请先在「YonBIP 旗舰版」设置中重新配置并保存 AccessSecret，或直接手工清理该文件中的明文密钥后再重试。"
+                )
+            }
+        }
         Files.writeString(yamlPath, toYaml(config, includeSecrets = includeSecrets), StandardCharsets.UTF_8)
         return yamlPath
     }

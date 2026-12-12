@@ -342,7 +342,11 @@ public class CodexSecurityAndRegressionTest {
         Path validYmsHome = tempFolder.newFolder("custom-yms-runtime").toPath();
         Files.writeString(validYmsHome.resolve("yms.jar"), "bootstrap", StandardCharsets.UTF_8);
         Files.writeString(Files.createDirectories(validYmsHome.resolve("config")).resolve("yonbip_config.json"), "{}", StandardCharsets.UTF_8);
-        Files.writeString(Files.createDirectories(validYmsHome.resolve("modules/demo")).resolve("module.xml"), "<m/>", StandardCharsets.UTF_8);
+        Files.writeString(
+                Files.createDirectories(validYmsHome.resolve("modules/demo/1.0/WEB-INF/classes/iuap-yms-module")).resolve("module.xml"),
+                "<module name=\"demo\" context=\"/demo\"/>",
+                StandardCharsets.UTF_8
+        );
         Files.writeString(Files.createDirectories(validYmsHome.resolve("workarea")).resolve("tmp.dat"), "tmp", StandardCharsets.UTF_8);
         Path unrelatedUserFile = Files.writeString(validYmsHome.resolve("my-local-readme.txt"), "keep-safe", StandardCharsets.UTF_8);
 

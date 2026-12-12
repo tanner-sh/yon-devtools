@@ -29,7 +29,7 @@
 
 - 从 Releases（或本地 `build/distributions/`）获取安装包，在 IntelliJ IDEA 中离线安装
 - **UAP / NCC 项目**：在 `Settings -> Tools -> Yon DevTools` 中设置 NC Home 与数据源，新建或右键目录转为 UAP 模块
-- **YonBIP 旗舰版项目**：在 `Settings -> Tools -> Yon DevTools -> YonBIP 旗舰版` 中配置工作台地址、AK/SK 与 YMS Home（若工程下已有 VS Code `.vscode` 配置可自动识别回填）
+- **YonBIP 旗舰版项目**：在 `Settings -> Tools -> Yon DevTools -> YonBIP 旗舰版` 中配置工作台地址、AK/SK 与 YMS Home
 
 ## 兼容性与构建环境
 

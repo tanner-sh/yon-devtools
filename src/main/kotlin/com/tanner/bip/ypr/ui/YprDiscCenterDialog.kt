@@ -17,6 +17,7 @@ import com.intellij.ui.dsl.builder.Align
 import com.intellij.ui.dsl.builder.AlignX
 import com.intellij.ui.dsl.builder.panel
 import com.intellij.util.ui.JBUI
+import com.tanner.base.BusinessException
 import com.tanner.base.YonDevToolsPaths
 import com.tanner.bip.config.BipCredentialStore
 import com.tanner.bip.config.BipProjectSdkHelper
@@ -209,7 +210,17 @@ class YprDiscCenterDialog(private val project: Project) : DialogWrapper(project,
 
         openYamlBtn.addActionListener {
             val discDir = materializeCurrentDiscDirectory() ?: return@addActionListener
-            val yamlFile = saveFormToDiscYaml(discDir)
+            val existingYaml = discDir.resolve(YprProductYamlModel.PRODUCT_YAML_FILE_NAME)
+            val yamlFile = if (existingYaml.isRegularFile()) {
+                existingYaml
+            } else {
+                try {
+                    saveFormToDiscYaml(discDir)
+                } catch (ex: BusinessException) {
+                    UapNotifications.warn(project, "保存 product.yaml 受阻", ex.message ?: "无法保存 product.yaml")
+                    return@addActionListener
+                }
+            }
             val vf = LocalFileSystem.getInstance().refreshAndFindFileByNioFile(yamlFile)
             if (vf != null) {
                 close(CANCEL_EXIT_CODE)
@@ -218,7 +229,12 @@ class YprDiscCenterDialog(private val project: Project) : DialogWrapper(project,
         }
         openStandardXmlBtn.addActionListener {
             val discDir = materializeCurrentDiscDirectory() ?: return@addActionListener
-            saveFormToDiscYaml(discDir)
+            try {
+                saveFormToDiscYaml(discDir)
+            } catch (ex: BusinessException) {
+                UapNotifications.warn(project, "保存 product.yaml 受阻", ex.message ?: "无法保存 product.yaml")
+                return@addActionListener
+            }
             val stdXml = ensureDiscStandardXml(discDir)
             val vf = LocalFileSystem.getInstance().refreshAndFindFileByNioFile(stdXml)
             if (vf != null) {
@@ -741,7 +757,7 @@ class YprDiscCenterDialog(private val project: Project) : DialogWrapper(project,
         val state = bipSettings.state
         val cfg = YprProductYamlModel.createPresetDiscConfig(discName, project.name)
         cfg.ymsConfig = YprProductYamlModel.YprYmsConfig(
-            ymsConsoleUrl = bipSettings.effectiveYmsCloudOrigin(project).ifBlank { bipSettings.effectiveWorkbenchOrigin(project) },
+            ymsConsoleUrl = bipSettings.effectiveYmsCloudOrigin().ifBlank { bipSettings.effectiveWorkbenchOrigin() },
             ymsConsoleEnv = state.envCode.ifBlank { "dev" },
             ymsConsoleAccessKey = state.accessKey,
             ymsConsoleAccessSecret = "",
@@ -787,7 +803,7 @@ class YprDiscCenterDialog(private val project: Project) : DialogWrapper(project,
             domainCloudField.text = cfg.domainCloud.ifBlank { detectedLine.domainCloud }
             domainField.text = cfg.domain.ifBlank { detectedLine.domain }
             ymsConsoleUrlField.text = cfg.ymsConfig.ymsConsoleUrl.ifBlank {
-                bipSettings.effectiveYmsCloudOrigin(project).ifBlank { bipSettings.effectiveWorkbenchOrigin(project) }
+                bipSettings.effectiveYmsCloudOrigin().ifBlank { bipSettings.effectiveWorkbenchOrigin() }
             }
             ymsConsoleEnvField.text = cfg.ymsConfig.ymsConsoleEnv.ifBlank { bipSettings.state.envCode.ifBlank { "dev" } }
             ymsTenantIdField.text = cfg.ymsConfig.ymsConsoleTenantId
@@ -839,10 +855,24 @@ class YprDiscCenterDialog(private val project: Project) : DialogWrapper(project,
                 allWorkspaceCodes
             )
         }
+        val existingPlaintextSecret = YprProductYamlModel.findPlaintextSecretInDiscYaml(discDir)
+        val allowOverwriteExistingSecret = if (existingPlaintextSecret == null) {
+            false
+        } else {
+            val fileAk = existingPlaintextSecret.first
+            val storedForKey = if (fileAk.isNotBlank()) {
+                BipCredentialStore.getAccessSecretForKey(project, fileAk).trim()
+            } else {
+                ""
+            }
+            val storedActive = BipCredentialStore.getAccessSecret(project).trim()
+            storedForKey.isNotEmpty() || storedActive.isNotEmpty()
+        }
         return YprProductYamlModel.saveDiscConfig(
             discDir = discDir,
             config = loadedConfig,
-            includeSecrets = false
+            includeSecrets = false,
+            allowOverwriteExistingPlaintextSecret = allowOverwriteExistingSecret
         )
     }
 

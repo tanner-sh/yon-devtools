@@ -166,7 +166,7 @@ object BipMavenSettingsService {
     @JvmStatic
     fun resolveRecommendedMavenRepoDomain(project: Project): String {
         val bipSettings = BipProjectSettings.getInstance(project)
-        val fromSettings = bipSettings.effectiveMavenRepoDomain(project)
+        val fromSettings = bipSettings.effectiveMavenRepoDomain()
         if (fromSettings != BipProjectSettings.DEFAULT_MAVEN_REPO_DOMAIN ||
             bipSettings.state.mavenRepoDomain.isNotBlank()
         ) {
@@ -533,20 +533,6 @@ object BipMavenSettingsService {
         }
     }
 
-    /**
-     * Synchronizes both the plugin-managed `jfrog` repository/pluginRepository URLs and
-     * `<server><id>jfrog</id>...</server>` credentials inside `.yon-devtools/maven/settings.xml`.
-     */
-    @JvmStatic
-    @Throws(BusinessException::class)
-    fun syncExistingManagedSettingsCredentials(project: Project): Boolean {
-        val effectiveDomain = resolveRecommendedMavenRepoDomain(project)
-        val creds = BipCredentialStore.getMavenRepoCredentials(project)
-        val prepared = prepareManagedSettingsUpdate(project, effectiveDomain, creds?.first, creds?.second)
-            ?: return false
-        return commitPreparedManagedSettingsUpdate(prepared)
-    }
-
     @JvmStatic
     @Throws(BusinessException::class)
     fun syncManagedSettingsXml(
@@ -566,37 +552,6 @@ object BipMavenSettingsService {
         writeSettingsAtomically(managedSettingsFile, updated)
         refreshSettingsInVfs(managedSettingsFile)
         return true
-    }
-
-    @JvmStatic
-    fun syncCredentialsInManagedSettingsXml(
-        managedSettingsFile: Path,
-        username: String?,
-        password: String?
-    ): Boolean {
-        if (!managedSettingsFile.isRegularFile()) return false
-        val raw = runCatching { Files.readString(managedSettingsFile, StandardCharsets.UTF_8) }.getOrNull()
-            ?: return false
-        val updated = updateJfrogServerCredentialsInXml(raw, username, password)
-        if (updated == raw) return false
-        writeSettingsAtomically(managedSettingsFile, updated)
-        refreshSettingsInVfs(managedSettingsFile)
-        return true
-    }
-
-    @JvmStatic
-    @Throws(BusinessException::class)
-    internal fun updateJfrogServerCredentialsInXml(
-        xmlContent: String,
-        username: String?,
-        password: String?
-    ): String {
-        return updateManagedSettingsRepositoryAndCredentialsInXml(
-            xmlContent = xmlContent,
-            targetRepoDomain = null,
-            username = username,
-            password = password
-        )
     }
 
     @JvmStatic

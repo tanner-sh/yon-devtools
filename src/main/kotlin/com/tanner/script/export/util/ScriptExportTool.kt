@@ -80,34 +80,6 @@ class ScriptExportTool() {
         )
     }
 
-    private fun buildDeleteSqls(
-        configList: List<Map<String, String>>,
-        parma: String,
-        protectSharedTemplates: Boolean = true
-    ): List<String> {
-        return buildDeleteSqlsForConfig(
-            configList = configList,
-            parameter = parma,
-            splitGo = spiltGo,
-            protectSharedTemplates = protectSharedTemplates
-        )
-    }
-
-    private fun buildInsertSqls(
-        configList: List<Map<String, String>>,
-        parma: String,
-        guardSharedTemplates: Boolean = false
-    ): List<String> {
-        return buildInsertSqlsForConfig(
-            conn = activeConnection,
-            configList = configList,
-            parma = parma,
-            splitGo = spiltGo,
-            indicator = progressIndicator,
-            guardSharedTemplates = guardSharedTemplates
-        )
-    }
-
     private fun getAllHeavyNodeCodeByParent(heavyNodeCode: String): List<Any> {
         val heavyCodes = LinkedHashSet<Any>()
         if (isModuleId(heavyNodeCode)) {
@@ -439,7 +411,9 @@ class ScriptExportTool() {
             indicator: ProgressIndicator? = null,
             guardSharedTemplates: Boolean = false
         ): List<String> {
-            val exportSqls = ArrayList<String>()
+            val generatedInserts = ArrayList<String>()
+            val billTemplatePkLiterals = LinkedHashSet<String>()
+            val queryTemplatePkLiterals = LinkedHashSet<String>()
             for (stringStringMap in configList) {
                 indicator?.checkCanceled()
                 val tableName = stringStringMap["tableName"]
@@ -451,13 +425,47 @@ class ScriptExportTool() {
                 } else {
                     null
                 }
-                exportSqls.addAll(
+                val pkCollector = when (guard?.targetTable) {
+                    "pub_billtemplet" -> billTemplatePkLiterals
+                    "pub_query_templet" -> queryTemplatePkLiterals
+                    else -> null
+                }
+                generatedInserts.addAll(
                     DbUtil.getInsertScripts(
                         conn, tableName, querySql, paramList,
-                        splitGo, indicator, guard
+                        splitGo, indicator, guard, pkCollector
                     )
                 )
             }
+            if (!guardSharedTemplates || (billTemplatePkLiterals.isEmpty() && queryTemplatePkLiterals.isEmpty())) {
+                return generatedInserts
+            }
+            // Purge logically deleted (dr = 1) tombstones matching exported template PKs before guarded INSERTs
+            // so target assignments never dangle to a dr=1 master with missing child rows, while active (dr=0/null)
+            // shared templates owned by other nodes remain completely untouched.
+            val suffix = if (splitGo) "\ngo\n" else ""
+            val exportSqls = ArrayList<String>(
+                billTemplatePkLiterals.size * 3 + queryTemplatePkLiterals.size * 2 + generatedInserts.size
+            )
+            for (pkLit in billTemplatePkLiterals) {
+                exportSqls.add(
+                    "delete from pub_billtemplet_b where pk_billtemplet = $pkLit and exists " +
+                        "(select 1 from pub_billtemplet where pk_billtemplet = $pkLit and dr = 1);$suffix"
+                )
+                exportSqls.add(
+                    "delete from pub_billtemplet_t where pk_billtemplet = $pkLit and exists " +
+                        "(select 1 from pub_billtemplet where pk_billtemplet = $pkLit and dr = 1);$suffix"
+                )
+                exportSqls.add("delete from pub_billtemplet where pk_billtemplet = $pkLit and dr = 1;$suffix")
+            }
+            for (pkLit in queryTemplatePkLiterals) {
+                exportSqls.add(
+                    "delete from pub_query_condition where pk_templet = $pkLit and exists " +
+                        "(select 1 from pub_query_templet where id = $pkLit and dr = 1);$suffix"
+                )
+                exportSqls.add("delete from pub_query_templet where id = $pkLit and dr = 1;$suffix")
+            }
+            exportSqls.addAll(generatedInserts)
             return exportSqls
         }
 
@@ -468,9 +476,7 @@ class ScriptExportTool() {
             configList: List<Map<String, String>>,
             parameter: String,
             splitGo: Boolean,
-            protectSharedTemplates: Boolean = true,
-            @Suppress("UNUSED_PARAMETER") reinsertBillTemplateIds: Set<String> = emptySet(),
-            @Suppress("UNUSED_PARAMETER") reinsertQueryTemplateIds: Set<String> = emptySet()
+            protectSharedTemplates: Boolean = true
         ): List<String> {
             val result = ArrayList<String>(configList.size)
             for (entry in configList) {

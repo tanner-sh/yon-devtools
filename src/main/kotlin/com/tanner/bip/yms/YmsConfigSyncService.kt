@@ -4,6 +4,8 @@ import com.google.gson.GsonBuilder
 import com.google.gson.JsonElement
 import com.google.gson.JsonObject
 import com.google.gson.JsonParser
+import com.google.gson.stream.JsonReader
+import com.google.gson.stream.JsonToken
 import com.intellij.openapi.fileEditor.FileEditorManager
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.vfs.LocalFileSystem
@@ -68,7 +70,7 @@ object YmsConfigSyncService {
     ): SyncSummary {
         val settings = BipProjectSettings.getInstance(project)
         val state = settings.state
-        val ymsCloudOrigin = settings.effectiveYmsCloudOrigin(project)
+        val ymsCloudOrigin = settings.effectiveYmsCloudOrigin()
         if (ymsCloudOrigin.isBlank()) {
             throw BusinessException("请先在「Tools -> Yon DevTools -> YonBIP 旗舰版」中配置工作台或 YMSCloud 地址")
         }
@@ -197,7 +199,7 @@ object YmsConfigSyncService {
         val cacertsOutcome = YmsTrustStoreUtil.ensureYmsHomeCacertsWithStatus(
             project = project,
             ymsHome = ymsHome,
-            httpsOrigins = listOf(settings.effectiveWorkbenchOrigin(project), ymsCloudOrigin),
+            httpsOrigins = listOf(settings.effectiveWorkbenchOrigin(), ymsCloudOrigin),
             forceRefresh = forceRefreshCacerts
         )
         if (forceRefreshCacerts && !cacertsOutcome.second) {
@@ -531,7 +533,13 @@ object YmsConfigSyncService {
             throw BusinessException("YMS 路由配置 (ip_node_mapping.json) 内容为空，请先重新同步 YMS 配置")
         }
         val parsed = try {
-            JsonParser.parseString(raw)
+            val reader = JsonReader(java.io.StringReader(raw))
+            reader.strictness = com.google.gson.Strictness.STRICT
+            val element = readJsonElementStrict(reader)
+            if (reader.peek() != JsonToken.END_DOCUMENT) {
+                throw IllegalArgumentException("JSON 末尾存在多余非法内容")
+            }
+            element
         } catch (e: Exception) {
             throw BusinessException("YMS 路由配置 (ip_node_mapping.json) JSON 格式损坏，请先重新同步 YMS 配置: ${e.message}", e)
         }
@@ -561,6 +569,41 @@ object YmsConfigSyncService {
                     }
                 }
             }
+        }
+    }
+
+    private fun readJsonElementStrict(reader: JsonReader): JsonElement {
+        return when (reader.peek()) {
+            JsonToken.BEGIN_OBJECT -> {
+                val obj = JsonObject()
+                reader.beginObject()
+                while (reader.hasNext()) {
+                    val name = reader.nextName()
+                    obj.add(name, readJsonElementStrict(reader))
+                }
+                reader.endObject()
+                obj
+            }
+            JsonToken.BEGIN_ARRAY -> {
+                val arr = com.google.gson.JsonArray()
+                reader.beginArray()
+                while (reader.hasNext()) {
+                    arr.add(readJsonElementStrict(reader))
+                }
+                reader.endArray()
+                arr
+            }
+            JsonToken.STRING -> com.google.gson.JsonPrimitive(reader.nextString())
+            JsonToken.NUMBER -> {
+                val rawNum = reader.nextString()
+                com.google.gson.JsonPrimitive(java.math.BigDecimal(rawNum))
+            }
+            JsonToken.BOOLEAN -> com.google.gson.JsonPrimitive(reader.nextBoolean())
+            JsonToken.NULL -> {
+                reader.nextNull()
+                com.google.gson.JsonNull.INSTANCE
+            }
+            else -> throw IllegalArgumentException("非法 JSON Token: ${reader.peek()}")
         }
     }
 

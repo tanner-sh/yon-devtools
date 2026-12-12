@@ -340,7 +340,7 @@ object PlatformWebScriptExporter {
     }
 
     private fun requireProjectOrigin(project: Project): String {
-        val origin = BipProjectSettings.getInstance(project).effectiveWorkbenchOrigin(project)
+        val origin = BipProjectSettings.getInstance(project).effectiveWorkbenchOrigin()
         if (origin.isBlank()) {
             throw BusinessException("请先在「Tools -> Yon DevTools -> YonBIP 旗舰版」中配置旗舰版工作台地址")
         }

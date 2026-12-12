@@ -19,7 +19,7 @@ class OpenBipWorkbenchAction : AnAction() {
     override fun actionPerformed(e: AnActionEvent) {
         val project = e.project ?: return
         val settings = BipProjectSettings.getInstance(project)
-        if (settings.effectiveWorkbenchOrigin(project).isBlank()) {
+        if (settings.effectiveWorkbenchOrigin().isBlank()) {
             UapNotifications.notifyMissingBipConfig(project)
             return
         }

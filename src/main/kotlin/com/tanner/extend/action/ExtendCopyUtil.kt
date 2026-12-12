@@ -3,6 +3,7 @@ package com.tanner.extend.action
 import com.intellij.openapi.actionSystem.AnActionEvent
 import com.intellij.openapi.actionSystem.CommonDataKeys
 import com.intellij.openapi.progress.ProgressIndicator
+import com.intellij.openapi.util.SystemInfo
 import com.intellij.openapi.util.text.StringUtil
 import com.tanner.base.BusinessException
 import com.tanner.base.UapHomeProfileDetector
@@ -11,6 +12,7 @@ import java.io.File
 import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.StandardCopyOption
+import java.util.Locale
 import kotlin.streams.asSequence
 
 object ExtendCopyUtil {
@@ -71,7 +73,7 @@ object ExtendCopyUtil {
                 stream.asSequence()
                     .onEach { checkCanceled(indicator) }
                     .filter { Files.isRegularFile(it) }
-                    .filter { it.fileName.toString().endsWith(".xml") }
+                    .filter { it.fileName.toString().lowercase(Locale.ROOT).endsWith(".xml") }
                     .sorted()
                     .toList()
             }
@@ -79,12 +81,14 @@ object ExtendCopyUtil {
             listOf(source)
         }
 
-        // Pre-validate & group by target path BEFORE writing anything to disk:
-        // reject differing-content collisions across components and deduplicate identical content.
-        val groupedByTarget = LinkedHashMap<Path, MutableList<Path>>()
+        // Pre-validate & group by effective target key BEFORE writing anything to disk:
+        // on case-insensitive volumes (e.g. macOS APFS default, Windows NTFS), paths differing only by case
+        // (including parent directory segments) collide on disk and MUST be checked before the first write.
+        val caseInsensitiveVolume = isCaseInsensitiveFileSystem(targetRoot)
+        val groupedByKey = LinkedHashMap<String, Pair<Path, MutableList<Path>>>()
         for (file in files) {
             checkCanceled(indicator)
-            if (!file.fileName.toString().endsWith(".xml")) {
+            if (!file.fileName.toString().lowercase(Locale.ROOT).endsWith(".xml")) {
                 continue
             }
             val relative = relativeAfterSegment(file, "yyconfig") ?: continue
@@ -92,12 +96,14 @@ object ExtendCopyUtil {
             if (!target.startsWith(targetRoot)) {
                 throw BusinessException("非法鉴权文件路径: $file")
             }
-            groupedByTarget.computeIfAbsent(target) { ArrayList() }.add(file)
+            val key = if (caseInsensitiveVolume) target.toString().lowercase(Locale.ROOT) else target.toString()
+            groupedByKey.computeIfAbsent(key) { target to ArrayList() }.second.add(file)
         }
 
-        val uniqueWrites = ArrayList<Pair<Path, Path>>(groupedByTarget.size)
-        for ((target, sources) in groupedByTarget) {
+        val uniqueWrites = ArrayList<Pair<Path, Path>>(groupedByKey.size)
+        for ((_, entry) in groupedByKey) {
             checkCanceled(indicator)
+            val (target, sources) = entry
             if (sources.size > 1) {
                 val firstBytes = Files.readAllBytes(sources[0])
                 for (i in 1 until sources.size) {
@@ -127,6 +133,44 @@ object ExtendCopyUtil {
 
     private fun checkCanceled(indicator: ProgressIndicator?) {
         indicator?.checkCanceled()
+    }
+
+    @JvmStatic
+    internal fun isCaseInsensitiveFileSystem(path: Path): Boolean {
+        var existing: Path? = path.toAbsolutePath().normalize()
+        while (existing != null && !Files.exists(existing)) {
+            existing = existing.parent
+        }
+        var cursor = existing
+        while (cursor != null && cursor.parent != null) {
+            val name = cursor.fileName?.toString().orEmpty()
+            val toggled = toggleFirstAsciiLetterCase(name)
+            if (toggled != null && toggled != name) {
+                val sibling = cursor.resolveSibling(toggled)
+                val same = runCatching { Files.exists(sibling) && Files.isSameFile(cursor, sibling) }.getOrNull()
+                if (same != null) {
+                    return same
+                }
+            }
+            cursor = cursor.parent
+        }
+        return !SystemInfo.isFileSystemCaseSensitive
+    }
+
+    private fun toggleFirstAsciiLetterCase(name: String): String? {
+        val chars = name.toCharArray()
+        for (i in chars.indices) {
+            val c = chars[i]
+            if (c in 'a'..'z') {
+                chars[i] = c.uppercaseChar()
+                return String(chars)
+            }
+            if (c in 'A'..'Z') {
+                chars[i] = c.lowercaseChar()
+                return String(chars)
+            }
+        }
+        return null
     }
 
     private fun relativeAfterSegment(path: Path, segment: String): Path? {

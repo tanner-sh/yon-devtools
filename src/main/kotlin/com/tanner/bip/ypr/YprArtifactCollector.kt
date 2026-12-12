@@ -1088,11 +1088,7 @@ object YprArtifactCollector {
 
     /**
      * Prunes previously staged module subdirectories under `<discDirectory>/package/` that are NOT selected
-     * for the current build.
-     *
-     * Crucial for `iuap-ypr-ctl:1.0-SNAPSHOT` (`v1`), which ignores `--modules` and scans every subdirectory
-     * in `package/`: leaving unchanged unselected modules in `package/` during a `QP_PATCH` build causes
-     * `AppDiffUtil` to abort with `当前微服务和基线对比没有差异,不支持制作补丁`.
+     * for the current build, ensuring isolated staging directories only carry explicitly selected modules.
      */
     @JvmStatic
     @JvmOverloads
@@ -1299,7 +1295,7 @@ object YprArtifactCollector {
         val settings = BipProjectSettings.getInstance(project)
 
         val origin = discCfg?.ymsConfig?.ymsConsoleUrl?.trim()?.takeIf { it.isNotEmpty() }
-            ?: settings.effectiveYmsCloudOrigin(project).ifBlank { settings.effectiveWorkbenchOrigin(project) }
+            ?: settings.effectiveYmsCloudOrigin().ifBlank { settings.effectiveWorkbenchOrigin() }
         if (origin.isBlank()) return null
 
         val envCode = discCfg?.ymsConfig?.ymsConsoleEnv?.trim()?.takeIf { it.isNotEmpty() }

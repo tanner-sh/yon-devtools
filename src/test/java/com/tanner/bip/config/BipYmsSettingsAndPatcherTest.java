@@ -51,7 +51,6 @@ public class BipYmsSettingsAndPatcherTest extends BasePlatformTestCase {
         BipProjectSettings.State state = BipProjectSettings.getInstance(project).getState();
         state.setWorkbenchUrl("https://wb-orig.example.com");
         state.setEnvCode("dev");
-        state.setEnvCodeExplicitlySet(true);
         state.setAccessKey("ak-orig");
         state.setServerBindAddressPattern("");
         BipCredentialStore.setAccessSecret(project, "ak-orig", "sk-orig");

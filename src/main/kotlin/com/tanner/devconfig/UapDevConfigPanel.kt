@@ -144,6 +144,7 @@ class UapDevConfigPanel(
     private var savedSyncedSnapshot: Triple<String, String, String>? = null
     private var manualSyncedUnsavedChange: Boolean = false
     private var detectedProfile: UapHomeProfileDetector.UapHomeProfile? = null
+    private var detectedProfileHomePath: String? = null
     private var lastInspection: HomeInspectionSnapshot? = null
     private var lastDataSourceMessage: String? = null
     private var lastDataSourceError: Boolean = false
@@ -208,6 +209,7 @@ class UapDevConfigPanel(
         setLibBtn.addActionListener {
             try {
                 val homePath = homeBrowseField.text.trim()
+                val targetApp = ensureProfileReadyAndResolveActiveWebApp(homePath)
                 if (savedLibrarySnapshot == null) {
                     savedLibrarySnapshot = LibrariesUtil.snapshotProjectLibraries(project)
                     val env = UapProjectEnvironment.getInstance(project)
@@ -220,7 +222,7 @@ class UapDevConfigPanel(
                 LibrariesUtil.setLibrariesWithProgress(
                     project = project,
                     homePath = homePath,
-                    activeWebApp = selectedActiveWebApp()
+                    activeWebApp = targetApp
                 )
                 isLibSynced = true
                 manualSyncedUnsavedChange = isClasspathSettingsChanged()
@@ -417,11 +419,13 @@ class UapDevConfigPanel(
         }
         if (homePath.isEmpty()) {
             detectedProfile = null
+            detectedProfileHomePath = null
             lastInspection = null
             applyDetectedProfileToCombo(null, previousChoice)
             renderHomeStatus(lastDataSourceMessage, lastDataSourceError)
             return
         }
+        detectedProfileHomePath = null
         if (!lastDataSourceError) {
             homeStatusLabel.foreground = UIUtil.getContextHelpForeground()
             homeStatusLabel.text = "正在检测 NC Home 环境..."
@@ -460,10 +464,48 @@ class UapDevConfigPanel(
                 if (disposed.get() || homeInspectionVersion.get() != gen) return@invokeLater
                 if (homeBrowseField.text.trim() != homePath) return@invokeLater
                 detectedProfile = profile
+                detectedProfileHomePath = homePath
                 val appliedApp = applyDetectedProfileToCombo(profile, previousChoice)
+                reconcileLibSyncedFlag(homePath, appliedApp)
                 lastInspection = snapshot.copy(activeApp = appliedApp)
                 renderHomeStatus(lastDataSourceMessage, lastDataSourceError)
             }, ModalityState.any())
+        }
+    }
+
+    /**
+     * Ensures [detectedProfile] and [activeWebAppCombo] reflect [homePath] before any synchronous
+     * library sync or save runs (preventing early clicks while async inspection is still in flight
+     * from reading an unpopulated combo and silently falling back to the default web app).
+     */
+    private fun ensureProfileReadyAndResolveActiveWebApp(homePath: String): String {
+        val trimmed = homePath.trim()
+        if (trimmed.isEmpty()) {
+            return ""
+        }
+        if (detectedProfileHomePath == trimmed) {
+            return selectedActiveWebApp()
+        }
+        val savedApp = UapProjectEnvironment.getInstance(project)?.activeWebApp.orEmpty().trim()
+        val profile = if (File(trimmed).isDirectory) UapHomeProfileDetector.detect(trimmed) else null
+        detectedProfile = profile
+        detectedProfileHomePath = trimmed
+        val appliedApp = applyDetectedProfileToCombo(profile, savedApp)
+        reconcileLibSyncedFlag(trimmed, appliedApp)
+        return appliedApp
+    }
+
+    private fun reconcileLibSyncedFlag(homePath: String, resolvedApp: String) {
+        if (!isLibSynced) return
+        val env = UapProjectEnvironment.getInstance(project) ?: return
+        val normHome = runCatching { File(homePath).toPath().toAbsolutePath().normalize().toString() }
+            .getOrDefault(homePath)
+        val syncedHome = env.lastSyncedHomePath.trim()
+        val syncedApp = env.lastSyncedWebApp.trim()
+        if ((syncedHome.isNotEmpty() && syncedHome != normHome) ||
+            (resolvedApp.isNotEmpty() && syncedApp.isNotEmpty() && syncedApp != resolvedApp)
+        ) {
+            isLibSynced = false
         }
     }
 
@@ -709,7 +751,7 @@ class UapDevConfigPanel(
     @Throws(BusinessException::class)
     fun saveCurrentTab() {
         if (tabbedPane.selectedIndex == 0) {
-            saveHomeBindingOnly()
+            persistHomeBinding(alsoSaveModules = false)
         } else if (tabbedPane.selectedIndex == 1) {
             if (!isModulesInitialized) {
                 throw BusinessException("模块尚未加载完成")
@@ -722,7 +764,10 @@ class UapDevConfigPanel(
     }
 
     @Throws(BusinessException::class)
-    private fun saveHomeBindingOnly(): SaveOutcome {
+    fun saveAll(): SaveOutcome = persistHomeBinding(alsoSaveModules = true)
+
+    @Throws(BusinessException::class)
+    private fun persistHomeBinding(alsoSaveModules: Boolean): SaveOutcome {
         val homePath = homeBrowseField.text.trim()
         if (homePath.isEmpty()) {
             return clearHomeBinding()
@@ -731,6 +776,7 @@ class UapDevConfigPanel(
         if (!homeDir.isDirectory) {
             throw BusinessException("NC Home 目录不存在：$homePath")
         }
+        val selectedApp = ensureProfileReadyAndResolveActiveWebApp(homePath)
         val homeChanged = isHomePathChanged()
         val classpathChanged = isClasspathSettingsChanged()
         val environment = UapProjectEnvironment.getInstance(project)
@@ -740,7 +786,6 @@ class UapDevConfigPanel(
         val prevSyncedHome = environment?.lastSyncedHomePath
         val prevSyncedApp = environment?.lastSyncedWebApp
         val prevSyncedMode = environment?.lastSyncedZeroMutationMode
-        val selectedApp = selectedActiveWebApp()
         val detectedVersion = UapUtil.getUapVersion(homePath).orEmpty()
         val rollbackSyncedSnapshot = if (classpathChanged) {
             savedSyncedSnapshot ?: Triple(
@@ -765,7 +810,6 @@ class UapDevConfigPanel(
             environment.uapHomePath = homePath
             environment.uapVersion = detectedVersion
             environment.activeWebApp = selectedApp
-            environment.zeroMutationMode = true
         }
         try {
             syncClasspathAndRunConfigsIfHomeChanged(
@@ -779,7 +823,6 @@ class UapDevConfigPanel(
                 environment.uapHomePath = prevHome.orEmpty()
                 environment.uapVersion = prevVersion.orEmpty()
                 environment.activeWebApp = prevActiveWebApp.orEmpty()
-                environment.zeroMutationMode = true
                 environment.lastSyncedHomePath = rollbackSyncedSnapshot.first
                 environment.lastSyncedWebApp = rollbackSyncedSnapshot.second
                 environment.lastSyncedZeroMutationMode = rollbackSyncedSnapshot.third
@@ -802,6 +845,12 @@ class UapDevConfigPanel(
                 environment?.lastSyncedWebApp.orEmpty(),
                 environment?.lastSyncedZeroMutationMode.orEmpty()
             )
+        }
+        if (alsoSaveModules && isModulesInitialized) {
+            TableModelUtil.saveModuleConfig(project, mustTablePanel.model, selTablePanel.model)
+            savedMustSnapshot = TableModelUtil.snapshotTableSelections(mustTablePanel.model)
+            savedStartSnapshot = TableModelUtil.snapshotTableSelections(selTablePanel.model)
+            modulesDirty = false
         }
         dataSourceDirty = false
         return SaveOutcome.SAVED
@@ -871,101 +920,6 @@ class UapDevConfigPanel(
             }
         }
         CreatApplicationConfigurationUtil.update(project)
-    }
-
-    @Throws(BusinessException::class)
-    fun saveAll(): SaveOutcome {
-        val homePath = homeBrowseField.text.trim()
-        if (homePath.isEmpty()) {
-            return clearHomeBinding()
-        }
-        val homeDir = File(homePath)
-        if (!homeDir.isDirectory) {
-            throw BusinessException("NC Home 目录不存在：$homePath")
-        }
-
-        val homeChanged = isHomePathChanged()
-        val classpathChanged = isClasspathSettingsChanged()
-        val environment = UapProjectEnvironment.getInstance(project)
-        val prevHome = environment?.uapHomePath
-        val prevVersion = environment?.uapVersion
-        val prevActiveWebApp = environment?.activeWebApp
-        val prevSyncedHome = environment?.lastSyncedHomePath
-        val prevSyncedApp = environment?.lastSyncedWebApp
-        val prevSyncedMode = environment?.lastSyncedZeroMutationMode
-        val selectedApp = selectedActiveWebApp()
-        val detectedVersion = UapUtil.getUapVersion(homePath).orEmpty()
-        val rollbackSyncedSnapshot = if (classpathChanged) {
-            savedSyncedSnapshot ?: Triple(
-                prevSyncedHome.orEmpty(),
-                prevSyncedApp.orEmpty(),
-                prevSyncedMode.orEmpty()
-            )
-        } else {
-            Triple(prevSyncedHome.orEmpty(), prevSyncedApp.orEmpty(), prevSyncedMode.orEmpty())
-        }
-        val rollbackLibSnapshot = if (classpathChanged) {
-            savedLibrarySnapshot ?: LibrariesUtil.snapshotProjectLibraries(project)
-        } else {
-            null
-        }
-        val rollbackRunConfigs = if (classpathChanged) {
-            CreatApplicationConfigurationUtil.snapshotManagedRunConfigurations(project)
-        } else {
-            emptyList()
-        }
-        if (environment != null) {
-            environment.uapHomePath = homePath
-            environment.uapVersion = detectedVersion
-            environment.activeWebApp = selectedApp
-            environment.zeroMutationMode = true
-        }
-
-        try {
-            syncClasspathAndRunConfigsIfHomeChanged(
-                classpathChanged = classpathChanged,
-                homeChanged = homeChanged,
-                homePath = homePath,
-                activeWebApp = selectedApp
-            )
-        } catch (t: Throwable) {
-            if (environment != null) {
-                environment.uapHomePath = prevHome.orEmpty()
-                environment.uapVersion = prevVersion.orEmpty()
-                environment.activeWebApp = prevActiveWebApp.orEmpty()
-                environment.zeroMutationMode = true
-                environment.lastSyncedHomePath = rollbackSyncedSnapshot.first
-                environment.lastSyncedWebApp = rollbackSyncedSnapshot.second
-                environment.lastSyncedZeroMutationMode = rollbackSyncedSnapshot.third
-            }
-            if (rollbackRunConfigs.isNotEmpty()) {
-                CreatApplicationConfigurationUtil.restoreManagedRunConfigurations(rollbackRunConfigs)
-            }
-            if (classpathChanged && rollbackLibSnapshot != null) {
-                LibrariesUtil.restoreProjectLibraries(project, rollbackLibSnapshot)
-                isLibSynced = false
-                manualSyncedUnsavedChange = false
-            }
-            throw t
-        }
-        if (classpathChanged) {
-            manualSyncedUnsavedChange = false
-            savedLibrarySnapshot = LibrariesUtil.snapshotProjectLibraries(project)
-            savedSyncedSnapshot = Triple(
-                environment?.lastSyncedHomePath.orEmpty(),
-                environment?.lastSyncedWebApp.orEmpty(),
-                environment?.lastSyncedZeroMutationMode.orEmpty()
-            )
-        }
-
-        if (isModulesInitialized) {
-            TableModelUtil.saveModuleConfig(project, mustTablePanel.model, selTablePanel.model)
-            savedMustSnapshot = TableModelUtil.snapshotTableSelections(mustTablePanel.model)
-            savedStartSnapshot = TableModelUtil.snapshotTableSelections(selTablePanel.model)
-            modulesDirty = false
-        }
-        dataSourceDirty = false
-        return SaveOutcome.SAVED
     }
 
     @Throws(ConfigurationException::class)

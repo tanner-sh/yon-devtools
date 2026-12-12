@@ -203,7 +203,7 @@ public class BipMavenSettingsServiceTest {
         Path managedCredFile = ws.resolve(".yon-devtools/maven/cred-settings.xml");
         String rendered = BipMavenSettingsService.renderSettingsXml("https://repo.yyrd.com", "alice", "s3cr3t");
         Files.writeString(managedCredFile, rendered, StandardCharsets.UTF_8);
-        Assert.assertTrue(BipMavenSettingsService.syncCredentialsInManagedSettingsXml(managedCredFile, null, null));
+        Assert.assertTrue(BipMavenSettingsService.syncManagedSettingsXml(managedCredFile, null, null, null));
         String afterClear = Files.readString(managedCredFile, StandardCharsets.UTF_8);
         Assert.assertFalse(afterClear.contains("s3cr3t"));
         Assert.assertFalse(afterClear.contains("<username>"));
@@ -219,13 +219,13 @@ public class BipMavenSettingsServiceTest {
         Path compactFile = ws.resolve("compact-settings.xml");
         Files.writeString(compactFile, compactXml, StandardCharsets.UTF_8);
 
-        Assert.assertTrue(BipMavenSettingsService.syncCredentialsInManagedSettingsXml(compactFile, "new-u", "new-p"));
+        Assert.assertTrue(BipMavenSettingsService.syncManagedSettingsXml(compactFile, null, "new-u", "new-p"));
         String updatedCompact = Files.readString(compactFile, StandardCharsets.UTF_8);
         Assert.assertFalse(updatedCompact.contains("old-p"));
         Assert.assertTrue(updatedCompact.contains("<password>new-p</password>"));
         Assert.assertEquals("Must contain exactly one <password> element", 1, updatedCompact.split("<password>", -1).length - 1);
 
-        Assert.assertTrue(BipMavenSettingsService.syncCredentialsInManagedSettingsXml(compactFile, null, null));
+        Assert.assertTrue(BipMavenSettingsService.syncManagedSettingsXml(compactFile, null, null, null));
         String clearedCompact = Files.readString(compactFile, StandardCharsets.UTF_8);
         Assert.assertFalse(clearedCompact.contains("new-p"));
         Assert.assertFalse(clearedCompact.contains("<password>"));
@@ -251,7 +251,7 @@ public class BipMavenSettingsServiceTest {
                 """;
         Path commentFile = ws.resolve("comment-settings.xml");
         Files.writeString(commentFile, commentedOtherXml, StandardCharsets.UTF_8);
-        Assert.assertTrue(BipMavenSettingsService.syncCredentialsInManagedSettingsXml(commentFile, "", ""));
+        Assert.assertTrue(BipMavenSettingsService.syncManagedSettingsXml(commentFile, null, "", ""));
         String afterCommentSync = Files.readString(commentFile, StandardCharsets.UTF_8);
         Assert.assertTrue(afterCommentSync.contains("<username>keep-other-u</username>"));
         Assert.assertTrue(afterCommentSync.contains("<password>keep-other-p</password>"));
@@ -263,13 +263,13 @@ public class BipMavenSettingsServiceTest {
             java.util.Set<java.nio.file.attribute.PosixFilePermission> mode0600 =
                     java.nio.file.attribute.PosixFilePermissions.fromString("rw-------");
             Files.setPosixFilePermissions(compactFile, mode0600);
-            Assert.assertTrue(BipMavenSettingsService.syncCredentialsInManagedSettingsXml(compactFile, "u2", "p2"));
+            Assert.assertTrue(BipMavenSettingsService.syncManagedSettingsXml(compactFile, null, "u2", "p2"));
             Assert.assertEquals(
                     "Rotating credentials must preserve 0600 permissions (never widen to 0644)",
                     mode0600,
                     Files.getPosixFilePermissions(compactFile)
             );
-            Assert.assertTrue(BipMavenSettingsService.syncCredentialsInManagedSettingsXml(compactFile, null, null));
+            Assert.assertTrue(BipMavenSettingsService.syncManagedSettingsXml(compactFile, null, null, null));
             Assert.assertEquals(mode0600, Files.getPosixFilePermissions(compactFile));
         }
     }

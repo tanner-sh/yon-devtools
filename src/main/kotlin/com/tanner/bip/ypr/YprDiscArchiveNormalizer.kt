@@ -43,11 +43,10 @@ import kotlin.io.path.isRegularFile
  * Post-build normalizer for YonBIP Flagship YPR discs and patches (`Product` & `Patch`) across
  * R6 (`V3.R6_2407`), V5 (`5.0.2507`), and V6 (`6.0.2605`).
  *
- * Bridges every output gap of the public `com.yonyou.iuap:iuap-ypr-ctl:1.0-SNAPSHOT` (`v1`) engine
- * to match official `iuap-ypr-ctl-v2` platform-installer specifications:
- * 1. Rewrites broken `01402` (`dr------wT` from decimal `770`) tar permissions to `0755` (`drwxr-xr-x`).
+ * Ensures every archive produced by `iuap-ypr-ctl-v2` meets platform-installer specifications:
+ * 1. Normalizes archive entry POSIX permissions to `0755` (`drwxr-xr-x`).
  * 2. Purges stray Maven `_disabled_` / `_remote.repositories` / `.DS_Store` files.
- * 3. Cleans `sql` microservice `resources/<sqlMod>/` & `resources/module/` dummy artifacts and flattens any nested `db/<mod>/db/`.
+ * 3. Cleans `sql` microservice dummy artifacts and flattens any nested `db/<mod>/db/`.
  * 4. Injects per-application `resources/conf/yms.json` (`[{"treeVo": ...}]` from `generate/ymsjson`).
  * 5. Enriches `Product` & `Application` `ypr.xml`, generates `Product/.index/<pkg>.json`, `README.md`, `resources/redis/`,
  *    V6 `ypr_{zh_CN,en_US,zh_TW}.xml` (`needMultilang=true`), and V6 dot-delimited package name (`<code>_<showVersion>.<serialNum>.tar.gz`).
@@ -367,6 +366,18 @@ object YprDiscArchiveNormalizer {
         "resolver-status.properties"
     )
 
+    private val ALLOWED_BUSINESS_PAYLOAD_EXTENSIONS = setOf(
+        ".war", ".jar", ".zip", ".tar", ".gz",
+        ".sql", ".ddl", ".dml", ".csv", ".bson",
+        ".xml", ".json", ".yaml", ".yml", ".properties",
+        ".js", ".mjs", ".cjs", ".css", ".html", ".htm", ".class",
+        ".svg", ".png", ".jpg", ".jpeg", ".gif", ".ico", ".woff", ".woff2", ".ttf", ".eot"
+    )
+
+    private val NON_BUSINESS_DOC_PREFIXES = setOf(
+        "readme", "notice", "license", "licence", "changelog", "authors", "contributing"
+    )
+
     private fun isGeneratedProductMetadataRelativePath(relSlash: String): Boolean {
         val norm = relSlash.trimStart('/')
         if (norm.startsWith("Product/.index/")) return true
@@ -374,7 +385,12 @@ object YprDiscArchiveNormalizer {
         if (norm.startsWith("Patch/.index/")) return true
         val fileName = norm.substringAfterLast('/')
         if (fileName in IGNORED_PAYLOAD_SYSTEM_FILES || fileName.startsWith("._")) return true
-        val isManifestOrDoc = fileName == "README.md" || fileName == "ypr.xml" ||
+        val lower = fileName.lowercase(Locale.ROOT)
+        val stem = lower.substringBeforeLast('.')
+        if (lower.endsWith(".md") || lower.endsWith(".txt") || stem in NON_BUSINESS_DOC_PREFIXES) {
+            return true
+        }
+        val isManifestOrDoc = fileName == "ypr.xml" ||
             (fileName.startsWith("ypr_") && fileName.endsWith(".xml")) ||
             fileName == "standard.xml"
         if (isManifestOrDoc && (
@@ -390,7 +406,48 @@ object YprDiscArchiveNormalizer {
 
     private fun isBusinessPayloadFile(relSlash: String, fileSize: Long): Boolean {
         if (fileSize <= 0L) return false
-        return !isGeneratedProductMetadataRelativePath(relSlash)
+        val norm = relSlash.trimStart('/')
+        if (isGeneratedProductMetadataRelativePath(norm)) return false
+        val fileName = norm.substringAfterLast('/')
+        val lower = fileName.lowercase(Locale.ROOT)
+        if (ALLOWED_BUSINESS_PAYLOAD_EXTENSIONS.none { lower.endsWith(it) }) {
+            return false
+        }
+        // Payload files inside Application/ or Product/ or Patch/ must reside under a real resources/ directory
+        // (or top-level scripts/ / db/ / 0270_iuap_metadata/ directories), never as stray files next to ypr.xml.
+        val isUnderAppOrProductOrPatch = norm.startsWith("Application/") ||
+            norm.startsWith("Product/") ||
+            norm.startsWith("Patch/")
+        if (isUnderAppOrProductOrPatch && !norm.contains("/resources/")) {
+            return false
+        }
+        // Generated Product/Patch deploy descriptors and yms.json alone are not business payload
+        if ((norm.startsWith("Product/") || norm.startsWith("Patch/")) &&
+            (norm.contains("/resources/deploy/") || lower == "yms.json")
+        ) {
+            return false
+        }
+        return true
+    }
+
+    private fun isArchetypeCompatiblePayload(relSlash: String, archetype: String): Boolean {
+        val norm = relSlash.trimStart('/')
+        val fileName = norm.substringAfterLast('/')
+        val lower = fileName.lowercase(Locale.ROOT)
+        if (norm.endsWith("/resources/conf/yms.json") || norm.endsWith("/resources/module/module.xml")) {
+            return false
+        }
+        return when (archetype.trim().lowercase(Locale.ROOT)) {
+            "sql" -> lower.endsWith(".sql") || lower.endsWith(".ddl") || lower.endsWith(".dml") ||
+                lower == "dbdescribe.xml" || norm.contains("/resources/db/")
+            "fe", "frontend", "web", "mdf", "ucf" -> lower.endsWith(".zip") || lower.endsWith(".js") ||
+                lower.endsWith(".mjs") || lower.endsWith(".css") || lower.endsWith(".html") ||
+                lower.endsWith(".htm") || lower.endsWith(".json")
+            "yms", "be", "backend", "java" -> lower.endsWith(".war") || lower.endsWith(".jar") ||
+                lower.endsWith(".class") || lower.endsWith(".sql") || lower.endsWith(".xml") ||
+                lower.endsWith(".zip")
+            else -> true
+        }
     }
 
     @Throws(BusinessException::class)
@@ -420,7 +477,7 @@ object YprDiscArchiveNormalizer {
         })
         if (businessPayloadCount == 0) {
             throw BusinessException(
-                "制盘归档 [$packageName] 仅包含清单/索引等元数据文件，缺少任何有效应用或业务载荷，已拒绝发布"
+                "制盘归档 [$packageName] 仅包含清单/索引/说明文档等非业务文件，缺少有效应用或业务载荷，已拒绝发布"
             )
         }
 
@@ -429,15 +486,14 @@ object YprDiscArchiveNormalizer {
             val missingModules = cleanExpected.filter { modCode ->
                 val modDir = appRoot.resolve(modCode)
                 if (!modDir.isDirectory()) return@filter true
-                val appYpr = findSingleYprXmlUnder(modDir)
-                if (appYpr != null) {
-                    val declaredCode = runCatching { childText(parseXml(appYpr).documentElement, "code") }
-                        .getOrDefault("")
-                    if (declaredCode.isNotBlank() && declaredCode != modCode) {
-                        return@filter true
-                    }
+                val appYpr = findSingleYprXmlUnder(modDir) ?: return@filter true
+                val docRoot = runCatching { parseXml(appYpr).documentElement }.getOrNull() ?: return@filter true
+                val declaredCode = childText(docRoot, "code")
+                if (declaredCode.isNotBlank() && declaredCode != modCode) {
+                    return@filter true
                 }
-                !hasNonMetadataPayloadUnder(normBuild, modDir)
+                val archetype = childText(docRoot, "archetype")
+                !hasNonMetadataPayloadUnder(normBuild, modDir, archetype)
             }
             if (missingModules.isNotEmpty()) {
                 throw BusinessException(
@@ -447,14 +503,14 @@ object YprDiscArchiveNormalizer {
         }
     }
 
-    private fun hasNonMetadataPayloadUnder(buildRoot: Path, dir: Path): Boolean {
+    private fun hasNonMetadataPayloadUnder(buildRoot: Path, dir: Path, archetype: String = ""): Boolean {
         if (!dir.isDirectory()) return false
         var found = false
         Files.walkFileTree(dir, object : SimpleFileVisitor<Path>() {
             override fun visitFile(file: Path, attrs: BasicFileAttributes): FileVisitResult {
                 if (!attrs.isRegularFile) return FileVisitResult.CONTINUE
                 val rel = buildRoot.relativize(file.toAbsolutePath().normalize()).toString().replace('\\', '/')
-                if (isBusinessPayloadFile(rel, attrs.size())) {
+                if (isBusinessPayloadFile(rel, attrs.size()) && isArchetypeCompatiblePayload(rel, archetype)) {
                     found = true
                     return FileVisitResult.TERMINATE
                 }

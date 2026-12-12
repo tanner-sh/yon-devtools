@@ -126,7 +126,7 @@ class UapRunConfigurationExtension : RunConfigurationExtension() {
         return checkLaunchConsistency(
             configuredHome = env.uapHomePath,
             activeWebApp = env.activeWebApp,
-            zeroMutationMode = env.zeroMutationMode,
+            zeroMutationMode = true,
             workingDirectory = appConfig.workingDirectory,
             vmParameters = effectiveVmParameters,
             mainClassName = appConfig.mainClassName,
@@ -230,15 +230,20 @@ class UapRunConfigurationExtension : RunConfigurationExtension() {
 
             val serverLocationValues = extractVmPropertyValues(vmParameters, "nc.server.location")
                 .map { it.trim() }
-                .filter { it.isNotEmpty() }
             if (serverLocationValues.size > 1) {
-                val distinctLocations = serverLocationValues.map { normalizeExistingOrAbsolute(Path.of(it)) }.distinct()
+                val distinctLocations = serverLocationValues.map { raw ->
+                    if (raw.isEmpty()) "" else normalizeExistingOrAbsolute(Path.of(raw)).toString()
+                }.distinct()
                 if (distinctLocations.size > 1) {
-                    return "运行配置包含冲突的重复参数 -Dnc.server.location（${serverLocationValues.joinToString(", ")}），请只保留一个有效值"
+                    val rendered = serverLocationValues.joinToString(", ") { it.ifEmpty { "<空>" } }
+                    return "运行配置包含冲突的重复参数 -Dnc.server.location（$rendered），请只保留一个有效值"
                 }
             }
-            val serverLocation = serverLocationValues.lastOrNull()
-            if (!serverLocation.isNullOrBlank()) {
+            if (serverLocationValues.isNotEmpty()) {
+                val serverLocation = serverLocationValues.last()
+                if (serverLocation.isEmpty()) {
+                    return "运行配置参数 -Dnc.server.location 最终生效值为空，请移除空的覆盖参数"
+                }
                 val serverLocPath = normalizeExistingOrAbsolute(Path.of(serverLocation))
                 if (serverLocPath != homeDir && serverLocPath != expectedRoot) {
                     return "运行配置参数 -Dnc.server.location 与当前项目 NC Home 不一致（参数值：$serverLocPath，当前项目：$expectedRoot），请重新保存配置"
@@ -306,22 +311,25 @@ class UapRunConfigurationExtension : RunConfigurationExtension() {
                 }
             }
 
-            // R1: Verify -Duap.hotwebs has no conflicting duplicates and includes the selected active debug app
+            // R1: Verify -Duap.hotwebs has no conflicting duplicates (including blank overrides) and includes the active debug app
             val hotwebsValues = extractVmPropertyValues(vmParameters, "uap.hotwebs")
                 .map { it.trim() }
-                .filter { it.isNotEmpty() }
             if (hotwebsValues.size > 1) {
                 val distinctHotwebs = hotwebsValues
                     .map { raw -> raw.split(',').map { it.trim() }.filter { it.isNotEmpty() }.toSet() }
                     .distinct()
                 if (distinctHotwebs.size > 1) {
-                    return "运行配置包含冲突的重复参数 -Duap.hotwebs（${hotwebsValues.joinToString(", ")}），请只保留一个有效值"
+                    val rendered = hotwebsValues.joinToString(", ") { it.ifEmpty { "<空>" } }
+                    return "运行配置包含冲突的重复参数 -Duap.hotwebs（$rendered），请只保留一个有效值"
                 }
             }
-            val rawHotwebs = hotwebsValues.lastOrNull()
-            if (!rawHotwebs.isNullOrBlank()) {
+            if (hotwebsValues.isNotEmpty()) {
+                val rawHotwebs = hotwebsValues.last()
                 val hotwebsSet = rawHotwebs.split(',').map { it.trim() }.filter { it.isNotEmpty() }.toSet()
-                if (hotwebsSet.isNotEmpty() && activeAppName !in hotwebsSet) {
+                if (hotwebsSet.isEmpty()) {
+                    return "运行配置参数 -Duap.hotwebs 最终生效值为空，未包含当前目标调试应用「$activeAppName」，请重新保存配置或刷新运行配置"
+                }
+                if (activeAppName !in hotwebsSet) {
                     return "运行配置参数 -Duap.hotwebs=$rawHotwebs 未包含当前目标调试应用「$activeAppName」，请重新保存配置或刷新运行配置"
                 }
             }
@@ -436,12 +444,14 @@ class UapRunConfigurationExtension : RunConfigurationExtension() {
         @JvmStatic
         fun extractVmPropertyValues(vmParameters: String?, propertyName: String): List<String> {
             if (vmParameters.isNullOrBlank()) return emptyList()
-            val prefix = "-D$propertyName="
+            val bareToken = "-D$propertyName"
+            val prefix = "$bareToken="
             val tokens = ParametersListUtil.parse(vmParameters)
             val values = ArrayList<String>(2)
             for (token in tokens) {
-                if (token.startsWith(prefix)) {
-                    values.add(token.substring(prefix.length))
+                when {
+                    token == bareToken -> values.add("")
+                    token.startsWith(prefix) -> values.add(token.substring(prefix.length))
                 }
             }
             return values

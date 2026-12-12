@@ -18,6 +18,8 @@ import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.Paths
 import java.nio.file.attribute.PosixFilePermission
+import java.util.Properties
+import java.util.jar.JarFile
 import kotlin.io.path.exists
 import kotlin.io.path.isDirectory
 import kotlin.io.path.isRegularFile
@@ -72,10 +74,108 @@ object YprCtlMavenResolver {
             .normalize()
     }
 
+    data class KernelJarInspection(
+        val validV2Jar: Boolean,
+        val artifactId: String = "",
+        val version: String = "",
+        val mainClass: String = "",
+        val failureReason: String = ""
+    )
+
+    @JvmStatic
+    fun inspectYprCtlJar(yprCtlJar: Path): KernelJarInspection {
+        if (!yprCtlJar.isRegularFile()) {
+            return KernelJarInspection(validV2Jar = false, failureReason = "JAR 文件不存在: $yprCtlJar")
+        }
+        return try {
+            JarFile(yprCtlJar.toFile()).use { jf ->
+                val manifest = jf.manifest
+                val mainAttrs = manifest?.mainAttributes
+                val mainClass = mainAttrs?.getValue("Main-Class")?.trim().orEmpty()
+                val startClass = mainAttrs?.getValue("Start-Class")?.trim().orEmpty()
+                val entryClass = startClass.ifEmpty { mainClass }
+                if (entryClass.isEmpty()) {
+                    return KernelJarInspection(
+                        validV2Jar = false,
+                        failureReason = "JAR 缺少可执行入口 (META-INF/MANIFEST.MF 未声明 Main-Class / Start-Class)"
+                    )
+                }
+
+                val v1PomEntry = jf.getJarEntry("META-INF/maven/$GROUP_ID/iuap-ypr-ctl/pom.properties")
+                if (v1PomEntry != null) {
+                    return KernelJarInspection(
+                        validV2Jar = false,
+                        artifactId = "iuap-ypr-ctl",
+                        mainClass = entryClass,
+                        failureReason = "检测到已停止支持的旧版 v1 内核 (iuap-ypr-ctl)，请改用 iuap-ypr-ctl-v2"
+                    )
+                }
+
+                val v2PomEntry = jf.getJarEntry("META-INF/maven/$GROUP_ID/$ARTIFACT_ID_V2/pom.properties")
+                if (v2PomEntry != null) {
+                    val props = Properties()
+                    jf.getInputStream(v2PomEntry).use { props.load(it) }
+                    val version = props.getProperty("version")?.trim().orEmpty()
+                    return KernelJarInspection(
+                        validV2Jar = true,
+                        artifactId = ARTIFACT_ID_V2,
+                        version = version,
+                        mainClass = entryClass
+                    )
+                }
+
+                val hasYprV2Marker = entryClass.contains("ypr", ignoreCase = true) ||
+                    jf.entries().asSequence().any { e ->
+                        val name = e.name
+                        name.contains("ypr", ignoreCase = true) &&
+                            (name.endsWith(".class") || name.endsWith("pom.properties"))
+                    }
+                if (!hasYprV2Marker) {
+                    return KernelJarInspection(
+                        validV2Jar = false,
+                        mainClass = entryClass,
+                        failureReason = "无法确认该 JAR 为有效的 iuap-ypr-ctl-v2 制盘内核（入口: $entryClass）"
+                    )
+                }
+                val version = mainAttrs?.getValue("Implementation-Version")?.trim().orEmpty()
+                KernelJarInspection(
+                    validV2Jar = true,
+                    artifactId = ARTIFACT_ID_V2,
+                    version = version,
+                    mainClass = entryClass
+                )
+            }
+        } catch (e: Exception) {
+            KernelJarInspection(
+                validV2Jar = false,
+                failureReason = "读取 JAR 归档失败: ${e.message ?: e.javaClass.simpleName}"
+            )
+        }
+    }
+
+    @JvmStatic
+    @Throws(BusinessException::class)
+    fun validateCustomYprCtlJar(yprCtlJar: Path): KernelJarInspection {
+        val inspection = inspectYprCtlJar(yprCtlJar)
+        if (!inspection.validV2Jar) {
+            throw BusinessException(
+                "自定义 YPR 制盘内核校验失败 (${yprCtlJar.toAbsolutePath().normalize()}): ${inspection.failureReason}"
+            )
+        }
+        return inspection
+    }
+
     @JvmStatic
     fun describeResolvedKernel(yprCtlJar: Path): String {
-        val fileName = yprCtlJar.fileName?.toString().orEmpty()
-        return "v2 [$fileName] (${yprCtlJar.toAbsolutePath().normalize()})"
+        val norm = yprCtlJar.toAbsolutePath().normalize()
+        val fileName = norm.fileName?.toString().orEmpty()
+        val inspection = inspectYprCtlJar(norm)
+        val tag = when {
+            inspection.validV2Jar && inspection.version.isNotBlank() -> "v2:${inspection.version}"
+            inspection.validV2Jar -> "v2"
+            else -> "unverified"
+        }
+        return "$tag [$fileName] ($norm)"
     }
 
     /**
@@ -123,19 +223,14 @@ object YprCtlMavenResolver {
         if (customPath.isNotEmpty()) {
             val jar = Paths.get(customPath)
             if (!jar.isRegularFile()) {
-                throw BusinessException("配置的自定义 iuap-ypr-ctl JAR 文件不存在: $customPath")
+                throw BusinessException("配置的自定义 iuap-ypr-ctl-v2 JAR 文件不存在: $customPath")
             }
+            validateCustomYprCtlJar(jar)
             LOG.info("Using custom YPR kernel: ${describeResolvedKernel(jar)}")
             return jar
         }
 
         val workDir = Paths.get(project.basePath ?: ".")
-        val projectLocalJar = workDir.resolve("disk/iuap-ypr-ctl.jar")
-        if (projectLocalJar.isRegularFile()) {
-            LOG.info("Using project-local YPR kernel: ${describeResolvedKernel(projectLocalJar)}")
-            return projectLocalJar
-        }
-
         val configuredVer = state.yprCtlVersion.trim().ifEmpty { BipProjectSettings.DEFAULT_YPR_CTL_VERSION }
         val localRepo = BipMavenRunner.resolveLocalMavenRepository(project)
 
@@ -357,12 +452,11 @@ object YprCtlMavenResolver {
     }
 
     /**
-     * Verifies process termination status, JVM exit code, AND that `iuap-ypr-ctl` actually produced at least one
+     * Verifies process termination status, JVM exit code, AND that `iuap-ypr-ctl-v2` actually produced at least one
      * new or updated non-empty `.tar.gz` archive under [outputDirectory].
      *
      * Necessary because:
-     * 1. `iuap-ypr-ctl:1.0-SNAPSHOT` delegates to Spring Shell's `Shell.run()`, which catches all command exceptions
-     *    internally and still exits with status code `0`.
+     * 1. Some CLI command failures can still exit with status code `0` without writing a valid archive.
      * 2. User stop or console detach (`OSProcessHandler.detachProcess()`, which fires `exitCode = 0`) can leave an
      *    in-flight archive partially written in staging and must NEVER be published.
      */

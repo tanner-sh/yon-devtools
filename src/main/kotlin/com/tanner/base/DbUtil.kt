@@ -94,7 +94,8 @@ object DbUtil {
         paramList: List<Any?>?,
         spiltGo: Boolean,
         indicator: ProgressIndicator? = null,
-        notExistsGuard: InsertNotExistsGuard? = null
+        notExistsGuard: InsertNotExistsGuard? = null,
+        collectedGuardLiterals: MutableCollection<String>? = null
     ): MutableList<String> {
         val exportSqls = ArrayList<String>()
         val mysqlDialect = isMySqlFamilyConnection(connection)
@@ -135,6 +136,7 @@ object DbUtil {
                         columnNames.deleteCharAt(columnNames.length - 1).append(")")
                         columnValues.deleteCharAt(columnValues.length - 1)
                         if (notExistsGuard != null && guardLiteral != null) {
+                            collectedGuardLiterals?.add(guardLiteral)
                             val fromDual = if (oracleDialect) "from dual" else "from (select 1) t_dual"
                             exportSql.append(columnNames)
                                 .append(" select ").append(columnValues)

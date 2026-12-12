@@ -137,6 +137,43 @@ object BipCredentialStore {
         return ""
     }
 
+    data class RawCookieSlotSnapshot(
+        val userName: String?,
+        val cookie: String
+    )
+
+    internal fun snapshotAutoSessionCookieSlot(project: Project): RawCookieSlotSnapshot? {
+        val creds = PasswordSafe.instance.get(attributes(project, "sessionCookie")) ?: return null
+        val cookie = creds.getPasswordAsString().orEmpty().trim()
+        return if (cookie.isEmpty()) null else RawCookieSlotSnapshot(creds.userName, cookie)
+    }
+
+    internal fun restoreAutoSessionCookieSlot(project: Project, snapshot: RawCookieSlotSnapshot?) {
+        val attr = attributes(project, "sessionCookie")
+        if (snapshot == null || snapshot.cookie.isBlank()) {
+            PasswordSafe.instance.set(attr, null)
+        } else {
+            val user = snapshot.userName?.takeIf { it.isNotBlank() } ?: UNSCOPED_COOKIE_USER
+            PasswordSafe.instance.set(attr, Credentials(user, snapshot.cookie))
+        }
+    }
+
+    internal fun snapshotManualSessionCookieSlot(project: Project): RawCookieSlotSnapshot? {
+        val creds = PasswordSafe.instance.get(attributes(project, "manualSessionCookie")) ?: return null
+        val cookie = creds.getPasswordAsString().orEmpty().trim()
+        return if (cookie.isEmpty()) null else RawCookieSlotSnapshot(creds.userName, cookie)
+    }
+
+    internal fun restoreManualSessionCookieSlot(project: Project, snapshot: RawCookieSlotSnapshot?) {
+        val attr = attributes(project, "manualSessionCookie")
+        if (snapshot == null || snapshot.cookie.isBlank()) {
+            PasswordSafe.instance.set(attr, null)
+        } else {
+            val user = snapshot.userName?.takeIf { it.isNotBlank() } ?: UNSCOPED_MANUAL_COOKIE_USER
+            PasswordSafe.instance.set(attr, Credentials(user, snapshot.cookie))
+        }
+    }
+
     @JvmStatic
     @JvmOverloads
     fun getAutoSessionCookie(project: Project, targetOriginUrl: String? = null): String =
@@ -217,7 +254,7 @@ object BipCredentialStore {
         val explicit = normalizeCookieOrigin(explicitOriginUrl)
         if (explicit.isNotEmpty()) return explicit
         return runCatching {
-            normalizeCookieOrigin(BipProjectSettings.getInstance(project).effectiveWorkbenchOrigin(project))
+            normalizeCookieOrigin(BipProjectSettings.getInstance(project).effectiveWorkbenchOrigin())
         }.getOrDefault("")
     }
 
@@ -236,7 +273,7 @@ object BipCredentialStore {
         }
         if (rawUser.isEmpty() || rawUser.equals(legacyUserMarker, ignoreCase = true)) {
             val configuredProjectOrigin = runCatching {
-                normalizeCookieOrigin(BipProjectSettings.getInstance(project).effectiveWorkbenchOrigin(project))
+                normalizeCookieOrigin(BipProjectSettings.getInstance(project).effectiveWorkbenchOrigin())
             }.getOrDefault("")
             // Allow unscoped cookies only when the project itself has no configured workbenchUrl (e.g. unit test fixtures);
             // once a workbenchUrl is configured on the project, cookies must match their bound origin.

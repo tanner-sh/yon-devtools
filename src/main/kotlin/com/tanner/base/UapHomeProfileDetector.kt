@@ -116,13 +116,14 @@ object UapHomeProfileDetector {
                 webApps.firstOrNull { it.name == explicit }?.let {
                     return it.webInfDir.resolve("extend")
                 }
-                if (webApps.isNotEmpty()) {
-                    val available = webApps.joinToString(", ") { it.name }
-                    throw BusinessException(
-                        "目标 Web 应用「$explicit」在 NC Home 的 hotwebs 目录中不存在（可选应用：$available），已中止写入以避免误改其他应用"
-                    )
+                val detail = if (webApps.isNotEmpty()) {
+                    "可选应用：${webApps.joinToString(", ") { it.name }}"
+                } else {
+                    "当前 NC Home 未检测到任何可用 Web 应用"
                 }
-                return homeDir.resolve("hotwebs").resolve(explicit).resolve("WEB-INF").resolve("extend")
+                throw BusinessException(
+                    "目标 Web 应用「$explicit」在 NC Home 的 hotwebs 目录中不存在（$detail），已中止写入以避免创建无效目录或误改其他应用"
+                )
             }
             val auto = resolveActiveWebApp(null)
             if (auto != null) {

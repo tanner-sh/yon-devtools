@@ -78,7 +78,6 @@ object YmsRunConfigGenerator {
         val envCode: String,
         val accessKey: String,
         val accessSecret: String,
-        val ymsVersion: String,
         val selectedModules: List<String>,
         val encryptedRdbga: String,
         val jdkFeatureVersion: Int = 21,
@@ -179,7 +178,7 @@ object YmsRunConfigGenerator {
 
         val bipSettings = BipProjectSettings.getInstance(project)
         val state = bipSettings.state
-        val expectedOrigin = bipSettings.effectiveYmsCloudOrigin(project)
+        val expectedOrigin = bipSettings.effectiveYmsCloudOrigin()
         val configDir = ymsHome.resolve("config")
         if (expectedOrigin.isNotBlank() && Files.isDirectory(configDir)) {
             YmsConfigSyncService.verifyConfigBundleScope(
@@ -211,7 +210,6 @@ object YmsRunConfigGenerator {
             envCode = state.envCode.ifBlank { "dev" },
             accessKey = state.accessKey.trim(),
             accessSecret = BipCredentialStore.getAccessSecret(project).trim(),
-            ymsVersion = state.ymsVersion.trim(),
             selectedModules = activeModules.map { it.name },
             encryptedRdbga = encryptedRdbga,
             jdkFeatureVersion = jdkFeature,
@@ -254,11 +252,28 @@ object YmsRunConfigGenerator {
     fun isPluginGeneratedYmsApplicationConfig(appConfig: ApplicationConfiguration): Boolean {
         if (appConfig.mainClassName != YMS_MAIN_CLASS) return false
         val envs = appConfig.envs
-        val modName = appConfig.configurationModule.moduleName.orEmpty()
-        return envs.containsKey(BOUND_SCOPE_ENV_KEY) ||
-            envs.containsKey("YDS_STATE") ||
-            modName == LAUNCHER_MODULE_NAME ||
+        if (envs.containsKey(BOUND_SCOPE_ENV_KEY)) {
+            return true
+        }
+        val mod = appConfig.configurationModule.module ?: return false
+        val modName = mod.name
+        val hasManagedModuleName = modName == LAUNCHER_MODULE_NAME ||
             modName.startsWith("$LAUNCHER_MODULE_NAME-managed")
+        if (!hasManagedModuleName || !isPluginOwnedLauncherModule(mod)) {
+            return false
+        }
+        val workDirStr = appConfig.workingDirectory?.trim().orEmpty()
+        if (workDirStr.isNotEmpty() && !appConfig.project.isDisposed) {
+            val expectedHome = runCatching {
+                BipProjectSettings.getInstance(appConfig.project).effectiveYmsHome(appConfig.project)
+                    .toAbsolutePath().normalize()
+            }.getOrNull()
+            val actualWorkDir = runCatching { java.nio.file.Paths.get(workDirStr).toAbsolutePath().normalize() }.getOrNull()
+            if (expectedHome != null && actualWorkDir != null && actualWorkDir != expectedHome) {
+                return false
+            }
+        }
+        return true
     }
 
     /**
@@ -302,7 +317,7 @@ object YmsRunConfigGenerator {
         val project = appConfig.project
         if (project.isDisposed) return
         val bipSettings = BipProjectSettings.getInstance(project)
-        val currentOrigin = bipSettings.effectiveYmsCloudOrigin(project)
+        val currentOrigin = bipSettings.effectiveYmsCloudOrigin()
         val currentEnvCode = bipSettings.state.envCode.ifBlank { "dev" }
         val workDirStr = appConfig.workingDirectory?.trim().orEmpty()
         val ymsHomeDir = if (workDirStr.isNotEmpty()) {

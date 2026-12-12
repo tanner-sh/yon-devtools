@@ -159,7 +159,7 @@ object EngineScriptDownloader {
         cleanExistingTarget: Boolean = false
     ): Int {
         val settings = BipProjectSettings.getInstance(project)
-        val origin = settings.effectiveWorkbenchOrigin(project)
+        val origin = settings.effectiveWorkbenchOrigin()
         if (origin.isBlank()) {
             throw BusinessException("请先在「Tools -> Yon DevTools -> YonBIP 旗舰版」中配置旗舰版工作台地址")
         }
@@ -462,12 +462,21 @@ object EngineScriptDownloader {
     private val PLACEHOLDER_FILES = setOf(
         ".gitkeep",
         ".keep",
-        ".placeholder",
-        "README.md"
+        ".placeholder"
+    )
+
+    private val DOC_OR_NOTICE_STEMS = setOf(
+        "readme",
+        "notice",
+        "license",
+        "licence",
+        "changelog",
+        "authors",
+        "contributing"
     )
 
     private val VALID_SCRIPT_EXTENSIONS = setOf(
-        ".sql", ".xml", ".json", ".yaml", ".yml", ".properties", ".csv", ".dml", ".ddl", ".txt", ".zip", ".jar"
+        ".sql", ".xml", ".json", ".yaml", ".yml", ".properties", ".csv", ".dml", ".ddl", ".zip", ".jar"
     )
 
     private fun isIgnoredSystemZipEntry(cleanEntryName: String): Boolean {
@@ -494,10 +503,11 @@ object EngineScriptDownloader {
                     return java.nio.file.FileVisitResult.CONTINUE
                 }
                 val fileName = file.fileName?.toString().orEmpty()
-                if (fileName in PLACEHOLDER_FILES || fileName.startsWith(".")) {
+                val lowerName = fileName.lowercase()
+                val stem = lowerName.substringBeforeLast('.')
+                if (lowerName in PLACEHOLDER_FILES || fileName.startsWith(".") || stem in DOC_OR_NOTICE_STEMS) {
                     return java.nio.file.FileVisitResult.CONTINUE
                 }
-                val lowerName = fileName.lowercase()
                 val hasSupportedExt = VALID_SCRIPT_EXTENSIONS.any { lowerName.endsWith(it) }
                 if (!hasSupportedExt) {
                     return java.nio.file.FileVisitResult.CONTINUE

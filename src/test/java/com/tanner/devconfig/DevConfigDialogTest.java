@@ -212,7 +212,7 @@ public class DevConfigDialogTest extends BasePlatformTestCase {
                 String launchErr = com.tanner.debug.util.UapRunConfigurationExtension.checkLaunchConsistency(
                         environment.getUapHomePath(),
                         environment.getActiveWebApp(),
-                        environment.getZeroMutationMode(),
+                        true,
                         appConf.getWorkingDirectory(),
                         appConf.getVMParameters(),
                         appConf.getMainClassName(),

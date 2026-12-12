@@ -60,7 +60,7 @@ object BipFrontendDepsService {
     ): ResolvedNpmRegistryPlan {
         val settings = BipProjectSettings.getInstance(project)
         val explicit = settings.state.npmRegistryUrl.trim()
-        val wbOrigin = settings.effectiveWorkbenchOrigin(project)
+        val wbOrigin = settings.effectiveWorkbenchOrigin()
         return computeNpmRegistryPlan(explicit, wbOrigin, publicRegistryReachabilityProbe)
     }
 

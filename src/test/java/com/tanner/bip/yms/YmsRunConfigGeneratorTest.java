@@ -30,7 +30,6 @@ public class YmsRunConfigGeneratorTest {
                 "dev",
                 "ak-123",
                 "sk-456",
-                "8.2.95-RELEASE",
                 Arrays.asList("modA", "modB"),
                 "bW9kQSwvbW9kQUAxOTIuMTY4LjEuMjA6NjI4NzE=",
                 21
@@ -99,7 +98,6 @@ public class YmsRunConfigGeneratorTest {
                 "dev",
                 "ak",
                 "sk",
-                "8.2.95-RELEASE",
                 List.of("legacy-mod"),
                 "",
                 8
@@ -166,7 +164,6 @@ public class YmsRunConfigGeneratorTest {
                 "dev",
                 "ak",
                 "sk",
-                "25.7.0-RELEASE",
                 List.of("modA"),
                 "",
                 21,

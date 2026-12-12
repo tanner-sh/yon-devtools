@@ -20,6 +20,15 @@ object YmsHomeDeployService {
 
     const val LIBRARY_PROJECTS_LIST_FILE: String = ".libraryProjects.list"
     const val YMS_BOOTSTRAP_JAR: String = "yms.jar"
+    const val DEPLOYED_MODULES_MANIFEST_FILE: String = ".yon-devtools-deployed-modules.list"
+
+    private val YMS_DEPLOYED_MODULE_ARTIFACTS = setOf(
+        "WEB-INF",
+        "META-INF",
+        "static",
+        "resources",
+        "conf"
+    )
     private val YMS_STRONG_CONFIG_FILES = listOf(
         "yonbip_config.json",
         "yms_middleware.json",
@@ -196,7 +205,29 @@ object YmsHomeDeployService {
         if (!ymsJar.isRegularFile()) {
             throw BusinessException("部署完成后未找到 $ymsJar，请检查 Maven 仓库配置与工程 yms-module-maven-plugin 依赖")
         }
+        recordDeployedModulesManifest(ymsHome)
         return ymsHome
+    }
+
+    private fun recordDeployedModulesManifest(ymsHome: Path) {
+        val modulesDir = ymsHome.resolve("modules")
+        if (!modulesDir.isDirectory()) return
+        val deployed = scanDeployedModules(ymsHome)
+        if (deployed.isEmpty()) return
+        val relPaths = deployed.mapNotNull { mod ->
+            runCatching { modulesDir.relativize(mod.deployedDir).toString().replace('\\', '/') }
+                .getOrNull()
+                ?.takeIf { it.isNotBlank() && !it.startsWith("..") }
+        }.distinct().sorted()
+        if (relPaths.isNotEmpty()) {
+            runCatching {
+                Files.writeString(
+                    modulesDir.resolve(DEPLOYED_MODULES_MANIFEST_FILE),
+                    relPaths.joinToString("\n") + "\n",
+                    StandardCharsets.UTF_8
+                )
+            }
+        }
     }
 
     /**
@@ -319,30 +350,73 @@ object YmsHomeDeployService {
         cleanOwnedYmsLogsDir(realTarget, realTarget.resolve("logs"))
     }
 
+    private fun isValidDeployedYmsModuleDir(realRoot: Path, moduleDir: Path): Boolean {
+        val descriptor = moduleDir
+            .resolve("WEB-INF")
+            .resolve("classes")
+            .resolve("iuap-yms-module")
+            .resolve("module.xml")
+        if (!isStrictlyContainedRegularFile(realRoot, descriptor)) {
+            return false
+        }
+        return YmsWorkspaceScanner.parseModuleXmlFile(descriptor) != null
+    }
+
+    private fun cleanSingleOwnedYmsModuleDir(realRoot: Path, moduleDir: Path) {
+        if (!isStrictlyContainedDirectory(realRoot, moduleDir)) return
+        // Delete only known YMS web-module artifacts inside moduleDir so unrelated user files mixed in are preserved.
+        for (artifactName in YMS_DEPLOYED_MODULE_ARTIFACTS) {
+            val child = moduleDir.resolve(artifactName)
+            if (isStrictlyContainedDirectory(realRoot, child)) {
+                deleteRecursivelyContained(realRoot, child)
+            } else if (isStrictlyContainedRegularFile(realRoot, child)) {
+                Files.deleteIfExists(child)
+            }
+        }
+        deleteDirectoryIfEmptyAndContained(realRoot, moduleDir)
+    }
+
     private fun cleanOwnedYmsModulesDir(realRoot: Path, modulesDir: Path) {
         if (!isStrictlyContainedDirectory(realRoot, modulesDir)) return
+        val manifestFile = modulesDir.resolve(DEPLOYED_MODULES_MANIFEST_FILE)
+        val manifestRelPaths = if (isStrictlyContainedRegularFile(realRoot, manifestFile)) {
+            runCatching {
+                Files.readAllLines(manifestFile, StandardCharsets.UTF_8)
+                    .map { it.trim().replace('\\', '/') }
+                    .filter { it.isNotEmpty() && !it.startsWith("/") && !it.contains("..") }
+                    .toSet()
+            }.getOrDefault(emptySet())
+        } else {
+            emptySet()
+        }
+
+        // 1. Clean explicitly recorded manifest entries if they are still strictly contained valid YMS module dirs
+        for (rel in manifestRelPaths) {
+            val candidate = modulesDir.resolve(rel).normalize()
+            if (candidate.startsWith(modulesDir) && isValidDeployedYmsModuleDir(realRoot, candidate)) {
+                cleanSingleOwnedYmsModuleDir(realRoot, candidate)
+            }
+        }
+
+        // 2. Scan 1st-level and 2nd-level directories for valid deployed YMS modules (exact same descriptor check as scanDeployedModules)
         Files.list(modulesDir).use { topDirs ->
             for (topDir in topDirs.toList()) {
                 if (!isStrictlyContainedDirectory(realRoot, topDir)) continue
-                if (isStrictlyContainedRegularFile(realRoot, topDir.resolve("module.xml")) ||
-                    isStrictlyContainedRegularFile(realRoot, topDir.resolve("WEB-INF/classes/iuap-yms-module/module.xml"))
-                ) {
-                    deleteRecursivelyContained(realRoot, topDir)
+                if (isValidDeployedYmsModuleDir(realRoot, topDir)) {
+                    cleanSingleOwnedYmsModuleDir(realRoot, topDir)
                     continue
                 }
                 Files.list(topDir).use { subDirs ->
                     for (sub in subDirs.toList()) {
-                        if (isStrictlyContainedDirectory(realRoot, sub) &&
-                            (isStrictlyContainedRegularFile(realRoot, sub.resolve("WEB-INF/classes/iuap-yms-module/module.xml")) ||
-                                isStrictlyContainedRegularFile(realRoot, sub.resolve("module.xml")))
-                        ) {
-                            deleteRecursivelyContained(realRoot, sub)
+                        if (isStrictlyContainedDirectory(realRoot, sub) && isValidDeployedYmsModuleDir(realRoot, sub)) {
+                            cleanSingleOwnedYmsModuleDir(realRoot, sub)
                         }
                     }
                 }
                 deleteDirectoryIfEmptyAndContained(realRoot, topDir)
             }
         }
+        deleteFileIfStrictlyContained(realRoot, manifestFile)
         deleteDirectoryIfEmptyAndContained(realRoot, modulesDir)
     }
 

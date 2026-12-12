@@ -53,7 +53,7 @@ class YonDevToolsOverviewConfigurable(private val project: Project) : Searchable
             "已配置 NC Home：$path$ver"
         } ?: "尚未配置 NC Home"
 
-        val bipOrigin = bipSettings.effectiveWorkbenchOrigin(project)
+        val bipOrigin = bipSettings.effectiveWorkbenchOrigin()
         val bipText = if (bipOrigin.isNotBlank()) {
             "已配置工作台：$bipOrigin（环境: ${bipSettings.state.envCode.ifBlank { "dev" }}）"
         } else {

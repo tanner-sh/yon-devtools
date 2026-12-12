@@ -92,7 +92,7 @@ object ChromeCdpLauncher {
         targetUrlOverride: String? = null
     ): LaunchOutcome {
         val bipSettings = BipProjectSettings.getInstance(project)
-        val workbenchOrigin = bipSettings.effectiveWorkbenchOrigin(project)
+        val workbenchOrigin = bipSettings.effectiveWorkbenchOrigin()
         if (workbenchOrigin.isBlank()) {
             throw BusinessException("请先在「Tools -> Yon DevTools -> YonBIP 旗舰版」中配置旗舰版工作台地址")
         }
@@ -245,7 +245,7 @@ object ChromeCdpLauncher {
 
     private fun syncCookiesOnce(project: Project, port: Int) {
         val bipSettings = BipProjectSettings.getInstance(project)
-        val workbenchOrigin = bipSettings.effectiveWorkbenchOrigin(project)
+        val workbenchOrigin = bipSettings.effectiveWorkbenchOrigin()
         if (workbenchOrigin.isBlank()) return
         val resolvedRdbga = RdbgaCodec.resolveForProject(project)
         val bindIp = runCatching {
@@ -444,7 +444,7 @@ object ChromeCdpLauncher {
             }
         }
 
-        val revokedKeys = previouslyMirroredKeys.filter { it !in sourceByKey }
+        val revokedKeys = previouslyMirroredKeys.filter { it != rdbgaKey && it !in sourceByKey }
         if (revokedKeys.isNotEmpty()) {
             for (localUrl in localOrigins) {
                 val localHost = runCatching { URI.create(localUrl).host?.lowercase() }.getOrNull().orEmpty()
@@ -733,10 +733,22 @@ object ChromeCdpLauncher {
     fun resolveProfileDirectory(project: Project): Path =
         YonDevToolsPaths.chromeProfileDir(project)
 
+    enum class DebugInstanceProbeStatus {
+        VERIFIED_ALIVE,
+        INDETERMINATE,
+        DEAD
+    }
+
+    data class DebugInstanceProbeResult(
+        val status: DebugInstanceProbeStatus,
+        val port: Int? = null,
+        val marker: DebugInstanceMarker? = null
+    )
+
     @JvmStatic
     fun isProjectChromeAlive(project: Project): Boolean {
         val profileDir = runCatching { resolveProfileDirectory(project) }.getOrNull() ?: return false
-        return findAliveDebugPort(profileDir) != null
+        return probeDebugInstance(profileDir).status == DebugInstanceProbeStatus.VERIFIED_ALIVE
     }
 
     @JvmStatic
@@ -744,8 +756,11 @@ object ChromeCdpLauncher {
     fun cleanProjectChromeProfile(project: Project) {
         val profileDir = resolveProfileDirectory(project)
         if (!profileDir.exists()) return
-        if (findAliveDebugPort(profileDir) != null) {
-            throw BusinessException("当前项目的独立联调 Chrome 仍在运行，请先关闭该 Chrome 窗口后再清理浏览器缓存")
+        val probe = probeDebugInstance(profileDir)
+        if (probe.status == DebugInstanceProbeStatus.VERIFIED_ALIVE ||
+            probe.status == DebugInstanceProbeStatus.INDETERMINATE
+        ) {
+            throw BusinessException("当前项目的独立联调 Chrome 仍在运行（或调试端点暂未响应），请先关闭该 Chrome 窗口后再清理浏览器缓存")
         }
         val key = profileDir.toAbsolutePath().normalize().toString()
         activeMarkersByProfile.remove(key)
@@ -841,6 +856,85 @@ object ChromeCdpLauncher {
         return gson.toJson(obj)
     }
 
+    internal fun probeDebugInstance(
+        profileDir: Path,
+        browserWsUrlFetcher: (Int) -> String? = ::fetchBrowserWebSocketUrl,
+        processAliveChecker: (Long) -> Boolean = { pid ->
+            ProcessHandle.of(pid).map { it.isAlive }.orElse(false)
+        },
+        processCommandLineProvider: (Long) -> String? = { pid ->
+            ProcessHandle.of(pid).map { handle ->
+                val info = handle.info()
+                val args = info.arguments().orElse(null)?.joinToString(" ").orEmpty()
+                val cmd = info.commandLine().orElse("").orEmpty()
+                if (cmd.isNotBlank()) cmd else args
+            }.orElse(null)
+        }
+    ): DebugInstanceProbeResult {
+        val normProfile = profileDir.toAbsolutePath().normalize()
+        val key = normProfile.toString()
+        val markerFile = normProfile.resolve(PORT_MARKER_FILE)
+
+        fun evaluateMarker(marker: DebugInstanceMarker): DebugInstanceProbeStatus {
+            val liveWs = browserWsUrlFetcher(marker.port)
+            if (verifyDebugInstanceIdentity(marker, normProfile, liveWs, processAliveChecker, processCommandLineProvider)) {
+                return DebugInstanceProbeStatus.VERIFIED_ALIVE
+            }
+            // If endpoint is temporarily unreachable (null/blank), but the recorded browser PID is still alive
+            // and its command line does not contradict this profile/instance, preserve records as INDETERMINATE!
+            if (liveWs.isNullOrBlank() &&
+                marker.profileDir == key &&
+                marker.instanceId.isNotBlank() &&
+                marker.browserWsUrl.isNotBlank() &&
+                marker.pid > 0L &&
+                processAliveChecker(marker.pid)
+            ) {
+                val cmdLine = runCatching { processCommandLineProvider(marker.pid) }.getOrNull().orEmpty()
+                val contradictsProfile = cmdLine.contains("--user-data-dir=") && !cmdLine.contains(key)
+                val contradictsInstance = cmdLine.contains(INSTANCE_ARG_PREFIX) &&
+                    !cmdLine.contains("$INSTANCE_ARG_PREFIX${marker.instanceId}")
+                if (!contradictsProfile && !contradictsInstance) {
+                    return DebugInstanceProbeStatus.INDETERMINATE
+                }
+            }
+            return DebugInstanceProbeStatus.DEAD
+        }
+
+        val cached = activeMarkersByProfile[key]
+        if (cached != null) {
+            when (evaluateMarker(cached)) {
+                DebugInstanceProbeStatus.VERIFIED_ALIVE ->
+                    return DebugInstanceProbeResult(DebugInstanceProbeStatus.VERIFIED_ALIVE, cached.port, cached)
+                DebugInstanceProbeStatus.INDETERMINATE ->
+                    return DebugInstanceProbeResult(DebugInstanceProbeStatus.INDETERMINATE, null, cached)
+                DebugInstanceProbeStatus.DEAD ->
+                    activeMarkersByProfile.remove(key, cached)
+            }
+        }
+
+        if (markerFile.isRegularFile()) {
+            val raw = runCatching { Files.readString(markerFile, StandardCharsets.UTF_8) }.getOrNull().orEmpty()
+            val parsed = parseDebugInstanceMarker(raw)
+            if (parsed != null) {
+                when (evaluateMarker(parsed)) {
+                    DebugInstanceProbeStatus.VERIFIED_ALIVE -> {
+                        activeMarkersByProfile[key] = parsed
+                        return DebugInstanceProbeResult(DebugInstanceProbeStatus.VERIFIED_ALIVE, parsed.port, parsed)
+                    }
+                    DebugInstanceProbeStatus.INDETERMINATE -> {
+                        activeMarkersByProfile[key] = parsed
+                        return DebugInstanceProbeResult(DebugInstanceProbeStatus.INDETERMINATE, null, parsed)
+                    }
+                    DebugInstanceProbeStatus.DEAD -> Unit
+                }
+            }
+            // Confirmed dead, hijacked by another browser/instance, or corrupt marker -> safe to delete
+            runCatching { Files.deleteIfExists(markerFile) }
+        }
+        activeMarkersByProfile.remove(key)
+        return DebugInstanceProbeResult(DebugInstanceProbeStatus.DEAD)
+    }
+
     internal fun findAliveDebugPort(
         profileDir: Path,
         browserWsUrlFetcher: (Int) -> String? = ::fetchBrowserWebSocketUrl,
@@ -856,34 +950,8 @@ object ChromeCdpLauncher {
             }.orElse(null)
         }
     ): Int? {
-        val normProfile = profileDir.toAbsolutePath().normalize()
-        val key = normProfile.toString()
-        val markerFile = normProfile.resolve(PORT_MARKER_FILE)
-
-        val cached = activeMarkersByProfile[key]
-        if (cached != null) {
-            val liveWs = browserWsUrlFetcher(cached.port)
-            if (verifyDebugInstanceIdentity(cached, normProfile, liveWs, processAliveChecker, processCommandLineProvider)) {
-                return cached.port
-            }
-            activeMarkersByProfile.remove(key, cached)
-        }
-
-        if (markerFile.isRegularFile()) {
-            val raw = runCatching { Files.readString(markerFile, StandardCharsets.UTF_8) }.getOrNull().orEmpty()
-            val parsed = parseDebugInstanceMarker(raw)
-            if (parsed != null) {
-                val liveWs = browserWsUrlFetcher(parsed.port)
-                if (verifyDebugInstanceIdentity(parsed, normProfile, liveWs, processAliveChecker, processCommandLineProvider)) {
-                    activeMarkersByProfile[key] = parsed
-                    return parsed.port
-                }
-            }
-            // Marker is legacy/unverified/stale (e.g. port now owned by another browser or process exited) -> clean up!
-            runCatching { Files.deleteIfExists(markerFile) }
-        }
-        activeMarkersByProfile.remove(key)
-        return null
+        val probe = probeDebugInstance(profileDir, browserWsUrlFetcher, processAliveChecker, processCommandLineProvider)
+        return if (probe.status == DebugInstanceProbeStatus.VERIFIED_ALIVE) probe.port else null
     }
 
     internal fun rememberDebugInstance(profileDir: Path, marker: DebugInstanceMarker) {
