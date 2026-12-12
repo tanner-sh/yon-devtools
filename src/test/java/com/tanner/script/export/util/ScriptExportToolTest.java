@@ -103,14 +103,129 @@ public class ScriptExportToolTest {
                 deleteOnlySqls.get(idxQueryTemplet).contains("funnode <> 'NODE_A'")
         );
         assertTrue(
-                "DELETE+INSERT with reinsert set must STILL guard un-exported shared templates while allowing re-inserted PK",
+                "DELETE+INSERT must keep strict shared-template protection in DELETE without widening DELETE scope",
                 deleteWithReinsertSqls.get(idxBillTemplet).contains("funnode <> 'NODE_A'")
-                        && deleteWithReinsertSqls.get(idxBillTemplet).contains("or pk_billtemplet in ('BT_REINSERT')")
+                        && !deleteWithReinsertSqls.get(idxBillTemplet).contains("or pk_billtemplet in")
         );
         assertTrue(
-                "DELETE+INSERT query template with reinsert set must guard un-exported shared templates while allowing re-inserted PK",
+                "DELETE+INSERT query template must keep strict shared-template protection in DELETE",
                 deleteWithReinsertSqls.get(idxQueryTemplet).contains("funnode <> 'NODE_A'")
-                        && deleteWithReinsertSqls.get(idxQueryTemplet).contains("or id in ('QT_REINSERT')")
+                        && !deleteWithReinsertSqls.get(idxQueryTemplet).contains("or id in")
+        );
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    public void generatesConditionalNotExistsInsertsForSharedTemplatesAcrossMasterAndChildTables() throws Exception {
+        java.util.List<java.util.Map<String, String>> allItems;
+        try (java.io.InputStream in = getClass().getResourceAsStream("/config/heavyNodeCode.yaml")) {
+            org.junit.Assert.assertNotNull(in);
+            allItems = (java.util.List<java.util.Map<String, String>>) com.tanner.base.SafeYamlCodec.load(in);
+        }
+        java.util.List<java.util.Map<String, String>> billItems = allItems.stream()
+                .filter(m -> java.util.List.of("pub_billtemplet_b", "pub_billtemplet_t", "pub_billtemplet", "pub_systemplate")
+                        .contains(m.get("tableName")))
+                .toList();
+
+        // Mock connection returning 1 row per table (T1 for billtemplet & children, (A, T1) for pub_systemplate)
+        java.sql.Connection oracleConn = mockTemplateConnection("Oracle");
+        java.util.List<String> oracleSqls = ScriptExportTool.buildExportSqls(oracleConn, billItems, "A", 0, false);
+        assertEquals(8, oracleSqls.size()); // 4 deletes + 4 inserts
+        // Inserts 4, 5, 6 (pub_billtemplet_b, _t, pub_billtemplet) must use WHERE NOT EXISTS (... pub_billtemplet ...) with FROM DUAL
+        for (int i = 4; i <= 6; i++) {
+            String ins = oracleSqls.get(i);
+            assertTrue("Oracle template insert must use FROM DUAL: " + ins, ins.contains("from dual"));
+            assertTrue("Template insert must guard against existing shared master PK: " + ins,
+                    ins.contains("where not exists (select 1 from pub_billtemplet where pk_billtemplet = 'T1')"));
+        }
+        // pub_systemplate assignment insert is unconditional VALUES (...)
+        assertTrue(oracleSqls.get(7).contains("values ('A','T1',0,0)"));
+
+        // MySQL / generic SQL dialect uses FROM (SELECT 1) t_dual
+        java.sql.Connection mysqlConn = mockTemplateConnection("MySQL");
+        java.util.List<String> mysqlSqls = ScriptExportTool.buildExportSqls(mysqlConn, billItems, "A", 0, false);
+        assertEquals(8, mysqlSqls.size());
+        for (int i = 4; i <= 6; i++) {
+            String ins = mysqlSqls.get(i);
+            assertTrue("Non-Oracle template insert must use FROM (SELECT 1) t_dual: " + ins,
+                    ins.contains("from (select 1) t_dual"));
+            assertTrue(ins.contains("where not exists (select 1 from pub_billtemplet where pk_billtemplet = 'T1')"));
+        }
+    }
+
+    private static java.sql.Connection mockTemplateConnection(String productName) {
+        java.sql.DatabaseMetaData meta = (java.sql.DatabaseMetaData) java.lang.reflect.Proxy.newProxyInstance(
+                ScriptExportToolTest.class.getClassLoader(),
+                new Class[]{java.sql.DatabaseMetaData.class},
+                (p, m, a) -> "getDatabaseProductName".equals(m.getName()) ? productName : null
+        );
+        return (java.sql.Connection) java.lang.reflect.Proxy.newProxyInstance(
+                ScriptExportToolTest.class.getClassLoader(),
+                new Class[]{java.sql.Connection.class},
+                (p, m, a) -> {
+                    if ("getMetaData".equals(m.getName())) return meta;
+                    if ("prepareStatement".equals(m.getName())) {
+                        String sql = (String) a[0];
+                        boolean isSysTemplate = sql.contains("from pub_systemplate ");
+                        boolean isChildB = sql.contains("from pub_billtemplet_b ");
+                        boolean isChildT = sql.contains("from pub_billtemplet_t ");
+                        String[] cols = isSysTemplate
+                                ? new String[]{"funnode", "templateid", "tempstyle", "dr"}
+                                : (isChildB || isChildT)
+                                ? new String[]{"pk_item", "pk_billtemplet"}
+                                : new String[]{"pk_billtemplet", "nodecode", "pk_billtypecode", "dr"};
+                        int[] types = isSysTemplate
+                                ? new int[]{java.sql.Types.VARCHAR, java.sql.Types.VARCHAR, java.sql.Types.INTEGER, java.sql.Types.INTEGER}
+                                : (isChildB || isChildT)
+                                ? new int[]{java.sql.Types.VARCHAR, java.sql.Types.VARCHAR}
+                                : new int[]{java.sql.Types.VARCHAR, java.sql.Types.VARCHAR, java.sql.Types.VARCHAR, java.sql.Types.INTEGER};
+                        Object[] vals = isSysTemplate
+                                ? new Object[]{"A", "T1", 0, 0}
+                                : isChildB
+                                ? new Object[]{"B1", "T1"}
+                                : isChildT
+                                ? new Object[]{"TAB1", "T1"}
+                                : new Object[]{"T1", "B", "B", 0};
+                        java.sql.ResultSetMetaData rsMeta = (java.sql.ResultSetMetaData) java.lang.reflect.Proxy.newProxyInstance(
+                                ScriptExportToolTest.class.getClassLoader(),
+                                new Class[]{java.sql.ResultSetMetaData.class},
+                                (rp, rm, ra) -> switch (rm.getName()) {
+                                    case "getColumnCount" -> cols.length;
+                                    case "getColumnLabel" -> cols[(Integer) ra[0] - 1];
+                                    case "getColumnType" -> types[(Integer) ra[0] - 1];
+                                    default -> null;
+                                }
+                        );
+                        boolean[] consumed = new boolean[]{false};
+                        java.sql.ResultSet rs = (java.sql.ResultSet) java.lang.reflect.Proxy.newProxyInstance(
+                                ScriptExportToolTest.class.getClassLoader(),
+                                new Class[]{java.sql.ResultSet.class},
+                                (rp, rm, ra) -> switch (rm.getName()) {
+                                    case "getMetaData" -> rsMeta;
+                                    case "next" -> {
+                                        if (!consumed[0]) {
+                                            consumed[0] = true;
+                                            yield true;
+                                        }
+                                        yield false;
+                                    }
+                                    case "getObject" -> vals[(Integer) ra[0] - 1];
+                                    case "close" -> null;
+                                    default -> null;
+                                }
+                        );
+                        return java.lang.reflect.Proxy.newProxyInstance(
+                                ScriptExportToolTest.class.getClassLoader(),
+                                new Class[]{java.sql.PreparedStatement.class},
+                                (sp, sm, sa) -> switch (sm.getName()) {
+                                    case "executeQuery" -> rs;
+                                    case "close", "setObject", "setQueryTimeout" -> null;
+                                    default -> null;
+                                }
+                        );
+                    }
+                    return null;
+                }
         );
     }
 }

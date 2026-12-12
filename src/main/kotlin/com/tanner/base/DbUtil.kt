@@ -6,6 +6,7 @@ import com.tanner.datadictionary.engine.IEngine
 import com.tanner.datadictionary.engine.MySqlEngine
 import com.tanner.datadictionary.engine.OracleEngine
 import java.io.IOException
+import java.math.BigInteger
 import java.sql.Blob
 import java.sql.Clob
 import java.sql.Connection
@@ -68,6 +69,21 @@ object DbUtil {
         }
     }
 
+    data class InsertNotExistsGuard(
+        val targetTable: String,
+        val targetColumn: String,
+        val sourceColumn: String
+    )
+
+    @JvmStatic
+    fun isOracleConnection(connection: Connection?): Boolean {
+        if (connection == null) return false
+        val name = runCatching { connection.metaData?.databaseProductName.orEmpty() }
+            .getOrDefault("")
+            .lowercase(Locale.ROOT)
+        return name.contains("oracle")
+    }
+
     @JvmStatic
     @JvmOverloads
     @Throws(BusinessException::class)
@@ -77,10 +93,12 @@ object DbUtil {
         querySql: String,
         paramList: List<Any?>?,
         spiltGo: Boolean,
-        indicator: ProgressIndicator? = null
+        indicator: ProgressIndicator? = null,
+        notExistsGuard: InsertNotExistsGuard? = null
     ): MutableList<String> {
         val exportSqls = ArrayList<String>()
         val mysqlDialect = isMySqlFamilyConnection(connection)
+        val oracleDialect = isOracleConnection(connection)
         try {
             connection.prepareStatement(querySql).use { preparedStatement ->
                 checkCanceled(indicator)
@@ -98,18 +116,40 @@ object DbUtil {
                         val exportSql = StringBuilder("insert into ")
                             .append(tableName).append(" ")
                         val columnNames = StringBuilder("(")
-                        val columnValues = StringBuilder("(")
+                        val columnValues = StringBuilder()
+                        var guardLiteral: String? = null
                         for (i in 1..resultSetMetaData.columnCount) {
                             val columnName = resultSetMetaData.getColumnLabel(i)
                             val columnType = resultSetMetaData.getColumnType(i)
                             val columnValue = resultSet.getObject(i)
+                            val formattedValue = getColumnValue(columnType, columnValue, mysqlDialect)
+                            if (notExistsGuard != null &&
+                                columnName.equals(notExistsGuard.sourceColumn, ignoreCase = true) &&
+                                columnValue != null
+                            ) {
+                                guardLiteral = formattedValue
+                            }
                             columnNames.append(columnName).append(",")
-                            columnValues.append(getColumnValue(columnType, columnValue, mysqlDialect)).append(",")
+                            columnValues.append(formattedValue).append(",")
                         }
                         columnNames.deleteCharAt(columnNames.length - 1).append(")")
-                        columnValues.deleteCharAt(columnValues.length - 1).append(")")
-                        exportSql.append(columnNames).append(" values ").append(columnValues)
-                            .append(";")
+                        columnValues.deleteCharAt(columnValues.length - 1)
+                        if (notExistsGuard != null && guardLiteral != null) {
+                            val fromDual = if (oracleDialect) "from dual" else "from (select 1) t_dual"
+                            exportSql.append(columnNames)
+                                .append(" select ").append(columnValues)
+                                .append(" ").append(fromDual)
+                                .append(" where not exists (select 1 from ")
+                                .append(notExistsGuard.targetTable)
+                                .append(" where ")
+                                .append(notExistsGuard.targetColumn)
+                                .append(" = ")
+                                .append(guardLiteral)
+                                .append(");")
+                        } else {
+                            exportSql.append(columnNames).append(" values (").append(columnValues)
+                                .append(");")
+                        }
                         if (spiltGo) {
                             exportSql.append("\ngo\n")
                         }
@@ -143,14 +183,53 @@ object DbUtil {
                 quoteSqlValue(columnValue.toString(), mysqlModeIndependent)
 
             Types.CLOB, Types.NCLOB -> quoteSqlValue(readTextValue(columnValue), mysqlModeIndependent)
-            Types.BOOLEAN, Types.BIT ->
-                if (columnValue is Boolean) (if (columnValue) "1" else "0")
-                else columnValue.toString()
+            Types.BOOLEAN, Types.BIT -> formatBitOrBooleanValue(columnType, columnValue, mysqlModeIndependent)
 
             Types.BINARY, Types.VARBINARY, Types.LONGVARBINARY, Types.BLOB ->
                 "X'" + HexFormat.of().formatHex(readBinaryValue(columnValue)) + "'"
 
             else -> columnValue.toString()
+        }
+    }
+
+    private fun formatBitOrBooleanValue(
+        columnType: Int,
+        columnValue: Any,
+        mysqlModeIndependent: Boolean
+    ): String {
+        return when (columnValue) {
+            is Boolean -> if (columnValue) "1" else "0"
+            is Number -> columnValue.toString()
+            is ByteArray -> {
+                if (columnValue.isEmpty()) {
+                    if (mysqlModeIndependent && columnType == Types.BIT) "b'0'" else "0"
+                } else {
+                    val unsigned = BigInteger(1, columnValue)
+                    if (mysqlModeIndependent && columnType == Types.BIT) {
+                        "b'${unsigned.toString(2)}'"
+                    } else {
+                        unsigned.toString()
+                    }
+                }
+            }
+            is String -> {
+                val trimmed = columnValue.trim()
+                when {
+                    trimmed.equals("true", ignoreCase = true) -> "1"
+                    trimmed.equals("false", ignoreCase = true) -> "0"
+                    trimmed.matches(Regex("[01]+")) -> {
+                        if (mysqlModeIndependent && columnType == Types.BIT && trimmed.length > 1) {
+                            "b'$trimmed'"
+                        } else if (trimmed.length == 1) {
+                            trimmed
+                        } else {
+                            BigInteger(trimmed, 2).toString()
+                        }
+                    }
+                    else -> throw IllegalArgumentException("不支持的 BIT/BOOLEAN 字段字符串值: $columnValue")
+                }
+            }
+            else -> throw IllegalArgumentException("不支持的 BIT/BOOLEAN 字段类型: ${columnValue.javaClass.name}")
         }
     }
 

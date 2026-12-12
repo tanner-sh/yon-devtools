@@ -289,6 +289,54 @@ public class LogWatcherServiceTest {
         }
     }
 
+    @Test
+    public void evictsDeletedLogPathsAndStillReadsRecreatedSameNameLogFromBeginning() throws Exception {
+        Path root = temporaryFolder.newFolder("evict-deleted-logs").toPath();
+        LogWatcherService watcher = new LogWatcherService();
+        try {
+            for (int i = 0; i < 8; i++) {
+                Files.writeString(root.resolve(i + ".log"), "row\n", StandardCharsets.UTF_8);
+            }
+            watcher.restartWatching(root, StandardCharsets.UTF_8, f -> true);
+            awaitWatchCount(watcher, 8);
+
+            // Delete all 8 old log files and add 1 live log file
+            for (int i = 0; i < 8; i++) {
+                Files.delete(root.resolve(i + ".log"));
+            }
+            Files.writeString(root.resolve("live.log"), "live-line\n", StandardCharsets.UTF_8);
+
+            long deadline = System.currentTimeMillis() + 5000L;
+            while (watcher.watchedFileCount() != 1 && System.currentTimeMillis() < deadline) {
+                Thread.sleep(50);
+            }
+            assertEquals("Deleted log paths must be evicted after consecutive missing polls", 1, watcher.watchedFileCount());
+
+            // Recreate a previously deleted log filename (0.log) -> must be read from offset 0!
+            watcher.setPaused(true);
+            watcher.drainBufferedBatch(100);
+            Files.writeString(root.resolve("0.log"), "recreated-first-line\n", StandardCharsets.UTF_8);
+            awaitWatchCount(watcher, 2);
+
+            long readDeadline = System.currentTimeMillis() + 3000L;
+            String collected = "";
+            while (System.currentTimeMillis() < readDeadline) {
+                watcher.setPaused(false);
+                collected += watcher.drainBufferedBatch(100);
+                if (collected.contains("recreated-first-line")) {
+                    break;
+                }
+                Thread.sleep(50);
+            }
+            org.junit.Assert.assertTrue(
+                    "Recreated log file with same name must be read from the beginning: " + collected,
+                    collected.contains("recreated-first-line")
+            );
+        } finally {
+            watcher.dispose();
+        }
+    }
+
     private static com.intellij.execution.ui.ConsoleView createRecordingConsole(java.util.List<String> sink) {
         return (com.intellij.execution.ui.ConsoleView) java.lang.reflect.Proxy.newProxyInstance(
                 LogWatcherServiceTest.class.getClassLoader(),

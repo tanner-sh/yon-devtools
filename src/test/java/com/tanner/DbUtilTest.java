@@ -79,6 +79,29 @@ public class DbUtilTest {
     }
 
     @Test
+    public void formatsMultiBitByteArrayProperlyAndRejectsUnsupportedBitTypes() {
+        // MySQL / OceanBase multi-bit byte[] emits bit literal b'...' instead of "[B@..."
+        assertEquals("b'101'", DbUtil.getColumnValue(Types.BIT, new byte[]{5}, true));
+        assertEquals("b'0'", DbUtil.getColumnValue(Types.BIT, new byte[]{0}, true));
+        assertEquals("b'100000101'", DbUtil.getColumnValue(Types.BIT, new byte[]{1, 5}, true));
+        assertEquals("b'0'", DbUtil.getColumnValue(Types.BIT, new byte[0], true));
+
+        // Standard / Oracle dialect emits unsigned integer literal
+        assertEquals("5", DbUtil.getColumnValue(Types.BIT, new byte[]{5}, false));
+        assertEquals("0", DbUtil.getColumnValue(Types.BIT, new byte[]{0}, false));
+        assertEquals("1", DbUtil.getColumnValue(Types.BIT, true, true));
+        assertEquals("0", DbUtil.getColumnValue(Types.BIT, false, true));
+
+        // Unsupported return object type aborts script generation cleanly
+        try {
+            DbUtil.getColumnValue(Types.BIT, new Object(), true);
+            fail("Expected IllegalArgumentException for unsupported BIT object type");
+        } catch (IllegalArgumentException expected) {
+            assertTrue(expected.getMessage().contains("不支持的 BIT/BOOLEAN 字段类型"));
+        }
+    }
+
+    @Test
     public void readsLobContentsInsteadOfJdbcObjectNames() throws Exception {
         assertEquals("'大字段''内容'", DbUtil.getColumnValue(Types.CLOB,
                 new SerialClob("大字段'内容".toCharArray())));

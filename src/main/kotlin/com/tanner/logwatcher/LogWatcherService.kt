@@ -125,24 +125,37 @@ class LogWatcherService : Disposable {
         if (!isCurrentWatch(version) || !Files.isDirectory(rootDirectory)) {
             return
         }
+        val seenPaths = HashSet<Path>()
+        var scanSucceeded = false
         try {
             Files.walk(rootDirectory).use { stream ->
                 stream.filter { Files.isRegularFile(it) }
                     .filter { it.fileName.toString().endsWith(".log") }
                     .filter { targetFilter.test(it.toFile()) }
-                    .forEach { registerLogFileIfAbsent(rootDirectory, it, startAtEnd, version) }
+                    .forEach { file ->
+                        val norm = file.toAbsolutePath().normalize()
+                        seenPaths.add(norm)
+                        registerLogFileIfAbsent(rootDirectory, norm, startAtEnd, version)
+                    }
             }
+            scanSucceeded = true
         } catch (e: Exception) {
             if (isCurrentWatch(version)) {
                 appendLog("Failed to scan log directory: " + e.message)
             }
         }
 
-        for (state in watchedFiles.values) {
+        for (state in watchedFiles.values.toList()) {
             if (!isCurrentWatch(version)) {
                 return
             }
             pollLogFile(state, targetCharset, version)
+            if (scanSucceeded &&
+                state.filePath !in seenPaths &&
+                state.consecutiveMissingPolls >= MISSING_POLLS_BEFORE_EVICT
+            ) {
+                watchedFiles.remove(state.filePath, state)
+            }
         }
     }
 
@@ -201,6 +214,7 @@ class LogWatcherService : Disposable {
             }
             state.fileIdentity = currentIdentity
             state.missingSinceLastPoll = false
+            state.consecutiveMissingPolls = 0
 
             FileChannel.open(state.filePath, StandardOpenOption.READ).use { channel ->
                 val size = channel.size()
@@ -248,6 +262,7 @@ class LogWatcherService : Disposable {
             state.discardingOversizedLine = false
             state.fileIdentity = null
             state.missingSinceLastPoll = true
+            state.consecutiveMissingPolls++
         } catch (e: IOException) {
             if (isCurrentWatch(version)) {
                 appendLog("[" + state.displayName + "] " + e.message)
@@ -464,11 +479,13 @@ class LogWatcherService : Disposable {
         var fileIdentity: Any? = null
     ) {
         var missingSinceLastPoll: Boolean = false
+        var consecutiveMissingPolls: Int = 0
         var discardingOversizedLine: Boolean = false
         val pendingLineBytes = ByteArrayOutputStream(256)
     }
 
     companion object {
+        const val MISSING_POLLS_BEFORE_EVICT = 2
         const val MAX_PENDING_LINES = 5000
         const val MAX_SINGLE_LINE_BYTES = 256 * 1024
         const val MAX_PENDING_CHARS = 8 * 1024 * 1024

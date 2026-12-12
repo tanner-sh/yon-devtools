@@ -327,34 +327,29 @@ class MyChooseByNameItemProvider : ChooseByNameItemProvider {
             extendXmlFiles: List<File>,
             projectXmlFiles: List<File>
         ): DirectoryStamp {
-            var count = 0
-            var maxLastModified = 0L
-            var totalBytes = 0L
-            var pathHash = 1L
+            val totalExpected = jarFiles.size + extendXmlFiles.size + projectXmlFiles.size
+            val entries = ArrayList<FileEntryStamp>(totalExpected)
             fun accumulate(files: List<File>) {
                 for (f in files) {
-                    count++
-                    val lm = f.lastModified()
-                    if (lm > maxLastModified) {
-                        maxLastModified = lm
-                    }
-                    totalBytes += f.length()
-                    pathHash = 31L * pathHash + f.path.hashCode()
+                    entries.add(FileEntryStamp(f.path, f.lastModified(), f.length()))
                 }
             }
             accumulate(jarFiles)
             accumulate(extendXmlFiles)
             accumulate(projectXmlFiles)
-            return DirectoryStamp(scopeKey, count, maxLastModified, totalBytes, pathHash)
+            return DirectoryStamp(scopeKey, entries)
         }
     }
 
+    private data class FileEntryStamp(
+        val path: String,
+        val lastModified: Long,
+        val length: Long
+    )
+
     private data class DirectoryStamp(
         val rootPath: String,
-        val fileCount: Int,
-        val maxLastModified: Long,
-        val totalBytes: Long,
-        val pathHash: Long
+        val fileStamps: List<FileEntryStamp>
     )
 
     private data class ActionIndexCache(val stamp: DirectoryStamp, val items: List<NccActionItem>)

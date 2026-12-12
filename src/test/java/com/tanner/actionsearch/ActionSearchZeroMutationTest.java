@@ -87,6 +87,37 @@ public class ActionSearchZeroMutationTest {
         assertEquals("nccloud.web.LocalOnlyAction", byName.get("demo.localOnly").getClazz());
     }
 
+    @Test
+    public void invalidatesActionCacheWhenOlderXmlFileChangesWithSameLengthAndLowerMtimeThanSibling() throws Exception {
+        Path home = tempFolder.newFolder("cache-home").toPath();
+        Path src = tempFolder.newFolder("cache-src").toPath();
+        String xml = "<actions><action><name>a</name><clazz>demo.A</clazz></action></actions>";
+        Path a = src.resolve("src/client/yyconfig/modules/m/action/a.xml");
+        Path b = src.resolve("src/client/yyconfig/modules/m/action/b.xml");
+        Files.createDirectories(a.getParent());
+        Files.writeString(a, xml, StandardCharsets.UTF_8);
+        Files.writeString(b, "<actions/>", StandardCharsets.UTF_8);
+        Files.setLastModifiedTime(a, java.nio.file.attribute.FileTime.fromMillis(100_000));
+        Files.setLastModifiedTime(b, java.nio.file.attribute.FileTime.fromMillis(300_000));
+
+        assertEquals(
+                "demo.A",
+                MyChooseByNameItemProvider.loadAllNccActionItemsFromHome(home.toString(), "nccloud", src.toString(), null)
+                        .get(0).getClazz()
+        );
+
+        // Update a.xml with same length ("demo.A" -> "demo.B") and mtime 200_000 (< b.xml's 300_000)
+        Files.writeString(a, xml.replace("demo.A", "demo.B"), StandardCharsets.UTF_8);
+        Files.setLastModifiedTime(a, java.nio.file.attribute.FileTime.fromMillis(200_000));
+
+        assertEquals(
+                "Per-file modification stamp must invalidate cache even when max mtime and total bytes stay unchanged",
+                "demo.B",
+                MyChooseByNameItemProvider.loadAllNccActionItemsFromHome(home.toString(), "nccloud", src.toString(), null)
+                        .get(0).getClazz()
+        );
+    }
+
     private static void writeJarWithXml(Path jarPath, String entryName, String xmlContent) throws IOException {
         Files.createDirectories(jarPath.getParent());
         try (OutputStream fos = Files.newOutputStream(jarPath);
