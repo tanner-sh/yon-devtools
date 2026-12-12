@@ -85,11 +85,11 @@ public class ScriptExportToolTest {
             );
         }
 
-        java.util.List<String> deleteThenInsertSqls = ScriptExportTool.buildDeleteSqlsForConfig(
-                items, "NODE_A", false, false);
+        java.util.List<String> deleteWithReinsertSqls = ScriptExportTool.buildDeleteSqlsForConfig(
+                items, "NODE_A", false, true, java.util.Set.of("BT_REINSERT"), java.util.Set.of("QT_REINSERT"));
         java.util.List<String> deleteOnlySqls = ScriptExportTool.buildDeleteSqlsForConfig(
                 items, "NODE_A", false, true);
-        assertEquals(items.size(), deleteThenInsertSqls.size());
+        assertEquals(items.size(), deleteWithReinsertSqls.size());
         assertEquals(items.size(), deleteOnlySqls.size());
 
         int idxBillTemplet = tableOrder.indexOf("pub_billtemplet");
@@ -102,9 +102,15 @@ public class ScriptExportToolTest {
                 "DELETE-only pub_query_templet must guard templates still referenced by other nodes",
                 deleteOnlySqls.get(idxQueryTemplet).contains("funnode <> 'NODE_A'")
         );
-        org.junit.Assert.assertFalse(
-                "DELETE+INSERT pub_billtemplet delete step must cleanly replace exported templates without PK conflict",
-                deleteThenInsertSqls.get(idxBillTemplet).contains("funnode <> 'NODE_A'")
+        assertTrue(
+                "DELETE+INSERT with reinsert set must STILL guard un-exported shared templates while allowing re-inserted PK",
+                deleteWithReinsertSqls.get(idxBillTemplet).contains("funnode <> 'NODE_A'")
+                        && deleteWithReinsertSqls.get(idxBillTemplet).contains("or pk_billtemplet in ('BT_REINSERT')")
+        );
+        assertTrue(
+                "DELETE+INSERT query template with reinsert set must guard un-exported shared templates while allowing re-inserted PK",
+                deleteWithReinsertSqls.get(idxQueryTemplet).contains("funnode <> 'NODE_A'")
+                        && deleteWithReinsertSqls.get(idxQueryTemplet).contains("or id in ('QT_REINSERT')")
         );
     }
 }

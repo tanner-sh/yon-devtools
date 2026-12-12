@@ -8,6 +8,7 @@ import com.intellij.openapi.project.Project
 import com.intellij.openapi.roots.OrderRootType
 import com.intellij.openapi.roots.libraries.Library
 import com.intellij.openapi.roots.libraries.LibraryTablesRegistrar
+import com.intellij.openapi.util.Computable
 import com.intellij.openapi.util.io.FileUtil
 import com.intellij.openapi.util.text.StringUtil
 import com.intellij.openapi.vfs.VirtualFileManager
@@ -45,6 +46,83 @@ object LibrariesUtil {
         val activeTarget: Path,
         val backupPath: Path
     )
+
+    data class LibraryRootsSnapshot(
+        val libraryRoots: Map<String, Pair<List<String>, List<String>>>,
+        val existingNames: Set<String>
+    )
+
+    /**
+     * Captures the current project-level UAP library roots so a failed or cancelled Home switch
+     * can restore every NC library back to the previously active Home.
+     */
+    @JvmStatic
+    fun snapshotProjectLibraries(project: Project?): LibraryRootsSnapshot? {
+        if (project == null || project.isDisposed) return null
+        val ncNames = ClassPathConstantUtil.getNCLibrary()
+        return ApplicationManager.getApplication().runReadAction(Computable {
+            if (project.isDisposed) return@Computable null
+            val table = LibraryTablesRegistrar.getInstance().getLibraryTable(project)
+            val roots = LinkedHashMap<String, Pair<List<String>, List<String>>>(ncNames.size)
+            val existing = LinkedHashSet<String>()
+            for (name in ncNames) {
+                val lib = table.getLibraryByName(name)
+                if (lib != null) {
+                    existing.add(name)
+                    roots[name] = lib.getUrls(OrderRootType.CLASSES).toList() to
+                        lib.getUrls(OrderRootType.SOURCES).toList()
+                }
+            }
+            LibraryRootsSnapshot(libraryRoots = roots, existingNames = existing)
+        })
+    }
+
+    /**
+     * Restores project-level UAP library roots captured by [snapshotProjectLibraries].
+     */
+    @JvmStatic
+    fun restoreProjectLibraries(project: Project?, snapshot: LibraryRootsSnapshot?) {
+        if (project == null || project.isDisposed || snapshot == null) return
+        val ncNames = ClassPathConstantUtil.getNCLibrary()
+        val restoreTask = Runnable {
+            if (project.isDisposed) return@Runnable
+            val tableModel = LibraryTablesRegistrar.getInstance().getLibraryTable(project).modifiableModel
+            val librariesToUpdate = LinkedHashMap<String, Library>()
+            for (name in ncNames) {
+                val existing = tableModel.getLibraryByName(name)
+                if (name in snapshot.existingNames) {
+                    val lib = existing ?: tableModel.createLibrary(name)
+                    librariesToUpdate[name] = lib
+                } else if (existing != null) {
+                    tableModel.removeLibrary(existing)
+                }
+            }
+            for ((name, lib) in librariesToUpdate) {
+                val (classUrls, sourceUrls) = snapshot.libraryRoots[name] ?: (emptyList<String>() to emptyList())
+                val libModel = lib.modifiableModel
+                for (url in libModel.getUrls(OrderRootType.CLASSES)) {
+                    libModel.removeRoot(url, OrderRootType.CLASSES)
+                }
+                for (url in libModel.getUrls(OrderRootType.SOURCES)) {
+                    libModel.removeRoot(url, OrderRootType.SOURCES)
+                }
+                for (url in classUrls) {
+                    libModel.addRoot(url, OrderRootType.CLASSES)
+                }
+                for (url in sourceUrls) {
+                    libModel.addRoot(url, OrderRootType.SOURCES)
+                }
+                WriteCommandAction.runWriteCommandAction(project, Runnable { libModel.commit() })
+            }
+            WriteCommandAction.runWriteCommandAction(project, Runnable { tableModel.commit() })
+            runCatching { ProjectManager.getInstance().setAllModuleLibrary(project) }
+        }
+        if (ApplicationManager.getApplication().isDispatchThread) {
+            restoreTask.run()
+        } else {
+            ApplicationManager.getApplication().invokeAndWait(restoreTask)
+        }
+    }
 
     @JvmStatic
     @Throws(BusinessException::class)
@@ -280,6 +358,7 @@ object LibrariesUtil {
      */
     @JvmStatic
     @JvmOverloads
+    @Throws(BusinessException::class)
     fun migrateHotwebsSafely(
         homeDir: Path,
         externalDir: Path,
@@ -293,45 +372,64 @@ object LibrariesUtil {
         val externalClassesDir = normExternal.resolve("classes")
         val externalConflictBackupRoot = normExternal.resolve(CONFLICT_BACKUP_DIR_NAME)
         val conflicts = ArrayList<ConflictRecord>()
+        val failures = ArrayList<String>()
 
         for (server in webServers) {
             ProgressManager.checkCanceled()
-            val hotwebLibDir = hotwebsRoot.resolve(server).resolve("WEB-INF").resolve("lib")
-            if (!Files.isDirectory(hotwebLibDir) || !Files.isDirectory(externalLibDir)) {
-                continue
-            }
-            val files = hotwebLibDir.toFile().listFiles() ?: continue
-            val isNCCloudFlag = server == "nccloud" || server == "fbip"
-            val jarBuffer = StringBuilder()
-            for (file in files.sortedBy { it.name }) {
-                ProgressManager.checkCanceled()
-                if (!file.isFile) continue
-                try {
-                    if (file.name.endsWith("jar") && !file.name.contains("_src")) {
-                        jarBuffer.append(",").append(file.name)
-                        if (isNCCloudFlag) {
-                            conflicts.addAll(
-                                extractConfigResourcesSafely(
-                                    homeDir = normHome,
-                                    server = server,
-                                    jarFile = file,
-                                    conflictBackupRoot = externalConflictBackupRoot
-                                )
-                            )
+            val webInfDir = hotwebsRoot.resolve(server).resolve("WEB-INF")
+            val hotwebLibDir = webInfDir.resolve("lib")
+            val fromClasses = webInfDir.resolve("classes")
+
+            // 1. 独立处理 WEB-INF/lib（不再因缺少 lib 目录而跳过同级 WEB-INF/classes！）
+            if (Files.isDirectory(hotwebLibDir, LinkOption.NOFOLLOW_LINKS)) {
+                val files = hotwebLibDir.toFile().listFiles()
+                val regularLibFiles = files?.filter { it.isFile }?.sortedBy { it.name }.orEmpty()
+                if (regularLibFiles.isNotEmpty()) {
+                    if (Files.exists(externalLibDir, LinkOption.NOFOLLOW_LINKS) &&
+                        !Files.isDirectory(externalLibDir, LinkOption.NOFOLLOW_LINKS)
+                    ) {
+                        val msg = "external/lib 目标路径不是目录: $externalLibDir"
+                        LOG.warn("转移 hotwebs/$server/WEB-INF/lib 失败: $msg")
+                        failures.add("hotwebs/$server/WEB-INF/lib -> $externalLibDir: $msg")
+                    } else if (Files.isDirectory(externalLibDir, LinkOption.NOFOLLOW_LINKS)) {
+                        val isNCCloudFlag = server == "nccloud" || server == "fbip"
+                        val jarBuffer = StringBuilder()
+                        for (file in regularLibFiles) {
+                            ProgressManager.checkCanceled()
+                            try {
+                                if (file.name.endsWith("jar") && !file.name.contains("_src")) {
+                                    jarBuffer.append(",").append(file.name)
+                                    if (isNCCloudFlag) {
+                                        conflicts.addAll(
+                                            extractConfigResourcesSafely(
+                                                homeDir = normHome,
+                                                server = server,
+                                                jarFile = file,
+                                                conflictBackupRoot = externalConflictBackupRoot
+                                            )
+                                        )
+                                    }
+                                }
+                                moveHotwebArtifactSafelyWithRecord(
+                                    sourceFile = file.toPath(),
+                                    externalLibDir = externalLibDir,
+                                    serverName = server
+                                )?.let { conflicts.add(it) }
+                            } catch (e: IOException) {
+                                val detail = "hotwebs/$server/WEB-INF/lib/${file.name} -> $externalLibDir: ${e.message}"
+                                LOG.warn("转移 $detail", e)
+                                failures.add(detail)
+                            }
+                        }
+                        val rawJars = jarBuffer.toString()
+                        if (rawJars.startsWith(",")) {
+                            onJarList?.invoke(server, rawJars.substring(1))
                         }
                     }
-                    moveHotwebArtifactSafelyWithRecord(
-                        sourceFile = file.toPath(),
-                        externalLibDir = externalLibDir,
-                        serverName = server
-                    )?.let { conflicts.add(it) }
-                } catch (e: IOException) {
-                    LOG.warn("转移 hotwebs/$server/WEB-INF/lib 文件失败 (${file.path}): ${e.message}", e)
                 }
             }
 
-            // 迁移松散 classes 到 external/classes（保留相对路径冲突备份，逐项校验后再删源）
-            val fromClasses = hotwebsRoot.resolve(server).resolve("WEB-INF").resolve("classes")
+            // 2. 独立处理 WEB-INF/classes（即使缺少 WEB-INF/lib 也正常迁移，且路径阻塞/复制失败向上报告！）
             if (Files.isDirectory(fromClasses, LinkOption.NOFOLLOW_LINKS)) {
                 try {
                     conflicts.addAll(
@@ -343,18 +441,21 @@ object LibrariesUtil {
                         )
                     )
                 } catch (e: IOException) {
-                    LOG.warn("转移 hotwebs/$server/WEB-INF/classes 失败: ${e.message}", e)
+                    val detail = "hotwebs/$server/WEB-INF/classes -> $externalClassesDir: ${e.message}"
+                    LOG.warn("转移 $detail", e)
+                    failures.add(detail)
                 }
-            }
-
-            val rawJars = jarBuffer.toString()
-            if (rawJars.startsWith(",")) {
-                onJarList?.invoke(server, rawJars.substring(1))
             }
         }
 
         if (conflicts.isNotEmpty()) {
             appendConflictManifest(externalConflictBackupRoot, conflicts)
+        }
+        if (failures.isNotEmpty()) {
+            throw BusinessException(
+                "UAP hotwebs 迁移未完成，已中止类路径同步（共 ${failures.size} 项失败）：\n" +
+                    failures.joinToString("\n")
+            )
         }
         return conflicts
     }
@@ -381,6 +482,11 @@ object LibrariesUtil {
         val normTarget = externalClassesDir.toAbsolutePath().normalize()
         if (!Files.isDirectory(normSource, LinkOption.NOFOLLOW_LINKS)) {
             return emptyList()
+        }
+        if (Files.exists(normTarget, LinkOption.NOFOLLOW_LINKS) &&
+            !Files.isDirectory(normTarget, LinkOption.NOFOLLOW_LINKS)
+        ) {
+            throw IOException("目标 classes 路径不是目录（已被文件占用）: $normTarget")
         }
         Files.createDirectories(normTarget)
         val backupRoot = (conflictBackupRoot
@@ -413,6 +519,27 @@ object LibrariesUtil {
                 return FileVisitResult.CONTINUE
             }
         })
+
+        // Pre-validate every destination ancestor and target type BEFORE mutating files
+        for (srcFile in sourceFiles) {
+            val rel = normSource.relativize(srcFile)
+            val targetFile = normTarget.resolve(rel).normalize()
+            if (!targetFile.startsWith(normTarget)) {
+                throw IOException("非法的 classes 相对路径: $rel")
+            }
+            var ancestor = targetFile.parent
+            while (ancestor != null && ancestor != normTarget) {
+                if (Files.exists(ancestor, LinkOption.NOFOLLOW_LINKS) &&
+                    !Files.isDirectory(ancestor, LinkOption.NOFOLLOW_LINKS)
+                ) {
+                    throw IOException("目标父路径已被非目录文件占用，无法迁入 $rel: $ancestor")
+                }
+                ancestor = ancestor.parent
+            }
+            if (Files.isDirectory(targetFile, LinkOption.NOFOLLOW_LINKS)) {
+                throw IOException("目标文件路径已被目录占用，无法迁入 $rel: $targetFile")
+            }
+        }
 
         val conflicts = ArrayList<ConflictRecord>()
         val batchTs = System.currentTimeMillis()

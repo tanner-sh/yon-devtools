@@ -114,8 +114,13 @@ public class LibrariesUtilTest {
             jos.write("<new-extend/>".getBytes(java.nio.charset.StandardCharsets.UTF_8));
             jos.closeEntry();
         }
-        // Keep fbip/WEB-INF/lib present so migrateHotwebsSafely processes fbip too
-        java.nio.file.Files.writeString(fbipLib.resolve("marker.jar"), "marker", java.nio.charset.StandardCharsets.UTF_8);
+        // Valid empty JAR in fbip/WEB-INF/lib so fbip lib + classes migration runs cleanly
+        try (java.util.jar.JarOutputStream jos = new java.util.jar.JarOutputStream(
+                java.nio.file.Files.newOutputStream(fbipLib.resolve("marker.jar")))) {
+            jos.putNextEntry(new java.util.jar.JarEntry("META-INF/MANIFEST.MF"));
+            jos.write("Manifest-Version: 1.0\n".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            jos.closeEntry();
+        }
 
         java.util.List<LibrariesUtil.ConflictRecord> conflicts = LibrariesUtil.migrateHotwebsSafely(
                 home,
@@ -151,5 +156,41 @@ public class LibrariesUtilTest {
         String manifestText = java.nio.file.Files.readString(manifestLog, java.nio.charset.StandardCharsets.UTF_8);
         assertTrue(manifestText.contains("sample/Demo.class"));
         assertTrue(manifestText.contains("yyconfig/modules/demo/action.xml"));
+    }
+
+    @Test
+    public void migratesClassesWithoutWebInfLibAndThrowsBusinessExceptionWhenTargetPathIsBlocked() throws Exception {
+        // R7a: WEB-INF/classes present while WEB-INF/lib is missing -> classes MUST still be migrated
+        Path homeNoLib = temporaryFolder.newFolder("uap-home-no-lib").toPath();
+        Path externalNoLib = java.nio.file.Files.createDirectories(homeNoLib.resolve("external"));
+        Path srcClass = homeNoLib.resolve("hotwebs/nccloud/WEB-INF/classes/demo/OnlyClass.class");
+        java.nio.file.Files.createDirectories(srcClass.getParent());
+        java.nio.file.Files.writeString(srcClass, "only-class-bytes", java.nio.charset.StandardCharsets.UTF_8);
+
+        LibrariesUtil.migrateHotwebsSafely(homeNoLib, externalNoLib, java.util.List.of("nccloud"));
+        assertEquals(
+                "only-class-bytes",
+                java.nio.file.Files.readString(externalNoLib.resolve("classes/demo/OnlyClass.class"), java.nio.charset.StandardCharsets.UTF_8)
+        );
+        org.junit.Assert.assertFalse(java.nio.file.Files.exists(srcClass));
+
+        // R7b: Target parent path blocked by a regular file -> MUST throw BusinessException (never report success!)
+        Path homeBlocked = temporaryFolder.newFolder("uap-home-blocked").toPath();
+        Path externalBlocked = java.nio.file.Files.createDirectories(homeBlocked.resolve("external"));
+        Path extClasses = java.nio.file.Files.createDirectories(externalBlocked.resolve("classes"));
+        java.nio.file.Files.writeString(extClasses.resolve("demo"), "regular-file-blocker", java.nio.charset.StandardCharsets.UTF_8);
+
+        Path blockedSrc = homeBlocked.resolve("hotwebs/fbip/WEB-INF/classes/demo/Action.class");
+        java.nio.file.Files.createDirectories(blockedSrc.getParent());
+        java.nio.file.Files.writeString(blockedSrc, "action-bytes", java.nio.charset.StandardCharsets.UTF_8);
+
+        try {
+            LibrariesUtil.migrateHotwebsSafely(homeBlocked, externalBlocked, java.util.List.of("fbip"));
+            fail("Expected BusinessException when external/classes/demo is blocked by a regular file");
+        } catch (com.tanner.base.BusinessException expected) {
+            assertTrue(expected.getMessage().contains("迁移未完成"));
+            assertTrue(expected.getMessage().contains("demo"));
+        }
+        assertTrue("Source class must remain intact when migration fails", java.nio.file.Files.isRegularFile(blockedSrc));
     }
 }

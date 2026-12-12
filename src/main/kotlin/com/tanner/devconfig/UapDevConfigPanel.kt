@@ -125,6 +125,8 @@ class UapDevConfigPanel(
     private var modulesDirty = false
     private var savedMustSnapshot: Map<String, Boolean>? = null
     private var savedStartSnapshot: Map<String, Boolean>? = null
+    private var savedLibrarySnapshot: LibrariesUtil.LibraryRootsSnapshot? = null
+    private var manualSyncedUnsavedHome: String? = null
 
     private val homeReloadTimer = Timer(400) {
         dataSourceComponent.reloadAsync()
@@ -182,8 +184,12 @@ class UapDevConfigPanel(
         setLibBtn.addActionListener {
             try {
                 val homePath = homeBrowseField.text.trim()
+                if (savedLibrarySnapshot == null) {
+                    savedLibrarySnapshot = LibrariesUtil.snapshotProjectLibraries(project)
+                }
                 LibrariesUtil.setLibrariesWithProgress(project, homePath)
                 isLibSynced = true
+                manualSyncedUnsavedHome = if (isHomePathChanged()) homePath else null
                 if (setLibBtn.isShowing) {
                     UapNotifications.showInlineBalloon(setLibBtn, "项目 UAP 类路径已同步完成", MessageType.INFO)
                 } else {
@@ -395,6 +401,7 @@ class UapDevConfigPanel(
         isHomePathChanged() || modulesDirty || (!dataSourceComponent.isDataSourceLoading && dataSourceDirty)
 
     fun reset() {
+        restoreUnsavedManualLibrarySyncIfNeeded()
         invalidateModules()
         suppressModifyTracking = true
         try {
@@ -404,12 +411,26 @@ class UapDevConfigPanel(
             selTablePanel.clearRows()
             dataSourceDirty = false
             modulesDirty = false
+            isLibSynced = false
+            manualSyncedUnsavedHome = null
+            savedLibrarySnapshot = LibrariesUtil.snapshotProjectLibraries(project)
         } finally {
             suppressModifyTracking = false
         }
         dataSourceComponent.reloadAsync()
         if (tabbedPane.selectedIndex == 1) {
             loadModulesAsync(force = true)
+        }
+    }
+
+    private fun restoreUnsavedManualLibrarySyncIfNeeded() {
+        val unsavedHome = manualSyncedUnsavedHome
+        val snapshot = savedLibrarySnapshot
+        val currentSavedHome = UapProjectEnvironment.getInstance(project)?.uapHomePath.orEmpty().trim()
+        if (unsavedHome != null && unsavedHome != currentSavedHome && snapshot != null) {
+            LibrariesUtil.restoreProjectLibraries(project, snapshot)
+            manualSyncedUnsavedHome = null
+            isLibSynced = false
         }
     }
 
@@ -442,6 +463,11 @@ class UapDevConfigPanel(
         val environment = UapProjectEnvironment.getInstance(project)
         val prevHome = environment?.uapHomePath
         val prevVersion = environment?.uapVersion
+        val rollbackLibSnapshot = if (homeChanged) {
+            savedLibrarySnapshot ?: LibrariesUtil.snapshotProjectLibraries(project)
+        } else {
+            null
+        }
         if (environment != null) {
             environment.uapHomePath = homePath
             environment.uapVersion = UapUtil.getUapVersion(homePath).orEmpty()
@@ -453,7 +479,16 @@ class UapDevConfigPanel(
                 environment.uapHomePath = prevHome.orEmpty()
                 environment.uapVersion = prevVersion.orEmpty()
             }
+            if (homeChanged && rollbackLibSnapshot != null) {
+                LibrariesUtil.restoreProjectLibraries(project, rollbackLibSnapshot)
+                isLibSynced = false
+                manualSyncedUnsavedHome = null
+            }
             throw t
+        }
+        if (homeChanged) {
+            manualSyncedUnsavedHome = null
+            savedLibrarySnapshot = LibrariesUtil.snapshotProjectLibraries(project)
         }
         dataSourceDirty = false
         return SaveOutcome.SAVED
@@ -522,6 +557,11 @@ class UapDevConfigPanel(
         val environment = UapProjectEnvironment.getInstance(project)
         val prevHome = environment?.uapHomePath
         val prevVersion = environment?.uapVersion
+        val rollbackLibSnapshot = if (homeChanged) {
+            savedLibrarySnapshot ?: LibrariesUtil.snapshotProjectLibraries(project)
+        } else {
+            null
+        }
         if (environment != null) {
             environment.uapHomePath = homePath
             environment.uapVersion = UapUtil.getUapVersion(homePath).orEmpty()
@@ -534,7 +574,16 @@ class UapDevConfigPanel(
                 environment.uapHomePath = prevHome.orEmpty()
                 environment.uapVersion = prevVersion.orEmpty()
             }
+            if (homeChanged && rollbackLibSnapshot != null) {
+                LibrariesUtil.restoreProjectLibraries(project, rollbackLibSnapshot)
+                isLibSynced = false
+                manualSyncedUnsavedHome = null
+            }
             throw t
+        }
+        if (homeChanged) {
+            manualSyncedUnsavedHome = null
+            savedLibrarySnapshot = LibrariesUtil.snapshotProjectLibraries(project)
         }
 
         if (isModulesInitialized) {
@@ -570,6 +619,7 @@ class UapDevConfigPanel(
 
     override fun dispose() {
         if (disposed.compareAndSet(false, true)) {
+            restoreUnsavedManualLibrarySyncIfNeeded()
             homeReloadTimer.stop()
             moduleLoadVersion.incrementAndGet()
             dataSourceComponent.dispose()

@@ -124,10 +124,11 @@ public class DevConfigDialogTest extends BasePlatformTestCase {
                 assertEquals("Failed Home switch must roll back to homeA", homeA.toString(), environment.getUapHomePath());
                 assertEquals(homeA.toString(), appConf.getWorkingDirectory());
 
-                // 2. With valid ierp/bin/prop.xml in homeB, saveAll updates managed Run Configuration even when isLibSynced=true
+                // 2. With valid ierp/bin/prop.xml in homeB, re-sync manually and saveAll updates managed Run Configuration
                 java.nio.file.Path propXml = homeB.resolve("ierp/bin/prop.xml");
                 java.nio.file.Files.createDirectories(propXml.getParent());
                 java.nio.file.Files.writeString(propXml, "<root/>", java.nio.charset.StandardCharsets.UTF_8);
+                panel.setLibSynced(true);
                 panel.saveAll();
 
                 assertEquals(homeB.toString(), environment.getUapHomePath());
@@ -140,6 +141,67 @@ public class DevConfigDialogTest extends BasePlatformTestCase {
                         "Managed UAP run configuration nc.server.location must update to homeB: " + appConf.getVMParameters(),
                         appConf.getVMParameters() != null && appConf.getVMParameters().contains(homeB.toString())
                 );
+            } finally {
+                panel.dispose();
+            }
+        } finally {
+            runManager.removeConfiguration(runnerSettings);
+            environment.setUapHomePath(previousHome);
+            com.intellij.openapi.util.io.FileUtil.delete(homeA.toFile());
+            com.intellij.openapi.util.io.FileUtil.delete(homeB.toFile());
+        }
+    }
+
+    public void testRollbackRestoresActualProjectLibrariesAfterManualSyncToInvalidHomeB() throws Exception {
+        UapProjectEnvironment environment = UapProjectEnvironment.getInstance(getProject());
+        String previousHome = environment.getUapHomePath();
+        java.nio.file.Path homeA = java.nio.file.Files.createTempDirectory("uap-lib-rollback-A");
+        java.nio.file.Path homeB = java.nio.file.Files.createTempDirectory("uap-lib-rollback-B");
+        com.intellij.execution.RunManager runManager = com.intellij.execution.RunManager.getInstance(getProject());
+        com.intellij.execution.RunnerAndConfigurationSettings runnerSettings = runManager.createConfiguration(
+                "UAP-Lib-Rollback-Test",
+                com.intellij.execution.application.ApplicationConfigurationType.class
+        );
+        try {
+            java.nio.file.Files.createDirectories(homeA.resolve("external/classes"));
+            java.nio.file.Files.createDirectories(homeA.resolve("ierp/bin"));
+            java.nio.file.Files.writeString(homeA.resolve("ierp/bin/prop.xml"), "<root/>", java.nio.charset.StandardCharsets.UTF_8);
+
+            // Home B has external/classes so setLibraries succeeds, but lacks ierp/bin/prop.xml so saveAll fails!
+            java.nio.file.Files.createDirectories(homeB.resolve("external/classes"));
+
+            environment.setUapHomePath(homeA.toString());
+            com.tanner.library.action.LibrariesUtil.setLibraries(getProject(), homeA.toString());
+
+            com.intellij.execution.application.ApplicationConfiguration appConf =
+                    (com.intellij.execution.application.ApplicationConfiguration) runnerSettings.getConfiguration();
+            appConf.setMainClassName("ufmiddle.start.tomcat.StartDirectServer");
+            appConf.setModule(getModule());
+            appConf.setWorkingDirectory(homeA.toString());
+            runManager.addConfiguration(runnerSettings);
+
+            UapDevConfigPanel panel = new UapDevConfigPanel(getProject(), true);
+            try {
+                panel.getHomeBrowseField().setText(homeB.toString());
+                // Trigger real manual library sync button for Home B
+                panel.getSetLibBtn().doClick();
+                assertTrue(panel.isLibSynced());
+
+                // Save fails because Home B lacks ierp/bin/prop.xml
+                org.junit.Assert.assertThrows(BusinessException.class, panel::saveAll);
+
+                // Home, Run Configuration, AND actual Project Libraries MUST all be rolled back to Home A!
+                assertEquals(homeA.toString(), environment.getUapHomePath());
+                assertEquals(homeA.toString(), appConf.getWorkingDirectory());
+
+                com.intellij.openapi.roots.libraries.Library prodLib =
+                        com.intellij.openapi.roots.libraries.LibraryTablesRegistrar.getInstance()
+                                .getLibraryTable(getProject())
+                                .getLibraryByName(com.tanner.base.ClassPathConstantUtil.PATH_NAME_PRODUCT);
+                assertNotNull(prodLib);
+                String joinedUrls = String.join(";", prodLib.getUrls(com.intellij.openapi.roots.OrderRootType.CLASSES));
+                assertTrue("Product library must point back to Home A: " + joinedUrls, joinedUrls.contains(homeA.toString()));
+                assertFalse("Product library must NOT keep Home B after failed save rollback: " + joinedUrls, joinedUrls.contains(homeB.toString()));
             } finally {
                 panel.dispose();
             }

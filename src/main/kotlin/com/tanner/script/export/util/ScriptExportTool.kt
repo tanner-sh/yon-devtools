@@ -74,7 +74,17 @@ class ScriptExportTool() {
         val exportSqls = ArrayList<String>()
         when (exportMode) {
             EXPORTMODE_DELETE_THEN_INSERT -> {
-                exportSqls.addAll(buildDeleteSqls(configList, parma, protectSharedTemplates = false))
+                val reinsertBillIds = queryExportedTemplateIds(configList, "pub_billtemplet", "pk_billtemplet", parma)
+                val reinsertQueryIds = queryExportedTemplateIds(configList, "pub_query_templet", "id", parma)
+                exportSqls.addAll(
+                    buildDeleteSqls(
+                        configList = configList,
+                        parma = parma,
+                        protectSharedTemplates = true,
+                        reinsertBillTemplateIds = reinsertBillIds,
+                        reinsertQueryTemplateIds = reinsertQueryIds
+                    )
+                )
                 exportSqls.addAll(buildInsertSqls(configList, parma))
             }
 
@@ -85,20 +95,51 @@ class ScriptExportTool() {
         return exportSqls
     }
 
+    private fun queryExportedTemplateIds(
+        configList: List<Map<String, String>>,
+        tableName: String,
+        idColumn: String,
+        parma: String
+    ): Set<String> {
+        val conn = connection ?: return emptySet()
+        val entry = configList.firstOrNull { it["tableName"].equals(tableName, ignoreCase = true) } ?: return emptySet()
+        val querySql = entry["sql"] ?: return emptySet()
+        val count = countSqlPlaceholders(querySql)
+        val paramList = ArrayList<Any>(Collections.nCopies(count, parma))
+        return runCatching {
+            val rows = DbUtil.executeQuery(conn, querySql, paramList)
+            val ids = LinkedHashSet<String>()
+            for (row in rows) {
+                val matchedVal = row.entries.firstOrNull { it.key.equals(idColumn, ignoreCase = true) }?.value
+                val text = matchedVal?.toString()?.trim().orEmpty()
+                if (text.isNotEmpty()) {
+                    ids.add(text)
+                }
+            }
+            ids
+        }.getOrDefault(emptySet())
+    }
+
     private fun buildDeleteSqls(
         configList: List<Map<String, String>>,
         parma: String,
-        protectSharedTemplates: Boolean = false
+        protectSharedTemplates: Boolean = true,
+        reinsertBillTemplateIds: Set<String> = emptySet(),
+        reinsertQueryTemplateIds: Set<String> = emptySet()
     ): List<String> {
         val exportSqls = ArrayList<String>()
         for (stringStringMap in configList) {
             checkCanceled()
-            val deleteTemplate = if (protectSharedTemplates) {
-                stringStringMap["deleteOnlySql"] ?: stringStringMap["sql"]
-            } else {
-                stringStringMap["sql"]
-            }
-            exportSqls.add(buildDeleteStatement(deleteTemplate, parma, spiltGo))
+            exportSqls.add(
+                buildSingleDeleteStatement(
+                    entry = stringStringMap,
+                    parameter = parma,
+                    splitGo = spiltGo,
+                    protectSharedTemplates = protectSharedTemplates,
+                    reinsertBillTemplateIds = reinsertBillTemplateIds,
+                    reinsertQueryTemplateIds = reinsertQueryTemplateIds
+                )
+            )
         }
         return exportSqls
     }
@@ -375,18 +416,66 @@ class ScriptExportTool() {
             configList: List<Map<String, String>>,
             parameter: String,
             splitGo: Boolean,
-            protectSharedTemplates: Boolean = false
+            protectSharedTemplates: Boolean = true,
+            reinsertBillTemplateIds: Set<String> = emptySet(),
+            reinsertQueryTemplateIds: Set<String> = emptySet()
         ): List<String> {
             val result = ArrayList<String>(configList.size)
             for (entry in configList) {
-                val query = if (protectSharedTemplates) {
-                    entry["deleteOnlySql"] ?: entry["sql"]
-                } else {
-                    entry["sql"]
-                }
-                result.add(buildDeleteStatement(query, parameter, splitGo))
+                result.add(
+                    buildSingleDeleteStatement(
+                        entry = entry,
+                        parameter = parameter,
+                        splitGo = splitGo,
+                        protectSharedTemplates = protectSharedTemplates,
+                        reinsertBillTemplateIds = reinsertBillTemplateIds,
+                        reinsertQueryTemplateIds = reinsertQueryTemplateIds
+                    )
+                )
             }
             return result
+        }
+
+        private fun buildSingleDeleteStatement(
+            entry: Map<String, String>,
+            parameter: String,
+            splitGo: Boolean,
+            protectSharedTemplates: Boolean,
+            reinsertBillTemplateIds: Set<String>,
+            reinsertQueryTemplateIds: Set<String>
+        ): String {
+            val tableName = entry["tableName"].orEmpty().lowercase()
+            val baseSql = entry["sql"]
+            val deleteOnlySql = entry["deleteOnlySql"]
+            if (!protectSharedTemplates || deleteOnlySql.isNullOrBlank()) {
+                return buildDeleteStatement(baseSql, parameter, splitGo)
+            }
+            val reinsertIds = when (tableName) {
+                "pub_billtemplet_b", "pub_billtemplet_t", "pub_billtemplet" -> reinsertBillTemplateIds
+                "pub_query_condition", "pub_query_templet" -> reinsertQueryTemplateIds
+                else -> emptySet()
+            }
+            if (reinsertIds.isEmpty()) {
+                return buildDeleteStatement(deleteOnlySql, parameter, splitGo)
+            }
+            // When DELETE_THEN_INSERT WILL re-insert specific template IDs, allow deleting those exact IDs
+            // so re-insertion never hits duplicate PK while STILL preserving every other shared template!
+            val idColumn = when (tableName) {
+                "pub_billtemplet_b", "pub_billtemplet_t", "pub_billtemplet" -> "pk_billtemplet"
+                "pub_query_condition" -> "pk_templet"
+                "pub_query_templet" -> "id"
+                else -> return buildDeleteStatement(deleteOnlySql, parameter, splitGo)
+            }
+            val marker = " and $idColumn not in ("
+            val markerIdx = deleteOnlySql.lowercase().lastIndexOf(marker)
+            if (markerIdx < 0) {
+                return buildDeleteStatement(deleteOnlySql, parameter, splitGo)
+            }
+            val inLiterals = reinsertIds.joinToString(", ") { "'" + it.replace("'", "''") + "'" }
+            val prefix = deleteOnlySql.substring(0, markerIdx)
+            val guardClause = deleteOnlySql.substring(markerIdx + " and ".length)
+            val combinedSql = "$prefix and ($guardClause or $idColumn in ($inLiterals))"
+            return buildDeleteStatement(combinedSql, parameter, splitGo)
         }
 
         @JvmStatic
