@@ -1127,6 +1127,180 @@ public class YprArtifactCollectorAndCtlTest {
         assertFalse("Frontend ZIP must not include .gitkeep placeholder", foundGitkeep);
     }
 
+    @Test
+    public void defaultKernelFallsBackToPublicV1SnapshotWhenV2IsUnavailableAndSupportsExplicitV1() throws Exception {
+        Path localRepo = tempFolder.newFolder("m2-kernel-v1-fallback-test").toPath();
+        Path v1Target = YprCtlMavenResolver.computeLocalRepoJarPath(
+                localRepo,
+                YprCtlMavenResolver.DEFAULT_V1_VERSION,
+                YprCtlMavenResolver.ARTIFACT_ID_V1
+        );
+
+        // 1. Default version (1.0.0-RELEASE) with v2 absent -> tries v2 then falls back to downloading v1 1.0-SNAPSHOT
+        java.util.List<String> attempted = new java.util.ArrayList<>();
+        Path resolvedFallback = YprCtlMavenResolver.resolveYprCtlJarFromRepo(
+                localRepo,
+                com.tanner.bip.config.BipProjectSettings.DEFAULT_YPR_CTL_VERSION,
+                (cand, expected) -> {
+                    attempted.add(cand.getCoordinates());
+                    if (YprCtlMavenResolver.ARTIFACT_ID_V1.equals(cand.getArtifactId())) {
+                        try {
+                            writeMinimalValidV1KernelJar(expected, cand.getVersion());
+                            return new kotlin.Pair<>(true, "ok");
+                        } catch (Exception e) {
+                            return new kotlin.Pair<>(false, e.getMessage());
+                        }
+                    }
+                    return new kotlin.Pair<>(false, "404 v2 not found");
+                }
+        );
+        assertEquals(v1Target, resolvedFallback);
+        assertEquals(
+                List.of(
+                        "com.yonyou.iuap:iuap-ypr-ctl-v2:1.0.0-RELEASE",
+                        "com.yonyou.iuap:iuap-ypr-ctl:1.0-SNAPSHOT"
+                ),
+                attempted
+        );
+        assertTrue(YprCtlMavenResolver.isLegacyV1YprCtlJar(resolvedFallback));
+
+        // 2. Default version with v1 already cached -> tries v2 download, then reuses cached v1 without re-downloading v1
+        attempted.clear();
+        Path resolvedCachedFallback = YprCtlMavenResolver.resolveYprCtlJarFromRepo(
+                localRepo,
+                "",
+                (cand, expected) -> {
+                    attempted.add(cand.getCoordinates());
+                    return new kotlin.Pair<>(false, "404");
+                }
+        );
+        assertEquals(v1Target, resolvedCachedFallback);
+        assertEquals(List.of("com.yonyou.iuap:iuap-ypr-ctl-v2:1.0.0-RELEASE"), attempted);
+
+        // 3. Explicit 1.0-SNAPSHOT with v1 cached -> returns immediately with zero download attempts
+        attempted.clear();
+        Path resolvedExplicitV1 = YprCtlMavenResolver.resolveYprCtlJarFromRepo(
+                localRepo,
+                "1.0-SNAPSHOT",
+                (cand, expected) -> {
+                    attempted.add(cand.getCoordinates());
+                    return new kotlin.Pair<>(false, "should not download");
+                }
+        );
+        assertEquals(v1Target, resolvedExplicitV1);
+        assertTrue(attempted.isEmpty());
+    }
+
+    @Test
+    public void legacyV1CliArgumentsStagingPropertiesAndSqlZipLayoutWorkTogether() throws Exception {
+        Path ws = tempFolder.newFolder("v1-staging-ws").toPath();
+        Path settingsXml = ws.resolve(".yon-devtools/maven/settings.xml");
+        YprCtlMavenResolver.YprCtlRequest productReq = new YprCtlMavenResolver.YprCtlRequest(
+                YprCtlMavenResolver.YprBuildMode.PRODUCT_DISC,
+                ws.resolve("disks/qsjk_bipv5"),
+                settingsXml,
+                List.of("i-fi-fi-qsjk"),
+                "",
+                "",
+                null,
+                "qsjk_bipv5",
+                "qsjk_bipv5",
+                "EMERGENCY",
+                "c.5.0.2507"
+        );
+        assertEquals(List.of("product"), YprCtlMavenResolver.buildCliArguments(productReq, true));
+
+        YprCtlMavenResolver.YprCtlRequest patchReq = new YprCtlMavenResolver.YprCtlRequest(
+                YprCtlMavenResolver.YprBuildMode.QP_PATCH,
+                ws.resolve("disks/qsjk_bipv5"),
+                settingsXml,
+                List.of("i-fi-fi-qsjk"),
+                "20260401120000",
+                "",
+                null,
+                "qsjk_bipv5",
+                "qsjk_bipv5",
+                "EMERGENCY",
+                "c.5.0.2507"
+        );
+        assertEquals(
+                List.of("patch", "--baseline-product-serialNum", "20260401120000"),
+                YprCtlMavenResolver.buildCliArguments(patchReq, true)
+        );
+
+        // Isolated staging with legacyV1Jar=true writes application.properties alongside product.yaml
+        Path sourceDisc = Files.createDirectories(ws.resolve("disks/qsjk_bipv5"));
+        YprProductYamlModel.YprProductConfig cfg = YprProductYamlModel.createPresetDiscConfig("qsjk_bipv5", "qsjk_bipv5");
+        cfg.setShowVersion("c.5.0.2507");
+        cfg.getYmsConfig().setYmsConsoleUrl("http://10.16.53.50");
+        cfg.getYmsConfig().setYmsConsoleEnv("dev");
+        cfg.getYmsConfig().setYmsConsoleAccessKey("ak-demo");
+        YprProductYamlModel.saveDiscConfig(sourceDisc, cfg);
+
+        Path stagingDisc = YprArtifactCollector.createIsolatedStagingDisc(
+                ws,
+                sourceDisc,
+                cfg,
+                "runtime-sk-secret",
+                "",
+                List.of("i-fi-fi-qsjk"),
+                true
+        );
+        Path appProps = stagingDisc.resolve(YprProductYamlModel.LEGACY_APP_PROPERTIES_FILE_NAME);
+        assertTrue("v1 staging must write application.properties", Files.isRegularFile(appProps));
+        assertFalse("source disc must stay clean without application.properties",
+                Files.exists(sourceDisc.resolve(YprProductYamlModel.LEGACY_APP_PROPERTIES_FILE_NAME)));
+        String propsText = Files.readString(appProps, StandardCharsets.UTF_8);
+        assertTrue(propsText.contains("productCode=qsjk_bipv5"));
+        assertTrue(propsText.contains("majorVersion=5"));
+        assertTrue(propsText.contains("version=0.2507"));
+        assertTrue(propsText.contains("innerCode=10405002507"));
+        assertFalse("v1 application.properties must omit yms.console.url when localYmsJsonPath is absent",
+                propsText.contains("yms.console.url="));
+        assertFalse("v1 application.properties must not leak runtime accessSecret",
+                propsText.contains("runtime-sk-secret"));
+
+        // v1 SQL module staging packages module.xml inside <code >.zip and places db scripts directly under package/<code>/db/
+        Path sqlModDir = Files.createDirectories(ws.resolve("demo-sql-scripts"));
+        Files.writeString(
+                sqlModDir.resolve("module.xml"),
+                "<module name=\"demo-sql-scripts\" description=\"sql\"><service_type>sql</service_type></module>",
+                StandardCharsets.UTF_8
+        );
+        Path sqlDbDir = Files.createDirectories(sqlModDir.resolve("scripts/db/init"));
+        Files.writeString(sqlModDir.resolve("scripts/db/DBDescribe.xml"), "<service/>", StandardCharsets.UTF_8);
+        Files.writeString(sqlDbDir.resolve("001.sql"), "SELECT 1;", StandardCharsets.UTF_8);
+
+        int copied = YprArtifactCollector.stageSqlScriptModules(
+                List.of(new com.tanner.bip.ypr.BipSqlModuleScanner.SqlScriptModule("demo-sql-scripts", "sql", sqlModDir)),
+                stagingDisc,
+                true
+        );
+        assertTrue(copied >= 2);
+        Path sqlZip = stagingDisc.resolve("package/demo-sql-scripts/demo-sql-scripts.zip");
+        assertTrue("v1 SQL staging must produce <code>.zip", Files.isRegularFile(sqlZip));
+        assertTrue(Files.isRegularFile(stagingDisc.resolve("package/demo-sql-scripts/db/DBDescribe.xml")));
+        assertTrue(Files.isRegularFile(stagingDisc.resolve("package/demo-sql-scripts/db/init/001.sql")));
+        try (java.util.zip.ZipFile zf = new java.util.zip.ZipFile(sqlZip.toFile())) {
+            assertTrue("v1 SQL zip must contain module.xml", zf.getEntry("module.xml") != null);
+        }
+    }
+
+    private static void writeMinimalValidV1KernelJar(Path targetJar, String version) throws Exception {
+        Files.createDirectories(targetJar.getParent());
+        java.util.jar.Manifest manifest = new java.util.jar.Manifest();
+        manifest.getMainAttributes().put(java.util.jar.Attributes.Name.MANIFEST_VERSION, "1.0");
+        manifest.getMainAttributes().putValue("Main-Class", "org.springframework.boot.loader.JarLauncher");
+        manifest.getMainAttributes().putValue("Start-Class", "com.yonyou.iuap.ymscloud.ypr.CommandClientApplication");
+        manifest.getMainAttributes().putValue("Implementation-Title", YprCtlMavenResolver.ARTIFACT_ID_V1);
+        manifest.getMainAttributes().putValue("Implementation-Version", version);
+        try (java.util.jar.JarOutputStream jos = new java.util.jar.JarOutputStream(Files.newOutputStream(targetJar), manifest)) {
+            jos.putNextEntry(new java.util.jar.JarEntry("META-INF/maven/com.yonyou.iuap/iuap-ypr-ctl/pom.properties"));
+            jos.write(("version=" + version + "\n").getBytes(StandardCharsets.UTF_8));
+            jos.closeEntry();
+        }
+    }
+
     private static void writeMinimalValidV2KernelJar(Path targetJar, String version) throws Exception {
         Files.createDirectories(targetJar.getParent());
         java.util.jar.Manifest manifest = new java.util.jar.Manifest();

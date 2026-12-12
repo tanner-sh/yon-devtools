@@ -25,13 +25,20 @@ import kotlin.io.path.isDirectory
 import kotlin.io.path.isRegularFile
 
 /**
- * Resolves `com.yonyou.iuap:iuap-ypr-ctl-v2` (from project Artifactory or custom local JAR override).
+ * Resolves `com.yonyou.iuap:iuap-ypr-ctl-v2` (preferred when available) or falls back to
+ * `com.yonyou.iuap:iuap-ypr-ctl:1.0-SNAPSHOT` (from Yonyou's public `iUAP-Snapshots` repository),
+ * or uses a validated custom local JAR override.
  */
 object YprCtlMavenResolver {
 
     const val GROUP_ID: String = "com.yonyou.iuap"
     const val ARTIFACT_ID_V2: String = "iuap-ypr-ctl-v2"
+    const val ARTIFACT_ID_V1: String = "iuap-ypr-ctl"
     const val ARTIFACT_ID: String = ARTIFACT_ID_V2
+    const val DEFAULT_V1_VERSION: String = "1.0-SNAPSHOT"
+    const val YONYOU_PUBLIC_SNAPSHOTS_REPO: String =
+        "yonyou-snapshots::::https://repo.yyrd.com/artifactory/iUAP-Snapshots/"
+    private const val V1_START_CLASS_MARKER: String = "CommandClientApplication"
     private val LOG = Logger.getInstance(YprCtlMavenResolver::class.java)
 
     data class KernelCandidate(
@@ -76,11 +83,19 @@ object YprCtlMavenResolver {
 
     data class KernelJarInspection(
         val validV2Jar: Boolean,
+        val validV1Jar: Boolean = false,
         val artifactId: String = "",
         val version: String = "",
         val mainClass: String = "",
         val failureReason: String = ""
-    )
+    ) {
+        val validKernelJar: Boolean get() = validV2Jar || validV1Jar
+        val isLegacyV1: Boolean get() = validV1Jar && !validV2Jar
+    }
+
+    @JvmStatic
+    fun isLegacyV1YprCtlJar(yprCtlJar: Path): Boolean =
+        inspectYprCtlJar(yprCtlJar).isLegacyV1
 
     @JvmStatic
     fun inspectYprCtlJar(yprCtlJar: Path): KernelJarInspection {
@@ -93,6 +108,8 @@ object YprCtlMavenResolver {
                 val mainAttrs = manifest?.mainAttributes
                 val mainClass = mainAttrs?.getValue("Main-Class")?.trim().orEmpty()
                 val startClass = mainAttrs?.getValue("Start-Class")?.trim().orEmpty()
+                val implTitle = mainAttrs?.getValue("Implementation-Title")?.trim().orEmpty()
+                val implVersion = mainAttrs?.getValue("Implementation-Version")?.trim().orEmpty()
                 val entryClass = startClass.ifEmpty { mainClass }
                 if (entryClass.isEmpty()) {
                     return KernelJarInspection(
@@ -101,24 +118,35 @@ object YprCtlMavenResolver {
                     )
                 }
 
-                val v1PomEntry = jf.getJarEntry("META-INF/maven/$GROUP_ID/iuap-ypr-ctl/pom.properties")
-                if (v1PomEntry != null) {
-                    return KernelJarInspection(
-                        validV2Jar = false,
-                        artifactId = "iuap-ypr-ctl",
-                        mainClass = entryClass,
-                        failureReason = "检测到已停止支持的旧版 v1 内核 (iuap-ypr-ctl)，请改用 iuap-ypr-ctl-v2"
-                    )
-                }
-
                 val v2PomEntry = jf.getJarEntry("META-INF/maven/$GROUP_ID/$ARTIFACT_ID_V2/pom.properties")
                 if (v2PomEntry != null) {
                     val props = Properties()
                     jf.getInputStream(v2PomEntry).use { props.load(it) }
-                    val version = props.getProperty("version")?.trim().orEmpty()
+                    val version = props.getProperty("version")?.trim().orEmpty().ifEmpty { implVersion }
                     return KernelJarInspection(
                         validV2Jar = true,
+                        validV1Jar = false,
                         artifactId = ARTIFACT_ID_V2,
+                        version = version,
+                        mainClass = entryClass
+                    )
+                }
+
+                val v1PomEntry = jf.getJarEntry("META-INF/maven/$GROUP_ID/$ARTIFACT_ID_V1/pom.properties")
+                val matchesV1Manifest = startClass.contains(V1_START_CLASS_MARKER) ||
+                    (implTitle == ARTIFACT_ID_V1 && !startClass.contains("ypr.ctl.Main"))
+                if (v1PomEntry != null || matchesV1Manifest) {
+                    val version = if (v1PomEntry != null) {
+                        val props = Properties()
+                        jf.getInputStream(v1PomEntry).use { props.load(it) }
+                        props.getProperty("version")?.trim().orEmpty().ifEmpty { implVersion }
+                    } else {
+                        implVersion
+                    }
+                    return KernelJarInspection(
+                        validV2Jar = false,
+                        validV1Jar = true,
+                        artifactId = ARTIFACT_ID_V1,
                         version = version,
                         mainClass = entryClass
                     )
@@ -134,14 +162,14 @@ object YprCtlMavenResolver {
                     return KernelJarInspection(
                         validV2Jar = false,
                         mainClass = entryClass,
-                        failureReason = "无法确认该 JAR 为有效的 iuap-ypr-ctl-v2 制盘内核（入口: $entryClass）"
+                        failureReason = "无法确认该 JAR 为有效的 iuap-ypr-ctl / iuap-ypr-ctl-v2 制盘内核（入口: $entryClass）"
                     )
                 }
-                val version = mainAttrs?.getValue("Implementation-Version")?.trim().orEmpty()
                 KernelJarInspection(
                     validV2Jar = true,
+                    validV1Jar = false,
                     artifactId = ARTIFACT_ID_V2,
-                    version = version,
+                    version = implVersion,
                     mainClass = entryClass
                 )
             }
@@ -157,7 +185,7 @@ object YprCtlMavenResolver {
     @Throws(BusinessException::class)
     fun validateCustomYprCtlJar(yprCtlJar: Path): KernelJarInspection {
         val inspection = inspectYprCtlJar(yprCtlJar)
-        if (!inspection.validV2Jar) {
+        if (!inspection.validKernelJar) {
             throw BusinessException(
                 "自定义 YPR 制盘内核校验失败 (${yprCtlJar.toAbsolutePath().normalize()}): ${inspection.failureReason}"
             )
@@ -173,15 +201,63 @@ object YprCtlMavenResolver {
         val tag = when {
             inspection.validV2Jar && inspection.version.isNotBlank() -> "v2:${inspection.version}"
             inspection.validV2Jar -> "v2"
+            inspection.validV1Jar && inspection.version.isNotBlank() -> "v1:${inspection.version}"
+            inspection.validV1Jar -> "v1"
             else -> "unverified"
         }
         return "$tag [$fileName] ($norm)"
     }
 
+    private fun isExpectedCandidateValid(candidate: KernelCandidate, inspection: KernelJarInspection): Boolean {
+        return if (candidate.artifactId == ARTIFACT_ID_V1) {
+            inspection.validV1Jar
+        } else {
+            inspection.validV2Jar
+        }
+    }
+
+    private fun resolveSingleCandidate(
+        localRepo: Path,
+        candidate: KernelCandidate,
+        downloader: (KernelCandidate, Path) -> Pair<Boolean, String>
+    ): Pair<Path?, String> {
+        val cached = computeLocalRepoJarPath(localRepo, candidate.version, candidate.artifactId)
+        if (cached.isRegularFile()) {
+            val cachedInspection = inspectYprCtlJar(cached)
+            if (isExpectedCandidateValid(candidate, cachedInspection)) {
+                LOG.info("Using cached YPR kernel ${candidate.coordinates}: ${describeResolvedKernel(cached)}")
+                return cached to ""
+            }
+            LOG.warn(
+                "Cached YPR kernel ${candidate.coordinates} is invalid (${cachedInspection.failureReason}); " +
+                    "deleting corrupted cache $cached and re-downloading"
+            )
+            runCatching { Files.deleteIfExists(cached) }
+        }
+
+        val (downloaded, tail) = downloader(candidate, cached)
+        if (downloaded && cached.isRegularFile()) {
+            val downloadedInspection = inspectYprCtlJar(cached)
+            if (isExpectedCandidateValid(candidate, downloadedInspection)) {
+                LOG.info("Downloaded YPR kernel ${candidate.coordinates}: ${describeResolvedKernel(cached)}")
+                return cached to ""
+            }
+            runCatching { Files.deleteIfExists(cached) }
+            throw BusinessException(
+                "拉取到的制盘内核 ${candidate.coordinates} 校验失败（文件可能已损坏或被代理/认证页替换）：${downloadedInspection.failureReason}。" +
+                    "\n已自动清理损坏缓存，请检查 Maven 私服配置与网络状态后重试，或在旗舰版设置页手动指定本地 iuap-ypr-ctl JAR 路径。"
+            )
+        }
+        return null to tail
+    }
+
     /**
-     * Resolves the requested `iuap-ypr-ctl-v2` kernel version:
-     * 1. Use local cache if the requested version is already cached.
-     * 2. Otherwise attempt to download the requested version from Maven.
+     * Resolves the requested YPR kernel version:
+     * 1. If `1.0-SNAPSHOT` is requested, resolves `com.yonyou.iuap:iuap-ypr-ctl:1.0-SNAPSHOT` directly.
+     * 2. Otherwise resolves `com.yonyou.iuap:iuap-ypr-ctl-v2:<version>` first (cache -> download).
+     * 3. When using the default version (`1.0.0-RELEASE` or blank) and v2 is absent from configured Maven repos,
+     *    automatically falls back to `com.yonyou.iuap:iuap-ypr-ctl:1.0-SNAPSHOT` (cache -> `iUAP-Snapshots` download).
+     * 4. When a non-default custom v2 version is explicitly pinned (e.g. `2.0.0-RELEASE`), fails fast without silent downgrade.
      */
     @JvmStatic
     @Throws(BusinessException::class)
@@ -191,40 +267,40 @@ object YprCtlMavenResolver {
         downloader: (KernelCandidate, Path) -> Pair<Boolean, String>
     ): Path {
         val cleanVer = configuredVersion.trim().ifEmpty { BipProjectSettings.DEFAULT_YPR_CTL_VERSION }
-        val primary = KernelCandidate(ARTIFACT_ID_V2, cleanVer)
-
-        val primaryCached = computeLocalRepoJarPath(localRepo, primary.version, primary.artifactId)
-        if (primaryCached.isRegularFile()) {
-            val cachedInspection = inspectYprCtlJar(primaryCached)
-            if (cachedInspection.validV2Jar) {
-                LOG.info("Using cached YPR kernel ${primary.coordinates}: ${describeResolvedKernel(primaryCached)}")
-                return primaryCached
-            }
-            LOG.warn(
-                "Cached YPR kernel ${primary.coordinates} is invalid (${cachedInspection.failureReason}); " +
-                    "deleting corrupted cache $primaryCached and re-downloading"
-            )
-            runCatching { Files.deleteIfExists(primaryCached) }
+        val primary = if (cleanVer == DEFAULT_V1_VERSION) {
+            KernelCandidate(ARTIFACT_ID_V1, DEFAULT_V1_VERSION)
+        } else {
+            KernelCandidate(ARTIFACT_ID_V2, cleanVer)
         }
 
-        val (downloaded, tail) = downloader(primary, primaryCached)
-        if (downloaded && primaryCached.isRegularFile()) {
-            val downloadedInspection = inspectYprCtlJar(primaryCached)
-            if (downloadedInspection.validV2Jar) {
-                LOG.info("Downloaded YPR kernel ${primary.coordinates}: ${describeResolvedKernel(primaryCached)}")
-                return primaryCached
+        val (primaryResolved, primaryTail) = resolveSingleCandidate(localRepo, primary, downloader)
+        if (primaryResolved != null) {
+            return primaryResolved
+        }
+
+        val allowDefaultFallbackToV1 = primary.artifactId == ARTIFACT_ID_V2 &&
+            cleanVer == BipProjectSettings.DEFAULT_YPR_CTL_VERSION
+        if (allowDefaultFallbackToV1) {
+            val fallback = KernelCandidate(ARTIFACT_ID_V1, DEFAULT_V1_VERSION)
+            LOG.info(
+                "Default YPR kernel ${primary.coordinates} unavailable; falling back to ${fallback.coordinates}"
+            )
+            val (fallbackResolved, fallbackTail) = resolveSingleCandidate(localRepo, fallback, downloader)
+            if (fallbackResolved != null) {
+                return fallbackResolved
             }
-            runCatching { Files.deleteIfExists(primaryCached) }
+            val combinedTail = fallbackTail.ifBlank { primaryTail }
+            val tailBlock = if (combinedTail.isNotBlank()) "\n$combinedTail" else ""
             throw BusinessException(
-                "拉取到的制盘内核 ${primary.coordinates} 校验失败（文件可能已损坏或被代理/认证页替换）：${downloadedInspection.failureReason}。" +
-                    "\n已自动清理损坏缓存，请检查 Maven 私服配置与网络状态后重试，或在旗舰版设置页手动指定本地 iuap-ypr-ctl-v2 JAR 路径。"
+                "解析制盘内核 ${primary.coordinates} 及公开仓回退内核 ${fallback.coordinates} 均失败（本地未缓存且仓库拉取失败）。" +
+                    "\n若处于纯内网离线环境，可在旗舰版设置页手动指定本地 iuap-ypr-ctl JAR 路径。$tailBlock"
             )
         }
 
-        val tailBlock = if (tail.isNotBlank()) "\n$tail" else ""
+        val tailBlock = if (primaryTail.isNotBlank()) "\n$primaryTail" else ""
         throw BusinessException(
             "解析指定制盘内核 ${primary.coordinates} 失败（本地未缓存且仓库拉取失败）。" +
-                "\n若处于纯内网离线环境，可在旗舰版设置页手动指定本地 iuap-ypr-ctl-v2 JAR 路径。$tailBlock"
+                "\n若当前仓库仅提供公开版制盘内核，可将版本留空或设为 $DEFAULT_V1_VERSION；若处于纯内网离线环境，可在旗舰版设置页手动指定本地 iuap-ypr-ctl JAR 路径。$tailBlock"
         )
     }
 
@@ -239,7 +315,7 @@ object YprCtlMavenResolver {
         if (customPath.isNotEmpty()) {
             val jar = Paths.get(customPath)
             if (!jar.isRegularFile()) {
-                throw BusinessException("配置的自定义 iuap-ypr-ctl-v2 JAR 文件不存在: $customPath")
+                throw BusinessException("配置的自定义 iuap-ypr-ctl JAR 文件不存在: $customPath")
             }
             validateCustomYprCtlJar(jar)
             LOG.info("Using custom YPR kernel: ${describeResolvedKernel(jar)}")
@@ -253,11 +329,14 @@ object YprCtlMavenResolver {
         return resolveYprCtlJarFromRepo(localRepo, configuredVer) { candidate, expectedJar ->
             val settingsXml = BipMavenSettingsService.ensureAndBindProjectMavenSettings(project, overwriteExisting = false)
             indicator?.text = "正在从用友 Maven 仓库按需拉取制盘内核 ${candidate.artifactId}:${candidate.version} …"
-            val args = listOf(
-                "dependency:get",
-                "-Dartifact=${candidate.coordinates}:jar",
-                "-Dtransitive=false"
-            )
+            val args = buildList {
+                add("dependency:get")
+                add("-Dartifact=${candidate.coordinates}:jar")
+                add("-Dtransitive=false")
+                if (candidate.artifactId == ARTIFACT_ID_V1) {
+                    add("-DremoteRepositories=$YONYOU_PUBLIC_SNAPSHOTS_REPO")
+                }
+            }
             val cmd = BipMavenRunner.buildMavenCommandLine(
                 project = project,
                 workingDirectory = workDir,
@@ -271,13 +350,17 @@ object YprCtlMavenResolver {
     }
 
     @JvmStatic
+    @JvmOverloads
     @Throws(BusinessException::class)
-    fun buildCliArguments(request: YprCtlRequest): List<String> {
+    fun buildCliArguments(request: YprCtlRequest, legacyV1Jar: Boolean = false): List<String> {
         val settingsPathStr = request.settingsXmlPath.toAbsolutePath().toString()
         val usage = request.patchUsage.trim().ifEmpty { "EMERGENCY" }
         return when (request.mode) {
-            YprBuildMode.PRODUCT_DISC ->
+            YprBuildMode.PRODUCT_DISC -> if (legacyV1Jar) {
+                listOf("product")
+            } else {
                 listOf("product", "--setting-path", settingsPathStr)
+            }
 
             YprBuildMode.QP_PATCH -> {
                 val serial = YprProductYamlModel.normalizeBaselineSerialNum(
@@ -287,18 +370,22 @@ object YprCtlMavenResolver {
                 if (serial.isEmpty()) {
                     throw BusinessException("构建紧急 / QP 补丁包时必须填写基线产品序列号 (baseline-product-serialNum)")
                 }
-                val modulesArg = requireModulesCsv(request.modules)
-                listOf(
-                    "patch",
-                    "--modules",
-                    modulesArg,
-                    "--baseline-product-serialNum",
-                    serial,
-                    "--patchUsage",
-                    usage,
-                    "--setting-path",
-                    settingsPathStr
-                )
+                if (legacyV1Jar) {
+                    listOf("patch", "--baseline-product-serialNum", serial)
+                } else {
+                    val modulesArg = requireModulesCsv(request.modules)
+                    listOf(
+                        "patch",
+                        "--modules",
+                        modulesArg,
+                        "--baseline-product-serialNum",
+                        serial,
+                        "--patchUsage",
+                        usage,
+                        "--setting-path",
+                        settingsPathStr
+                    )
+                }
             }
 
             YprBuildMode.APP_PATCH -> {
@@ -333,10 +420,12 @@ object YprCtlMavenResolver {
                         add("--baseline-serialNum")
                         add(normalizedSerial)
                     }
-                    add("--patchUsage")
-                    add(usage)
-                    add("--setting-path")
-                    add(settingsPathStr)
+                    if (!legacyV1Jar) {
+                        add("--patchUsage")
+                        add(usage)
+                        add("--setting-path")
+                        add(settingsPathStr)
+                    }
                 }
             }
         }
@@ -357,7 +446,8 @@ object YprCtlMavenResolver {
             throw BusinessException("JDK 可执行文件不存在: $javaBin")
         }
 
-        val cliArgs = buildCliArguments(request)
+        val isV1 = isLegacyV1YprCtlJar(yprCtlJar)
+        val cliArgs = buildCliArguments(request, legacyV1Jar = isV1)
         val fullParams = buildList {
             add("-Dfile.encoding=UTF-8")
             add("-jar")

@@ -310,7 +310,7 @@ class YprDiscCenterDialog(private val project: Project) : DialogWrapper(project,
                 cell(scriptSourceDirField).align(AlignX.FILL)
                     .comment("可选：构建时自动将该目录下的标准脚本（db / 0270_iuap_metadata 等）同步归集至当前盘 scripts/")
             }
-            group("制盘与补丁构建模式 (iuap-ypr-ctl-v2)") {
+            group("制盘与补丁构建模式 (iuap-ypr-ctl)") {
                 row("构建类型：") {
                     cell(buildModeCombo).align(AlignX.FILL)
                     label("补丁级别：")
@@ -523,6 +523,7 @@ class YprDiscCenterDialog(private val project: Project) : DialogWrapper(project,
                 try {
                     val settingsXml = BipMavenSettingsService.ensureAndBindProjectMavenSettings(project, overwriteExisting = false)
                     val yprCtlJar = YprCtlMavenResolver.resolveYprCtlJar(project, indicator)
+                    val isLegacyV1 = YprCtlMavenResolver.isLegacyV1YprCtlJar(yprCtlJar)
                     val kernelSummary = YprCtlMavenResolver.describeResolvedKernel(yprCtlJar)
                     indicator.text = "已选用制盘内核：$kernelSummary"
                     com.intellij.openapi.diagnostic.Logger.getInstance(YprDiscCenterDialog::class.java)
@@ -534,7 +535,8 @@ class YprDiscCenterDialog(private val project: Project) : DialogWrapper(project,
                         runtimeConfig = runtimeConfigSnapshot,
                         runtimeAccessSecret = runtimeSecret,
                         baselineProductSerialNum = if (mode == YprCtlMavenResolver.YprBuildMode.QP_PATCH) serialNum else "",
-                        selectedModuleCodes = selectedCodes
+                        selectedModuleCodes = selectedCodes,
+                        legacyV1Jar = isLegacyV1
                     )
                     stagingDiscRef = stagingDiscDir
 
@@ -560,21 +562,23 @@ class YprDiscCenterDialog(private val project: Project) : DialogWrapper(project,
                             workspaceRoot = workspaceRoot,
                             indicator = indicator,
                             scriptSourceDirectory = scriptSourceDir,
-                            sqlModules = sqlList
+                            sqlModules = sqlList,
+                            legacyV1Jar = isLegacyV1
                         )
                     } else {
                         if (sqlList.isNotEmpty()) {
-                            YprArtifactCollector.stageSqlScriptModules(sqlList, stagingDiscDir)
+                            YprArtifactCollector.stageSqlScriptModules(sqlList, stagingDiscDir, isLegacyV1)
                         }
                         beList.forEach { ms ->
-                            YprArtifactCollector.stageBackendModulePackageDbScripts(ms, stagingDiscDir)
+                            YprArtifactCollector.stageBackendModulePackageDbScripts(ms, stagingDiscDir, isLegacyV1)
                         }
                         if (scriptSourceDir != null) {
                             YprArtifactCollector.syncExternalScriptSourceToDisc(
                                 scriptSourceDir,
                                 stagingDiscDir,
                                 workspaceRoot,
-                                allowedSqlCodes
+                                allowedSqlCodes,
+                                isLegacyV1
                             )
                         }
                         YprArtifactCollector.prefetchDiscYmsJson(project, stagingDiscDir, selectedCodes, indicator)

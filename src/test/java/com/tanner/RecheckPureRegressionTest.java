@@ -500,22 +500,24 @@ public class RecheckPureRegressionTest {
             assertTrue(expected.getMessage().contains("校验失败"));
         }
 
-        // 2. Legacy v1 JAR with iuap-ypr-ctl pom.properties -> rejected
+        // 2. Valid v1 JAR with iuap-ypr-ctl pom.properties -> accepted as v1 kernel and version reported
         Path v1Jar = dir.resolve("iuap-ypr-ctl-1.0-SNAPSHOT.jar");
         Manifest v1Mf = new Manifest();
         v1Mf.getMainAttributes().put(Attributes.Name.MANIFEST_VERSION, "1.0");
         v1Mf.getMainAttributes().put(Attributes.Name.MAIN_CLASS, "org.springframework.boot.loader.JarLauncher");
+        v1Mf.getMainAttributes().putValue("Start-Class", "com.yonyou.iuap.ymscloud.ypr.CommandClientApplication");
         try (JarOutputStream jos = new JarOutputStream(Files.newOutputStream(v1Jar), v1Mf)) {
             jos.putNextEntry(new JarEntry("META-INF/maven/com.yonyou.iuap/iuap-ypr-ctl/pom.properties"));
             jos.write("version=1.0-SNAPSHOT\n".getBytes(StandardCharsets.UTF_8));
             jos.closeEntry();
         }
-        try {
-            YprCtlMavenResolver.validateCustomYprCtlJar(v1Jar);
-            fail("Expected BusinessException for legacy v1 JAR");
-        } catch (BusinessException expected) {
-            assertTrue(expected.getMessage().contains("iuap-ypr-ctl-v2"));
-        }
+        YprCtlMavenResolver.KernelJarInspection v1Ok = YprCtlMavenResolver.validateCustomYprCtlJar(v1Jar);
+        assertTrue(v1Ok.getValidV1Jar());
+        assertFalse(v1Ok.getValidV2Jar());
+        assertTrue(v1Ok.isLegacyV1());
+        assertEquals("1.0-SNAPSHOT", v1Ok.getVersion());
+        assertTrue(YprCtlMavenResolver.isLegacyV1YprCtlJar(v1Jar));
+        assertTrue(YprCtlMavenResolver.describeResolvedKernel(v1Jar).startsWith("v1:1.0-SNAPSHOT"));
 
         // 3. Valid v2 JAR with iuap-ypr-ctl-v2 pom.properties -> accepted and version reported
         Path v2Jar = dir.resolve("iuap-ypr-ctl-v2-1.2.3-RELEASE.jar");

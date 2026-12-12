@@ -44,6 +44,7 @@ object YprArtifactCollector {
 
     const val LOCAL_YMS_APPS_DIR_REL: String = "setup/.yms-apps"
     const val YMS_CACHE_META_FILE_NAME: String = "_cache-meta.json"
+    const val YPR_CTL_V1_ENGINE_APP_VERSION: String = "e35b7bf8"
     private val FE_VERSION_TS_FORMATTER: DateTimeFormatter = DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss")
     private val COMPACT_GSON = GsonBuilder().disableHtmlEscaping().serializeNulls().create()
     private val activeDiscBuilds: MutableSet<Path> = ConcurrentHashMap.newKeySet()
@@ -101,7 +102,8 @@ object YprArtifactCollector {
         runtimeConfig: YprProductYamlModel.YprProductConfig,
         runtimeAccessSecret: String = "",
         baselineProductSerialNum: String = "",
-        selectedModuleCodes: Collection<String> = emptyList()
+        selectedModuleCodes: Collection<String> = emptyList(),
+        legacyV1Jar: Boolean = false
     ): Path {
         val normSource = sourceDiscDirectory.toAbsolutePath().normalize()
         val discName = normSource.fileName?.toString().orEmpty().ifBlank { "disc" }
@@ -130,7 +132,8 @@ object YprArtifactCollector {
                     stagingDiscDir = stagingDir,
                     runtimeConfig = runtimeConfig,
                     rawBaselineProductSerialNum = baselineProductSerialNum,
-                    selectedModuleCodes = selectedModuleCodes
+                    selectedModuleCodes = selectedModuleCodes,
+                    legacyV1Jar = legacyV1Jar
                 )
             }
 
@@ -139,6 +142,14 @@ object YprArtifactCollector {
                 cfgWithRuntimeSecret.ymsConfig.ymsConsoleAccessSecret = runtimeAccessSecret.trim()
             }
             YprProductYamlModel.saveDiscConfig(stagingDir, cfgWithRuntimeSecret, includeSecrets = true)
+            if (legacyV1Jar) {
+                YprProductYamlModel.writeLegacyApplicationProperties(
+                    discDir = stagingDir,
+                    config = cfgWithRuntimeSecret,
+                    localYmsJsonPath = null,
+                    includeSecrets = false
+                )
+            }
             return stagingDir
         } catch (t: Throwable) {
             YonDevToolsPaths.deleteRecursivelyQuietly(stagingDir)
@@ -160,7 +171,8 @@ object YprArtifactCollector {
         stagingDiscDir: Path,
         runtimeConfig: YprProductYamlModel.YprProductConfig,
         rawBaselineProductSerialNum: String,
-        selectedModuleCodes: Collection<String> = emptyList()
+        selectedModuleCodes: Collection<String> = emptyList(),
+        legacyV1Jar: Boolean = false
     ): Path {
         val normalizedSerial = YprProductYamlModel.normalizeBaselineSerialNum(
             rawBaselineProductSerialNum,
@@ -268,7 +280,8 @@ object YprArtifactCollector {
         bridgeAndVerifyEngineApplicationPaths(
             baselineExplodedDir = targetExplodedDir,
             inspection = inspection,
-            selectedModuleCodes = selectedModuleCodes
+            selectedModuleCodes = selectedModuleCodes,
+            legacyV1Jar = legacyV1Jar
         )
 
         if (YprProductYamlModel.isAfter2605(safeShowVer)) {
@@ -436,17 +449,31 @@ object YprArtifactCollector {
 
     /**
      * Ensures every baseline module is accessible at `Application/<module>/<declaredVersion>`
-     * and verifies that every selected existing module passes the engine's exact lookup path check.
+     * (and also `Application/<module>/e35b7bf8` when running `iuap-ypr-ctl:1.0-SNAPSHOT`),
+     * then verifies that every selected existing module passes the engine's exact lookup path check.
      */
     @Throws(BusinessException::class)
     private fun bridgeAndVerifyEngineApplicationPaths(
         baselineExplodedDir: Path,
         inspection: BaselineInspection,
-        selectedModuleCodes: Collection<String>
+        selectedModuleCodes: Collection<String>,
+        legacyV1Jar: Boolean = false
     ) {
         val appRoot = baselineExplodedDir.resolve("Application")
         for ((modCode, validVerDirs) in inspection.validAppVersionDirsByModule) {
-            val preferredSource = validVerDirs.first()
+            val preferredSource = if (legacyV1Jar) {
+                validVerDirs.firstOrNull {
+                    it.fileName?.toString() == YPR_CTL_V1_ENGINE_APP_VERSION
+                } ?: validVerDirs.first()
+            } else {
+                validVerDirs.first()
+            }
+            if (legacyV1Jar) {
+                val v1EngineDir = appRoot.resolve(modCode).resolve(YPR_CTL_V1_ENGINE_APP_VERSION)
+                if (!v1EngineDir.exists()) {
+                    linkOrCopyDirectoryTree(preferredSource, v1EngineDir, null)
+                }
+            }
             val declaredVer = inspection.declaredDependencies[modCode]?.trim().orEmpty()
             if (declaredVer.isNotEmpty() && BipSqlModuleScanner.isValidSinglePathSegment(declaredVer)) {
                 val declaredVerDir = appRoot.resolve(modCode).resolve(declaredVer)
@@ -463,6 +490,14 @@ object YprArtifactCollector {
             .ifEmpty { existingModuleSet.toList() }
 
         for (modCode in modulesToVerify) {
+            if (legacyV1Jar) {
+                val v1LookupDir = appRoot.resolve(modCode).resolve(YPR_CTL_V1_ENGINE_APP_VERSION)
+                if (!isEngineReadableAppVersionDir(v1LookupDir, modCode)) {
+                    throw BusinessException(
+                        "所选已有模块 '$modCode' 在暂存基线路径 ($v1LookupDir) 下未通过引擎读取校验，为避免退化为全量应用制品已中止构建"
+                    )
+                }
+            }
             val declaredVer = inspection.declaredDependencies[modCode]?.trim().orEmpty()
             if (declaredVer.isNotEmpty() && BipSqlModuleScanner.isValidSinglePathSegment(declaredVer)) {
                 val declaredLookupDir = appRoot.resolve(modCode).resolve(declaredVer)
@@ -471,7 +506,7 @@ object YprArtifactCollector {
                         "所选已有模块 '$modCode' 在暂存基线路径 ($declaredLookupDir) 下未通过引擎读取校验，为避免退化为全量应用制品已中止构建"
                     )
                 }
-            } else {
+            } else if (!legacyV1Jar) {
                 val validVerDirs = inspection.validAppVersionDirsByModule[modCode].orEmpty()
                 if (validVerDirs.none { isEngineReadableAppVersionDir(it, modCode) }) {
                     throw BusinessException(
@@ -1015,7 +1050,8 @@ object YprArtifactCollector {
         workspaceRoot: Path,
         indicator: ProgressIndicator? = null,
         scriptSourceDirectory: Path? = null,
-        sqlModules: List<BipSqlModuleScanner.SqlScriptModule> = emptyList()
+        sqlModules: List<BipSqlModuleScanner.SqlScriptModule> = emptyList(),
+        legacyV1Jar: Boolean = false
     ) {
         Files.createDirectories(discDirectory.resolve("package"))
         Files.createDirectories(discDirectory.resolve("scripts"))
@@ -1028,7 +1064,7 @@ object YprArtifactCollector {
         }
         if (sqlModules.isNotEmpty()) {
             indicator?.text = "正在归集引擎脚本模块 (${sqlModules.size} 项)…"
-            stageSqlScriptModules(sqlModules, discDirectory)
+            stageSqlScriptModules(sqlModules, discDirectory, legacyV1Jar)
         }
 
         // 1. Sync explicit or default workspace raw script directory (preserving YPR top-level subdirs like 0270_iuap_metadata/)
@@ -1037,7 +1073,8 @@ object YprArtifactCollector {
             workspaceRoot,
             discDirectory,
             scriptSourceDirectory,
-            allowedSqlCodes
+            allowedSqlCodes,
+            legacyV1Jar
         )
 
         // 2. Sync per-module database scripts if present
@@ -1047,7 +1084,7 @@ object YprArtifactCollector {
                     syncDatabaseScripts(modDb, discDirectory.resolve("scripts/db"))
                 }
             }
-            stageBackendModulePackageDbScripts(ms, discDirectory)
+            stageBackendModulePackageDbScripts(ms, discDirectory, legacyV1Jar)
         }
 
         // 3. Pre-fetch per-application YMS `[{"treeVo": ...}]` configs (`generate/ymsjson`, `onlyModule=true`)
@@ -1063,9 +1100,11 @@ object YprArtifactCollector {
     }
 
     @JvmStatic
+    @JvmOverloads
     fun stageBackendModulePackageDbScripts(
         ms: YmsWorkspaceScanner.YmsMicroserviceProject,
-        discDirectory: Path
+        discDirectory: Path,
+        legacyV1Jar: Boolean = false
     ) {
         val safeModDir = resolveSafePackageModuleDir(discDirectory, ms.moduleName)
         val moduleScriptsDir = listOf(
@@ -1078,11 +1117,21 @@ object YprArtifactCollector {
         val pkgDbRoot = safeModDir.resolve("db")
         YonDevToolsPaths.deleteRecursivelyQuietly(pkgDbRoot)
 
-        val targetModDb = pkgDbRoot.resolve(ms.moduleName)
-        if (moduleScriptsDir.resolve("db/DBDescribe.xml").isRegularFile()) {
-            syncDatabaseScripts(moduleScriptsDir, targetModDb)
+        if (legacyV1Jar) {
+            // v1 copies `package/<mod>/db/*` directly into `Application/<mod>/.../resources/db/*`
+            val srcDbDir = if (moduleScriptsDir.resolve("db/DBDescribe.xml").isRegularFile()) {
+                moduleScriptsDir.resolve("db")
+            } else {
+                moduleScriptsDir
+            }
+            syncDatabaseScripts(srcDbDir, pkgDbRoot)
         } else {
-            syncDatabaseScripts(moduleScriptsDir, targetModDb.resolve("db"))
+            val targetModDb = pkgDbRoot.resolve(ms.moduleName)
+            if (moduleScriptsDir.resolve("db/DBDescribe.xml").isRegularFile()) {
+                syncDatabaseScripts(moduleScriptsDir, targetModDb)
+            } else {
+                syncDatabaseScripts(moduleScriptsDir, targetModDb.resolve("db"))
+            }
         }
     }
 
@@ -1152,13 +1201,17 @@ object YprArtifactCollector {
     }
 
     /**
-     * Stages each `<pkgCode>-scripts` (`<service_type>sql</service_type>`) module using the `iuap-ypr-ctl-v2` layout:
-     * `package/<code >/module.xml` + `package/<code >/db/<code >/db/...`.
+     * Stages each `<pkgCode>-scripts` (`<service_type>sql</service_type>`) module according to the active YPR engine:
+     * - **v2 (`legacyV1Jar == false`)**: `package/<code>/module.xml` + `package/<code>/db/<code>/db/...`
+     * - **v1 (`legacyV1Jar == true`)**: `package/<code>/<code>.zip` (containing `module.xml`, eliminating
+     *   `ZipException: zip END header not found` in `YPRUtils.queryModuleXmlPath`) + `package/<code>/db/...`
      */
     @JvmStatic
+    @JvmOverloads
     fun stageSqlScriptModules(
         sqlModules: List<BipSqlModuleScanner.SqlScriptModule>,
-        discDirectory: Path
+        discDirectory: Path,
+        legacyV1Jar: Boolean = false
     ): Int {
         var totalCopied = 0
         for (sqlMod in sqlModules) {
@@ -1171,18 +1224,39 @@ object YprArtifactCollector {
 
             val srcScriptsSubDir = sqlMod.moduleDir.resolve("scripts")
             val srcDbSubDir = sqlMod.moduleDir.resolve("db")
-            val targetDbDir = pkgModDir.resolve("db").resolve(code)
-            Files.createDirectories(targetDbDir)
-            totalCopied += when {
-                srcScriptsSubDir.isDirectory() && hasAnyValidSqlPayloadFile(srcScriptsSubDir) ->
-                    syncDatabaseScripts(srcScriptsSubDir, targetDbDir)
-                srcDbSubDir.isDirectory() && hasAnyValidSqlPayloadFile(srcDbSubDir) ->
-                    syncDatabaseScripts(srcDbSubDir, targetDbDir.resolve("db"))
-                srcScriptsSubDir.isDirectory() ->
-                    syncDatabaseScripts(srcScriptsSubDir, targetDbDir)
-                srcDbSubDir.isDirectory() ->
-                    syncDatabaseScripts(srcDbSubDir, targetDbDir.resolve("db"))
-                else -> 0
+            if (legacyV1Jar) {
+                val targetDbDir = pkgModDir.resolve("db")
+                Files.createDirectories(targetDbDir)
+                val nestedScriptsDb = srcScriptsSubDir.resolve("db")
+                totalCopied += when {
+                    nestedScriptsDb.isDirectory() && hasAnyValidSqlPayloadFile(nestedScriptsDb) ->
+                        syncDatabaseScripts(nestedScriptsDb, targetDbDir)
+                    srcDbSubDir.isDirectory() && hasAnyValidSqlPayloadFile(srcDbSubDir) ->
+                        syncDatabaseScripts(srcDbSubDir, targetDbDir)
+                    srcScriptsSubDir.isDirectory() && hasAnyValidSqlPayloadFile(srcScriptsSubDir) ->
+                        syncDatabaseScripts(srcScriptsSubDir, targetDbDir)
+                    nestedScriptsDb.isDirectory() ->
+                        syncDatabaseScripts(nestedScriptsDb, targetDbDir)
+                    srcDbSubDir.isDirectory() ->
+                        syncDatabaseScripts(srcDbSubDir, targetDbDir)
+                    srcScriptsSubDir.isDirectory() ->
+                        syncDatabaseScripts(srcScriptsSubDir, targetDbDir)
+                    else -> 0
+                }
+            } else {
+                val targetDbDir = pkgModDir.resolve("db").resolve(code)
+                Files.createDirectories(targetDbDir)
+                totalCopied += when {
+                    srcScriptsSubDir.isDirectory() && hasAnyValidSqlPayloadFile(srcScriptsSubDir) ->
+                        syncDatabaseScripts(srcScriptsSubDir, targetDbDir)
+                    srcDbSubDir.isDirectory() && hasAnyValidSqlPayloadFile(srcDbSubDir) ->
+                        syncDatabaseScripts(srcDbSubDir, targetDbDir.resolve("db"))
+                    srcScriptsSubDir.isDirectory() ->
+                        syncDatabaseScripts(srcScriptsSubDir, targetDbDir)
+                    srcDbSubDir.isDirectory() ->
+                        syncDatabaseScripts(srcDbSubDir, targetDbDir.resolve("db"))
+                    else -> 0
+                }
             }
 
             val srcModuleXml = sqlMod.moduleDir.resolve("module.xml")
@@ -1196,7 +1270,16 @@ object YprArtifactCollector {
 </module>
 """
             }
-            Files.writeString(pkgModDir.resolve("module.xml"), moduleXmlContent, StandardCharsets.UTF_8)
+            if (legacyV1Jar) {
+                val sqlZip = pkgModDir.resolve("$code.zip")
+                ZipOutputStream(Files.newOutputStream(sqlZip), StandardCharsets.UTF_8).use { zos ->
+                    zos.putNextEntry(ZipEntry("module.xml"))
+                    zos.write(moduleXmlContent.toByteArray(StandardCharsets.UTF_8))
+                    zos.closeEntry()
+                }
+            } else {
+                Files.writeString(pkgModDir.resolve("module.xml"), moduleXmlContent, StandardCharsets.UTF_8)
+            }
         }
         return totalCopied
     }
@@ -1208,14 +1291,16 @@ object YprArtifactCollector {
         workspaceRoot: Path,
         discDirectory: Path,
         scriptSourceDirectory: Path? = null,
-        allowedSqlModuleCodes: Set<String>? = null
+        allowedSqlModuleCodes: Set<String>? = null,
+        legacyV1Jar: Boolean = false
     ) {
         if (scriptSourceDirectory != null) {
             syncExternalScriptSourceToDisc(
                 scriptSourceDirectory,
                 discDirectory,
                 workspaceRoot,
-                allowedSqlModuleCodes
+                allowedSqlModuleCodes,
+                legacyV1Jar
             )
         } else {
             val rawScriptsDir = workspaceRoot.resolve("scripts")
@@ -1237,7 +1322,8 @@ object YprArtifactCollector {
         scriptSourceDir: Path?,
         discDirectory: Path,
         workspaceRoot: Path? = null,
-        allowedSqlModuleCodes: Set<String>? = null
+        allowedSqlModuleCodes: Set<String>? = null,
+        legacyV1Jar: Boolean = false
     ): Int {
         if (scriptSourceDir == null) return 0
         val normalizedSrc = scriptSourceDir.toAbsolutePath().normalize()
@@ -1257,7 +1343,7 @@ object YprArtifactCollector {
             if (allowedSqlModuleCodes != null && sqlMod.moduleCode !in allowedSqlModuleCodes) {
                 return 0
             }
-            return stageSqlScriptModules(listOf(sqlMod), discDirectory)
+            return stageSqlScriptModules(listOf(sqlMod), discDirectory, legacyV1Jar)
         }
         val targetScriptsDir = discDirectory.resolve("scripts").toAbsolutePath().normalize()
         if (normalizedSrc == targetScriptsDir || targetScriptsDir.startsWith(normalizedSrc)) {
