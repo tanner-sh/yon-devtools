@@ -1,0 +1,14 @@
+<svg width="40" height="40" viewBox="0 0 40 40" fill="none" xmlns="http://www.w3.org/2000/svg">
+    <defs>
+        <linearGradient id="yonBgDark" x1="4" y1="2" x2="36" y2="38" gradientUnits="userSpaceOnUse">
+            <stop offset="0%" stop-color="#3B82F6"/>
+            <stop offset="55%" stop-color="#2563EB"/>
+            <stop offset="100%" stop-color="#06B6D4"/>
+        </linearGradient>
+    </defs>
+    <rect x="2" y="2" width="36" height="36" rx="9" fill="url(#yonBgDark)"/>
+    <rect x="2.5" y="2.5" width="35" height="35" rx="8.5" stroke="#FFFFFF" stroke-opacity="0.24"/>
+    <path d="M11.5 16L7.5 20L11.5 24" stroke="#E0F2FE" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
+    <path d="M28.5 16L32.5 20L28.5 24" stroke="#E0F2FE" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
+    <path d="M14 11.5L20 19.5L26 11.5M20 19.5V29" stroke="#FFFFFF" stroke-width="3.4" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

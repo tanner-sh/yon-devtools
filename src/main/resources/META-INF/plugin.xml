@@ -225,12 +225,20 @@
     </actions>
 
     <change-notes><![CDATA[
-      <h3>2.0.0-SNAPSHOT</h3>
+      <h3>2.0.0</h3>
+      <ul>
+          <li>Rebranded as <b>Yon DevTools</b>, unifying classic UAP / NC6x / NCC and YonBIP Flagship Edition workflows.</li>
+          <li>Upgraded baseline to Java 21 and IntelliJ IDEA 2024.3+ (no upper bound).</li>
+          <li>Rebuilt plugin UI with Kotlin UI DSL v2, integrated settings under <i>Settings -&gt; Tools -&gt; Yon DevTools</i>, added the multi-tab bottom tool window (log watcher + i18n search), and wired Action search into Search Everywhere.</li>
+          <li>Removed bundled third-party runtime JARs and fonts; switched data dictionary PDF export to IDE built-in JCEF rendering (package size ~1 MB).</li>
+          <li>Added native YonBIP Flagship Edition support: project-scoped Maven/npm dependency management, local YMS microservice deployment &amp; debugging, isolated Chrome CDP debugging with automatic RDBGA injection, platform script download, and YPR/QP build center.</li>
+      </ul>
+      <h4>中文更新说明</h4>
       <ul>
           <li>产品正式升级更名为 <b>Yon DevTools</b>，统一覆盖传统 UAP / NC6x / NCC 与 YonBIP 旗舰版双栈研发场景。</li>
           <li>Java 基线升级到 21，最低支持 IntelliJ IDEA 2024.3。</li>
           <li>基于 Kotlin UI DSL v2 全面重构插件 UI，移除旧版 Swing .form 与原生文件选择器，对齐 IDEA 原生交互规范。</li>
-          <li>集成配置接入 IDE Settings (Tools -> Yon DevTools)，整合底部 Yon DevTools 多标签工具窗口（日志监控 + 多语编辑器直跳检索），并将 Action 搜索接入 Search Everywhere。</li>
+          <li>集成配置接入 IDE Settings (Tools -&gt; Yon DevTools)，整合底部 Yon DevTools 多标签工具窗口（日志监控 + 多语编辑器直跳检索），并将 Action 搜索接入 Search Everywhere。</li>
           <li>移除全部外部运行时第三方 JAR 与内置字体包，基于 IDEA 内置 JCEF 渲染导出数据字典 PDF，安装包体积缩减至 ~1 MB。</li>
           <li>新增 YonBIP 旗舰版全流程原生支持（零全局环境污染、零外部 SDK 提取）：项目级 Maven/npm 依赖托管、本地 YMS 微服务部署与 Debug、独立 Chrome CDP 自动注入 RDBGA 联调、平台脚本下载抽取及 YPR 安装盘/QP 补丁构建中心。</li>
       </ul>
@@ -238,15 +246,31 @@
     </change-notes>
 
     <description><![CDATA[
-      <b>Yon DevTools</b> (formerly uap-dev) is an IntelliJ IDEA plugin for UAP, NC65, NC6x, NCC, and YonBIP Flagship Edition development.<br>
-      一款面向 UAP、NC65、NC6x、NCC 及 YonBIP 旗舰版开发场景的 IntelliJ IDEA 效率插件。<br>
-      提供模块与组件创建、开发环境配置、补丁与脚本导出、数据字典生成、
-      多语检索、运行配置、日志查看，以及旗舰版前后端依赖托管、本地 YMS 微服务联调调试、平台脚本下载和 YPR 制盘/补丁构建等核心能力。<br>
       <p>
-        支持在项目级别保存 NC Home、数据源及 YonBIP 旗舰版联调设置，帮助开发者减少重复配置和手工文件操作。
+        <b>Yon DevTools</b> (formerly <code>uap-dev</code>) is an IntelliJ IDEA productivity plugin built for
+        <b>UAP / NC65 / NC6x / NCC</b> and <b>YonBIP Flagship Edition</b> dual-stack enterprise development.
+        It stores NC Home, data sources, and YonBIP workspace settings per project under
+        <i>Settings -&gt; Tools -&gt; Yon DevTools</i> to minimize repetitive configuration and manual file operations.
       </p>
+      <h3>Key Features</h3>
+      <ul>
+        <li><b>Classic UAP / NC6x / NCC Development:</b> Create or convert standard UAP modules and business components, manage module libraries, sync UPM &amp; action/privilege XML configs to NC Home, generate Server &amp; Client debug run configurations, export standard patches and SQL scripts, generate database data dictionaries (Markdown / PDF / HTML), search NCC Actions in Search Everywhere, and inspect logs &amp; i18n bundles in the bottom tool window.</li>
+        <li><b>YonBIP Flagship Edition (Zero Global Pollution):</b> Project-scoped Maven and npm dependency management, one-click local YMS microservice deployment and native IDEA debugging, isolated frontend dev server console, standalone Chrome CDP launch with automatic <code>rdbga</code> routing cookie injection, platform script &amp; metadata download, and a visual <code>product.yaml</code> / YPR &amp; QP patch build center.</li>
+      </ul>
       <p>
-        <i>注：本插件为第三方开源社区开发辅助工具，非用友官方出品。（Note: Independent community-driven developer tool, not an official Yonyou product.）</i>
+        <i>Disclaimer: This plugin is an independent open-source community developer tool and is not an official Yonyou product.</i>
+      </p>
+      <hr/>
+      <p>
+        <b>Yon DevTools</b>（原名 <code>uap-dev</code>）是一款面向 <b>UAP、NC65、NC6x、NCC</b> 及 <b>YonBIP 旗舰版</b> 双栈研发场景的 IntelliJ IDEA 效率插件。
+        支持在项目级别保存 NC Home、数据源及 YonBIP 旗舰版联调设置（<code>Settings -&gt; Tools -&gt; Yon DevTools</code>），帮助开发者减少重复配置和手工文件操作。
+      </p>
+      <ul>
+        <li><b>传统 UAP / NC6x / NCC 开发：</b>模块与组件创建转换、类库自动绑定、UPM 与鉴权/Action XML 一键同步、Server/Client 调试配置生成、标准补丁与预置 SQL 导出、数据字典导出（Markdown / PDF / HTML）、Search Everywhere 检索 Action 直跳源码、底部日志监控与多语资源检索工具窗口。</li>
+        <li><b>YonBIP 旗舰版开发（零全局污染）：</b>项目级 Maven/npm 依赖托管与源码同步、本地 YMS 微服务部署与原生 Debug、前端本地调试控制台、独立 Chrome CDP 自动注入 <code>rdbga</code> 联调、平台脚本/元数据下载抽取及 <code>product.yaml</code> / YPR 制盘与 QP 补丁构建中心。</li>
+      </ul>
+      <p>
+        <i>注：本插件为第三方开源社区开发辅助工具，非用友官方出品。</i>
       </p>
     ]]></description>
 
@@ -298,5 +322,5 @@
     <depends optional="true" config-file="yon-devtools-maven.xml">org.jetbrains.idea.maven</depends>
     <name>Yon DevTools</name>
     <vendor email="bianhuakai1994@gmail.com" url="https://tanner-sh.github.io/home/">tanner</vendor>
-    <version>2.0.0-SNAPSHOT</version>
+    <version>2.0.0</version>
 </idea-plugin>

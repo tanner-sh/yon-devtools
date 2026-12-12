@@ -14,7 +14,7 @@ plugins {
 }
 
 group = "com.tanner"
-version = "2.0.0-SNAPSHOT"
+version = "2.0.0"
 
 repositories {
     mavenCentral()
@@ -79,12 +79,20 @@ intellijPlatform {
             untilBuild = provider { null }
         }
         changeNotes = """
-            <h3>2.0.0-SNAPSHOT</h3>
+            <h3>2.0.0</h3>
+            <ul>
+                <li>Rebranded as <b>Yon DevTools</b>, unifying classic UAP / NC6x / NCC and YonBIP Flagship Edition workflows.</li>
+                <li>Upgraded baseline to Java 21 and IntelliJ IDEA 2024.3+ (no upper bound).</li>
+                <li>Rebuilt plugin UI with Kotlin UI DSL v2, integrated settings under <i>Settings -&gt; Tools -&gt; Yon DevTools</i>, added the multi-tab bottom tool window (log watcher + i18n search), and wired Action search into Search Everywhere.</li>
+                <li>Removed bundled third-party runtime JARs and fonts; switched data dictionary PDF export to IDE built-in JCEF rendering (package size ~1 MB).</li>
+                <li>Added native YonBIP Flagship Edition support: project-scoped Maven/npm dependency management, local YMS microservice deployment &amp; debugging, isolated Chrome CDP debugging with automatic RDBGA injection, platform script download, and YPR/QP build center.</li>
+            </ul>
+            <h4>中文更新说明</h4>
             <ul>
                 <li>产品正式升级更名为 <b>Yon DevTools</b>，统一覆盖传统 UAP / NC6x / NCC 与 YonBIP 旗舰版双栈研发场景。</li>
                 <li>Java 基线升级到 21，最低支持 IntelliJ IDEA 2024.3。</li>
                 <li>基于 Kotlin UI DSL v2 全面重构插件 UI，移除旧版 Swing .form 与原生文件选择器，对齐 IDEA 原生交互规范。</li>
-                <li>集成配置接入 IDE Settings (Tools -> Yon DevTools)，整合底部 Yon DevTools 多标签工具窗口（日志监控 + 多语编辑器直跳检索），并将 Action 搜索接入 Search Everywhere。</li>
+                <li>集成配置接入 IDE Settings (Tools -&gt; Yon DevTools)，整合底部 Yon DevTools 多标签工具窗口（日志监控 + 多语编辑器直跳检索），并将 Action 搜索接入 Search Everywhere。</li>
                 <li>移除全部外部运行时第三方 JAR 与内置字体包，基于 IDEA 内置 JCEF 渲染导出数据字典 PDF，安装包体积缩减至 ~1 MB。</li>
                 <li>新增 YonBIP 旗舰版全流程原生支持（零全局环境污染、零外部 SDK 提取）：项目级 Maven/npm 依赖托管、本地 YMS 微服务部署与 Debug、独立 Chrome CDP 自动注入 RDBGA 联调、平台脚本下载抽取及 YPR 安装盘/QP 补丁构建中心。</li>
             </ul>
