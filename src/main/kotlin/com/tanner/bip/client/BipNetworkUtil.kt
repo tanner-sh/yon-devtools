@@ -68,16 +68,4 @@ object BipNetworkUtil {
             false
         }
     }
-
-    @JvmStatic
-    fun findAvailablePortFrom(startPort: Int, maxAttempts: Int = 100): Int {
-        var port = startPort.coerceIn(1024, 65500)
-        repeat(maxAttempts) {
-            if (isLocalPortAvailable(port)) {
-                return port
-            }
-            port++
-        }
-        return ServerSocket(0).use { it.localPort }
-    }
 }

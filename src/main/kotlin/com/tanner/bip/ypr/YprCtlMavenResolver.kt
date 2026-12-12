@@ -195,14 +195,30 @@ object YprCtlMavenResolver {
 
         val primaryCached = computeLocalRepoJarPath(localRepo, primary.version, primary.artifactId)
         if (primaryCached.isRegularFile()) {
-            LOG.info("Using cached YPR kernel ${primary.coordinates}: ${describeResolvedKernel(primaryCached)}")
-            return primaryCached
+            val cachedInspection = inspectYprCtlJar(primaryCached)
+            if (cachedInspection.validV2Jar) {
+                LOG.info("Using cached YPR kernel ${primary.coordinates}: ${describeResolvedKernel(primaryCached)}")
+                return primaryCached
+            }
+            LOG.warn(
+                "Cached YPR kernel ${primary.coordinates} is invalid (${cachedInspection.failureReason}); " +
+                    "deleting corrupted cache $primaryCached and re-downloading"
+            )
+            runCatching { Files.deleteIfExists(primaryCached) }
         }
 
         val (downloaded, tail) = downloader(primary, primaryCached)
         if (downloaded && primaryCached.isRegularFile()) {
-            LOG.info("Downloaded YPR kernel ${primary.coordinates}: ${describeResolvedKernel(primaryCached)}")
-            return primaryCached
+            val downloadedInspection = inspectYprCtlJar(primaryCached)
+            if (downloadedInspection.validV2Jar) {
+                LOG.info("Downloaded YPR kernel ${primary.coordinates}: ${describeResolvedKernel(primaryCached)}")
+                return primaryCached
+            }
+            runCatching { Files.deleteIfExists(primaryCached) }
+            throw BusinessException(
+                "拉取到的制盘内核 ${primary.coordinates} 校验失败（文件可能已损坏或被代理/认证页替换）：${downloadedInspection.failureReason}。" +
+                    "\n已自动清理损坏缓存，请检查 Maven 私服配置与网络状态后重试，或在旗舰版设置页手动指定本地 iuap-ypr-ctl-v2 JAR 路径。"
+            )
         }
 
         val tailBlock = if (tail.isNotBlank()) "\n$tail" else ""

@@ -214,13 +214,6 @@ object BipEndpointResolver {
         return "$base/iuap-yms-manage/app-manage/v3/baremetal/queryNodeMappingByApp?envCode=$env"
     }
 
-    @JvmStatic
-    fun buildEngineScriptDownloadUrl(workbenchOrigin: String, projectCode: String): String {
-        val base = normalizeOrigin(workbenchOrigin)
-        val encoded = URLEncoder.encode(projectCode.trim(), StandardCharsets.UTF_8)
-        return "$base/iuap-apcom-migration/project/git_upload/yds/download?projectCode=$encoded"
-    }
-
     private fun isDefaultPort(scheme: String, port: Int): Boolean =
         (scheme == "http" && port == 80) || (scheme == "https" && port == 443)
 }

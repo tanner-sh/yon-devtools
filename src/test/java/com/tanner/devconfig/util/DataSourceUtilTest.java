@@ -36,6 +36,23 @@ public class DataSourceUtilTest {
                 () -> DataSourceUtil.resolveConnectionUrl(meta, driver, "other-host", "", ""));
     }
 
+    @Test
+    public void multiAddressOracleDescriptorIsPreservedWhenUnmodifiedAndRejectedOnSingleHostEdit() throws Exception {
+        String multiAddrUrl = "jdbc:oracle:thin:@(DESCRIPTION=(ADDRESS_LIST=" +
+                "(ADDRESS=(PROTOCOL=TCP)(HOST=10.0.0.1)(PORT=1521))" +
+                "(ADDRESS=(PROTOCOL=TCP)(HOST=10.0.0.2)(PORT=1521)))" +
+                "(CONNECT_DATA=(SERVICE_NAME=orcl)))";
+        DataSourceMeta meta = new DataSourceMeta();
+        meta.setDriverClassName("oracle.jdbc.OracleDriver");
+        meta.setDatabaseUrl(multiAddrUrl);
+        DriverInfo driver = driver("oracle.jdbc.OracleDriver", "jdbc:oracle:thin:@localhost:1521:orcl");
+
+        assertEquals(multiAddrUrl,
+                DataSourceUtil.resolveConnectionUrl(meta, driver, "10.0.0.1", "1521", "orcl"));
+        org.junit.Assert.assertThrows(BusinessException.class,
+                () -> DataSourceUtil.resolveConnectionUrl(meta, driver, "10.0.0.9", "1521", "orcl"));
+    }
+
     private DriverInfo driver(String driverClass, String url) {
         DriverInfo driver = new DriverInfo();
         driver.setDriverClass(driverClass);

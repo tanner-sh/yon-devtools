@@ -26,7 +26,6 @@ import kotlin.io.path.isRegularFile
 
 object BipFrontendDepsService {
 
-    const val NPMRC_FILE_NAME: String = ".npmrc"
     private const val YONYOU_NPM_PROBE_PACKAGE: String = "ynpm-tool"
     private const val PROBE_CACHE_TTL_MS: Long = 5 * 60 * 1000L
 
@@ -128,24 +127,6 @@ object BipFrontendDepsService {
         }
         cachedPublicNpmProbe = now to reachable
         return reachable
-    }
-
-    @JvmStatic
-    fun upsertProjectNpmrc(feDir: Path, registryUrl: String): Path {
-        val normalizedRegistry = registryUrl.trim().ifEmpty { BipProjectSettings.DEFAULT_NPM_REGISTRY_URL }
-        val npmrcPath = feDir.resolve(NPMRC_FILE_NAME)
-        val existing = if (npmrcPath.isRegularFile()) {
-            Files.readString(npmrcPath, StandardCharsets.UTF_8)
-        } else {
-            ""
-        }
-        val updated = mergeRegistryLine(existing, normalizedRegistry)
-        Files.createDirectories(feDir)
-        Files.writeString(npmrcPath, updated, StandardCharsets.UTF_8)
-        runCatching {
-            LocalFileSystem.getInstance().refreshAndFindFileByNioFile(npmrcPath)?.refresh(false, false)
-        }
-        return npmrcPath
     }
 
     @JvmStatic
@@ -540,27 +521,6 @@ object BipFrontendDepsService {
             fallbackRegistry = fallbackRegistry,
             projectDisposed = projectDisposed
         )
-
-    @JvmStatic
-    @JvmOverloads
-    @Throws(BusinessException::class)
-    fun installFrontendProjectInConsole(
-        project: Project,
-        feProject: BipFrontendProjectScanner.FeProjectInfo,
-        registryPlan: ResolvedNpmRegistryPlan? = null,
-        onComplete: ((Int) -> Unit)? = null
-    ) {
-        installFrontendProjectInConsoleWithOutcome(
-            project = project,
-            feProject = feProject,
-            registryPlan = registryPlan,
-            onComplete = if (onComplete != null) {
-                { outcome -> onComplete(if (outcome.isNormalExit) outcome.exitCode else -1) }
-            } else {
-                null
-            }
-        )
-    }
 
     @JvmStatic
     @JvmOverloads

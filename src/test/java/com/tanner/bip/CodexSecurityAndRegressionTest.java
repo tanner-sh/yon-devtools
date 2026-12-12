@@ -411,6 +411,20 @@ public class CodexSecurityAndRegressionTest {
                 Files.isRegularFile(sharedJar));
         assertTrue("External shared module behind symlinked `modules` parent must survive!",
                 Files.isRegularFile(sharedModXml));
+
+        // 6. Directory named `yms-home` containing ONLY `external/lib` (no strong YMS markers) MUST be rejected!
+        Path externalLibOnlyYmsHome = Files.createDirectories(tempFolder.newFolder("yms-extlib-only-parent").toPath().resolve("yms-home"));
+        Path manualJar = Files.writeString(
+                Files.createDirectories(externalLibOnlyYmsHome.resolve("external/lib")).resolve("manual-driver.jar"),
+                "manual-jar",
+                StandardCharsets.UTF_8
+        );
+        try {
+            YmsHomeDeployService.INSTANCE.cleanYmsHomeDirectory(externalLibOnlyYmsHome, projectRoot, tempFolder.getRoot().toPath().getParent());
+            fail("Directory named yms-home with only external/lib must not pass YMS cleanup check");
+        } catch (BusinessException expected) {
+            assertTrue("Manually maintained external/lib/manual-driver.jar must survive!", Files.isRegularFile(manualJar));
+        }
     }
 
     private static void writeLangJar(Path jarFile, String entryName, String content) throws Exception {

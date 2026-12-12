@@ -313,6 +313,25 @@ public class EngineScriptDownloaderTest {
             assertTrue(Files.isRegularFile(existing));
             assertEquals("select 1;", Files.readString(existing, StandardCharsets.UTF_8));
         }
+
+        // 3. Only status.json (root or nested) must NOT replace existing scripts
+        byte[] statusJsonOnly = createZip("status.json", "{\"status\":\"empty\"}");
+        try {
+            EngineScriptDownloader.extractAndReplaceTargetSafely(statusJsonOnly, target, root, "demo", true);
+            fail("ZIP containing only status.json must be rejected");
+        } catch (BusinessException expected) {
+            assertTrue(Files.isRegularFile(existing));
+            assertEquals("select 1;", Files.readString(existing, StandardCharsets.UTF_8));
+        }
+
+        byte[] nestedStatusOnly = createZip("meta/status.json", "{\"code\":500,\"msg\":\"no scripts\"}");
+        try {
+            EngineScriptDownloader.extractAndReplaceTargetSafely(nestedStatusOnly, target, root, "demo", true);
+            fail("ZIP containing only meta/status.json must be rejected");
+        } catch (BusinessException expected) {
+            assertTrue(Files.isRegularFile(existing));
+            assertEquals("select 1;", Files.readString(existing, StandardCharsets.UTF_8));
+        }
     }
 
     private byte[] createZip(String... pathAndContentPairs) throws Exception {

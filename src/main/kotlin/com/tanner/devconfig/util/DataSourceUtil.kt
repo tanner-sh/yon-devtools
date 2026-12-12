@@ -282,6 +282,9 @@ object DataSourceUtil {
         if (originalParts[0] == null) {
             throw BusinessException("无法使用主机、端口和库名编辑当前 JDBC 地址")
         }
+        if (ToolUtils.hasMultipleDescriptorAddresses(template)) {
+            throw BusinessException("当前为多地址 Oracle 连接串，无法使用单个主机/端口字段临时修改")
+        }
         return ToolUtils.getJDBCUrl(template, database, host, port)
     }
 

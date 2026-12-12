@@ -18,9 +18,11 @@ import com.tanner.base.YonDevToolsPaths
 import com.tanner.base.YonProjectStackDetector
 import com.tanner.bip.config.BipDevConfigurable
 import com.tanner.bip.config.BipProjectSettings
+import com.tanner.bip.yms.ChromeCdpLauncher
 import com.tanner.devconfig.UapDevConfigurable
 import java.nio.file.Files
 import java.nio.file.Path
+import javax.swing.JButton
 import javax.swing.JComponent
 import kotlin.io.path.exists
 import kotlin.io.path.isDirectory
@@ -132,9 +134,10 @@ class YonDevToolsOverviewConfigurable(private val project: Project) : Searchable
                     button("打开目录") {
                         openDirectoryOrParent(chromeProfileDir)
                     }
-                    button("清理缓存") {
-                        cleanChromeCache(chromeProfileDir, chromeStatusLabel)
-                    }
+                    var cleanChromeBtn: JButton? = null
+                    cleanChromeBtn = button("清理缓存") {
+                        cleanChromeCache(chromeProfileDir, chromeStatusLabel, cleanChromeBtn)
+                    }.component
                 }
                 row {
                     cell(chromeStatusLabel)
@@ -179,24 +182,43 @@ class YonDevToolsOverviewConfigurable(private val project: Project) : Searchable
         }
     }
 
-    private fun cleanChromeCache(chromeDir: Path, statusLabel: JBLabel) {
+    private fun cleanChromeCache(chromeDir: Path, statusLabel: JBLabel, triggerButton: JButton? = null) {
         if (!chromeDir.exists()) {
             UapNotifications.info(project, "无需清理", "当前项目尚未生成独立联调 Chrome 缓存目录")
             return
         }
         val confirmed = MessageDialogBuilder.yesNo(
             "清理联调 Chrome 缓存",
-            "确定要清理当前项目的独立联调浏览器缓存目录吗？（请先关闭联调 Chrome 窗口）\n$chromeDir"
+            "确定要清理当前项目的独立联调浏览器缓存与自动缓存的会话数据吗？（请先关闭联调 Chrome 窗口）\n$chromeDir"
         ).yesText("清理").noText("取消").asWarning().ask(rootComponent)
         if (!confirmed) return
 
-        YonDevToolsPaths.deleteRecursivelyQuietly(chromeDir)
-        statusLabel.text = formatPathStatus(chromeDir)
-        if (!Files.exists(chromeDir)) {
-            UapNotifications.info(project, "联调缓存已清理", chromeDir.toString())
-        } else {
-            UapNotifications.warn(project, "部分文件正在使用中", "请先关闭联调 Chrome 浏览器窗口后再重试")
-        }
+        UapBackgroundTasks.runModalSafe(
+            project = project,
+            isDisposedCheck = { rootComponent == null },
+            onUiPrepare = { triggerButton?.isEnabled = false },
+            onUiRestore = { triggerButton?.isEnabled = true },
+            backgroundWork = {
+                ChromeCdpLauncher.cleanProjectChromeProfile(project)
+                !Files.exists(chromeDir)
+            },
+            onSuccess = { removed ->
+                statusLabel.text = formatPathStatus(chromeDir)
+                if (removed) {
+                    UapNotifications.info(project, "联调缓存已清理", chromeDir.toString())
+                } else {
+                    UapNotifications.warn(project, "部分文件正在使用中", "请先关闭联调 Chrome 浏览器窗口后再重试")
+                }
+            },
+            onFailure = { err ->
+                statusLabel.text = formatPathStatus(chromeDir)
+                UapNotifications.warn(
+                    project,
+                    "无法清理联调缓存",
+                    err.message?.takeIf { it.isNotBlank() } ?: err.javaClass.simpleName
+                )
+            }
+        )
     }
 
     override fun isModified(): Boolean = false

@@ -182,24 +182,6 @@ object BipProcessConsoleRunner {
         )
 
     @JvmStatic
-    fun runInRunToolWindowWithOutcome(
-        project: Project,
-        tabTitle: String,
-        commandLine: GeneralCommandLine,
-        onTerminated: ((exitCode: Int, stoppedByUser: Boolean) -> Unit)? = null
-    ): TrackedOSProcessHandler =
-        runInRunToolWindowWithProcessOutcome(
-            project = project,
-            tabTitle = tabTitle,
-            commandLine = commandLine,
-            onCompleted = if (onTerminated != null) {
-                { outcome -> onTerminated(outcome.exitCode, outcome.isCancelledOrDetached) }
-            } else {
-                null
-            }
-        )
-
-    @JvmStatic
     fun runInRunToolWindowWithProcessOutcome(
         project: Project,
         tabTitle: String,

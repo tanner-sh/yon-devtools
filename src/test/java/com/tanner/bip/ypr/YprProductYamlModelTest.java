@@ -335,4 +335,49 @@ public class YprProductYamlModelTest {
         );
         assertFalse(Files.exists(externalVictim.resolve("product.yaml")));
     }
+
+    @Test
+    public void malformedStandardXmlThrowsBusinessExceptionAndPreservesOriginalFile() throws Exception {
+        Path discDir = tempFolder.newFolder("malformed-standard-xml-disc").toPath();
+        Path xmlPath = discDir.resolve(YprProductYamlModel.STANDARD_DEPLOY_XML_REL);
+        Files.createDirectories(xmlPath.getParent());
+        String brokenXml = "<deployments><deployment><module name=\"a\"></deployments>";
+        Files.writeString(xmlPath, brokenXml, StandardCharsets.UTF_8);
+
+        try {
+            YprProductYamlModel.ensureStandardDeploymentXml(discDir, List.of("mod-a", "mod-b"), "c.5.0.2507");
+            org.junit.Assert.fail("Expected BusinessException when existing standard.xml cannot be parsed");
+        } catch (com.tanner.base.BusinessException expected) {
+            assertTrue(expected.getMessage().contains("standard.xml"));
+        }
+        assertEquals("Original broken standard.xml must remain untouched", brokenXml, Files.readString(xmlPath, StandardCharsets.UTF_8));
+    }
+
+    @Test
+    public void canSafelyClearPlaintextSecretRequiresMatchingAccountCredential() {
+        // Account B in product.yaml must NOT be cleared just because Account A has a saved active secret
+        assertFalse(com.tanner.bip.ypr.ui.YprDiscCenterDialog.canSafelyClearPlaintextSecret(
+                new kotlin.Pair<>("ak-account-B", "secret-B"),
+                "",
+                "secret-A"
+        ));
+        // Account B in product.yaml CAN be cleared when Account B itself has a saved secret
+        assertTrue(com.tanner.bip.ypr.ui.YprDiscCenterDialog.canSafelyClearPlaintextSecret(
+                new kotlin.Pair<>("ak-account-B", "secret-B"),
+                "secret-B",
+                ""
+        ));
+        // Blank AK in product.yaml must NOT be cleared if active secret differs
+        assertFalse(com.tanner.bip.ypr.ui.YprDiscCenterDialog.canSafelyClearPlaintextSecret(
+                new kotlin.Pair<>("", "secret-B"),
+                "",
+                "secret-A"
+        ));
+        // Blank AK in product.yaml CAN be cleared only when active secret matches exact file secret
+        assertTrue(com.tanner.bip.ypr.ui.YprDiscCenterDialog.canSafelyClearPlaintextSecret(
+                new kotlin.Pair<>("", "secret-B"),
+                "",
+                "secret-B"
+        ));
+    }
 }

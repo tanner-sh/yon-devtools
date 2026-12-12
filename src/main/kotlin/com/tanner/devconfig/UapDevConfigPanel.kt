@@ -921,6 +921,9 @@ class UapDevConfigPanel(
         }
         invalidateModules()
         isLibSynced = false
+        manualSyncedUnsavedChange = false
+        savedLibrarySnapshot = null
+        savedSyncedSnapshot = null
         dataSourceDirty = false
         modulesDirty = false
         return if (hadSavedHome) SaveOutcome.CLEARED_HOME else SaveOutcome.NO_OP

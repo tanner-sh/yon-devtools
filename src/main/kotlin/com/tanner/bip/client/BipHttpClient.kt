@@ -107,19 +107,6 @@ object BipHttpClient {
     @JvmOverloads
     @Throws(BusinessException::class)
     fun postJsonWithAkSk(
-        project: Project,
-        rawUrl: String,
-        jsonBody: String,
-        extraHeaders: Map<String, String> = emptyMap()
-    ): String {
-        val (ak, sk) = requireAkSk(project)
-        return postJsonWithAkSk(rawUrl, jsonBody, ak, sk, extraHeaders)
-    }
-
-    @JvmStatic
-    @JvmOverloads
-    @Throws(BusinessException::class)
-    fun postJsonWithAkSk(
         rawUrl: String,
         jsonBody: String,
         accessKey: String,
@@ -144,35 +131,6 @@ object BipHttpClient {
             throw BusinessException("请求平台接口失败 (HTTP ${resp.statusCode()}): ${resp.body().take(300)}")
         }
         return resp.body()
-    }
-
-    @JvmStatic
-    @Throws(BusinessException::class)
-    fun downloadBytesWithAkSk(
-        project: Project,
-        rawUrl: String,
-        extraHeaders: Map<String, String> = emptyMap()
-    ): BinaryResponse {
-        if (BipEndpointResolver.requiresSessionCookie(rawUrl)) {
-            throw BusinessException("该工作台接口不支持 AK/SK (YYCToken) 鉴权，必须使用工作台登录会话 Cookie (yht_access_token)")
-        }
-        val (ak, sk) = requireAkSk(project)
-        val translatedUrl = BipEndpointResolver.translateEndpointUrl(rawUrl, BipEndpointResolver.AuthMode.AK_SK)
-        val initialUri = URI.create(translatedUrl)
-        val resp = executeWithControlledRedirects(
-            initialUri = initialUri,
-            method = "GET",
-            bodyBytes = null,
-            timeout = Duration.ofMinutes(3),
-            baseHeaders = extraHeaders,
-            perHopAuthHeaders = { hopUri ->
-                mapOf(YycTokenSigner.HEADER_YYC_TOKEN to YycTokenSigner.signUri(ak, sk, hopUri))
-            },
-            allowCrossOriginWithoutAuth = false,
-            handler = HttpResponse.BodyHandlers.ofByteArray()
-        )
-        val contentType = resp.headers().firstValue("content-type").orElse("")
-        return BinaryResponse(resp.statusCode(), contentType, resp.body())
     }
 
     @JvmStatic
@@ -231,34 +189,6 @@ object BipHttpClient {
         )
         val contentType = resp.headers().firstValue("content-type").orElse("")
         return BinaryResponse(resp.statusCode(), contentType, resp.body())
-    }
-
-    @JvmStatic
-    @Throws(BusinessException::class)
-    fun downloadStreamToFile(
-        uri: URI,
-        headers: Map<String, String>,
-        targetFile: Path
-    ) {
-        val authHeaders = headers.filterKeys { it.lowercase() in SENSITIVE_AUTH_HEADERS }
-        val nonAuthHeaders = headers.filterKeys { it.lowercase() !in SENSITIVE_AUTH_HEADERS }
-        val resp = executeWithControlledRedirects(
-            initialUri = uri,
-            method = "GET",
-            bodyBytes = null,
-            timeout = Duration.ofMinutes(5),
-            baseHeaders = nonAuthHeaders,
-            perHopAuthHeaders = { authHeaders },
-            allowCrossOriginWithoutAuth = true,
-            handler = HttpResponse.BodyHandlers.ofInputStream()
-        )
-        if (resp.statusCode() !in 200..299) {
-            throw BusinessException("下载文件失败 (HTTP ${resp.statusCode()}): $uri")
-        }
-        Files.createDirectories(targetFile.parent)
-        resp.body().use { input: InputStream ->
-            Files.copy(input, targetFile, StandardCopyOption.REPLACE_EXISTING)
-        }
     }
 
     @JvmStatic

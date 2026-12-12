@@ -14,6 +14,7 @@ import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.StandardCopyOption
+import java.util.Locale
 import java.util.UUID
 import java.util.stream.Stream
 import kotlin.streams.asSequence
@@ -98,15 +99,16 @@ class EjbConfCopyUtil {
         for (fileUrl in fileUrls) {
             checkCanceled(indicator)
             val src = Path.of(fileUrl).toAbsolutePath().normalize()
-            val fileName = src.fileName.toString()
-            groupedByTargetName.getOrPut(fileName) { ArrayList() }.add(src)
+            val groupKey = src.fileName.toString().lowercase(Locale.ROOT)
+            groupedByTargetName.getOrPut(groupKey) { ArrayList() }.add(src)
         }
 
         val plannedCopies = LinkedHashMap<String, Path>(groupedByTargetName.size)
         val conflicts = ArrayList<String>()
-        for ((fileName, sources) in groupedByTargetName) {
+        for ((_, sources) in groupedByTargetName) {
             checkCanceled(indicator)
             val canonical = sources[0]
+            val canonicalName = canonical.fileName.toString()
             var hasConflict = false
             for (i in 1 until sources.size) {
                 checkCanceled(indicator)
@@ -116,14 +118,14 @@ class EjbConfCopyUtil {
                 }
             }
             if (hasConflict) {
-                conflicts.add("$fileName -> ${sources.joinToString(" | ")}")
+                conflicts.add("$canonicalName -> ${sources.joinToString(" | ")}")
             } else {
-                plannedCopies[fileName] = canonical
+                plannedCopies[canonicalName] = canonical
             }
         }
         if (conflicts.isNotEmpty()) {
             throw IOException(
-                "检测到同名但内容不同的 UPM/REST 文件，已中止复制以免互相覆盖：\n" +
+                "检测到同名（含大小写冲突）但内容不同的 UPM/REST 文件，已中止复制以免互相覆盖：\n" +
                     conflicts.joinToString("\n")
             )
         }

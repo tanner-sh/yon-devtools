@@ -53,16 +53,6 @@ object EngineScriptDownloader {
     }
 
     /**
-     * Aligned with official YonCode: prefers `yonbuilder.json` (`pkgCode || code`), falling back to
-     * the workspace folder basename when no `yonbuilder.json` is present.
-     */
-    @JvmStatic
-    fun resolveDefaultProjectCode(workspaceRoot: Path): String {
-        return detectProjectCode(workspaceRoot)
-            ?: workspaceRoot.toAbsolutePath().normalize().fileName?.toString().orEmpty()
-    }
-
-    /**
      * Official YonCode places the downloaded YonBuilder engine script module at `<workspace>/<pkgCode>-scripts`
      * (parallel to `<pkgCode>-be` and `<pkgCode>-fe`), containing `module.xml` (`service_type=sql`) and `scripts/db/`.
      */
@@ -91,35 +81,6 @@ object EngineScriptDownloader {
             return officialDefault
         }
         return runCatching { Paths.get(trimmedSaved) }.getOrDefault(officialDefault)
-    }
-
-    /**
-     * Resolves the active scripts directory in [workspaceRoot], preferring official YonCode's
-     * `<workspace>/<pkgCode>-scripts` layout when present, or `<workspace>/scripts` otherwise.
-     */
-    @JvmStatic
-    fun resolveWorkspaceScriptsDir(workspaceRoot: Path): Path {
-        val pkgCode = detectProjectCode(workspaceRoot)
-        if (!pkgCode.isNullOrBlank()) {
-            val yoncodeScriptsDir = workspaceRoot.resolve("$pkgCode-scripts")
-            if (yoncodeScriptsDir.isDirectory()) {
-                return yoncodeScriptsDir
-            }
-        }
-        if (workspaceRoot.exists() && workspaceRoot.isDirectory()) {
-            val existingDashScripts = runCatching {
-                Files.list(workspaceRoot).use { stream ->
-                    stream.filter { it.isDirectory() && it.fileName.toString().endsWith("-scripts") }
-                        .sorted()
-                        .findFirst()
-                        .orElse(null)
-                }
-            }.getOrNull()
-            if (existingDashScripts != null) {
-                return existingDashScripts
-            }
-        }
-        return YonDevToolsPaths.defaultScriptsDir(workspaceRoot)
     }
 
     @JvmStatic
@@ -475,6 +436,15 @@ object EngineScriptDownloader {
         "contributing"
     )
 
+    private val NON_SCRIPT_JSON_STEMS = setOf(
+        "status",
+        "error",
+        "result",
+        "response",
+        "message",
+        "msg"
+    )
+
     private val VALID_SCRIPT_EXTENSIONS = setOf(
         ".sql", ".xml", ".json", ".yaml", ".yml", ".properties", ".csv", ".dml", ".ddl", ".zip", ".jar"
     )
@@ -510,6 +480,9 @@ object EngineScriptDownloader {
                 }
                 val hasSupportedExt = VALID_SCRIPT_EXTENSIONS.any { lowerName.endsWith(it) }
                 if (!hasSupportedExt) {
+                    return java.nio.file.FileVisitResult.CONTINUE
+                }
+                if (lowerName.endsWith(".json") && (!relSlash.contains('/') || stem in NON_SCRIPT_JSON_STEMS)) {
                     return java.nio.file.FileVisitResult.CONTINUE
                 }
                 val isBinaryExt = lowerName.endsWith(".zip") || lowerName.endsWith(".jar")

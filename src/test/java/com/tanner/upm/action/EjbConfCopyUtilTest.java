@@ -89,4 +89,30 @@ public class EjbConfCopyUtilTest {
         assertEquals("<module name=\"SAME\"/>",
                 Files.readString(new File(home, "modules/demo-module/META-INF/orders.upm").toPath()));
     }
+
+    @Test
+    public void rejectsCaseInsensitiveConflictingUpmAndDeduplicatesIdenticalCaseVariants() throws Exception {
+        File source = temporaryFolder.newFolder("source-case-conflict");
+        File metaA = new File(source, "compA/META-INF");
+        File metaB = new File(source, "compB/META-INF");
+        assertTrue(metaA.mkdirs());
+        assertTrue(metaB.mkdirs());
+        Files.writeString(new File(metaA, "Orders.upm").toPath(), "<module name=\"A\"/>");
+        Files.writeString(new File(metaB, "orders.upm").toPath(), "<module name=\"B\"/>");
+
+        File home = temporaryFolder.newFolder("home-case-conflict");
+        try {
+            new EjbConfCopyUtil().copy(home.getPath(), "demo-module", source.getPath(), null);
+            fail("Expected IOException on case-only conflicting UPM filenames");
+        } catch (java.io.IOException expected) {
+            assertTrue(expected.getMessage().contains("大小写冲突"));
+            assertTrue(expected.getMessage().contains("compA"));
+            assertTrue(expected.getMessage().contains("compB"));
+        }
+
+        // Identical content differing only by case deduplicates cleanly to 1 output
+        Files.writeString(new File(metaB, "orders.upm").toPath(), "<module name=\"A\"/>");
+        int copied = new EjbConfCopyUtil().copy(home.getPath(), "demo-module", source.getPath(), null);
+        assertEquals(1, copied);
+    }
 }

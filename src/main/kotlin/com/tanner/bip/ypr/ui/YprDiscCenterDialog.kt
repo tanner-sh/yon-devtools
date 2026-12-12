@@ -235,7 +235,12 @@ class YprDiscCenterDialog(private val project: Project) : DialogWrapper(project,
                 UapNotifications.warn(project, "保存 product.yaml 受阻", ex.message ?: "无法保存 product.yaml")
                 return@addActionListener
             }
-            val stdXml = ensureDiscStandardXml(discDir)
+            val stdXml = try {
+                ensureDiscStandardXml(discDir)
+            } catch (ex: BusinessException) {
+                UapNotifications.warn(project, "standard.xml 解析异常", ex.message ?: "请手工检查 standard.xml")
+                discDir.resolve(YprProductYamlModel.STANDARD_DEPLOY_XML_REL)
+            }
             val vf = LocalFileSystem.getInstance().refreshAndFindFileByNioFile(stdXml)
             if (vf != null) {
                 close(CANCEL_EXIT_CODE)
@@ -371,11 +376,15 @@ class YprDiscCenterDialog(private val project: Project) : DialogWrapper(project,
                 }
                 val discDir = materializeCurrentDiscDirectory() ?: return
                 BipProjectSettings.getInstance(project).state.yprScriptSourceDir = scriptSourceDirField.text.trim()
-                val saved = saveFormToDiscYaml(discDir)
-                val stdXml = ensureDiscStandardXml(discDir)
-                LocalFileSystem.getInstance().refreshAndFindFileByNioFile(saved)
-                LocalFileSystem.getInstance().refreshAndFindFileByNioFile(stdXml)
-                UapNotifications.info(project, "已保存 product.yaml 与 standard.xml", saved.toString())
+                try {
+                    val saved = saveFormToDiscYaml(discDir)
+                    val stdXml = ensureDiscStandardXml(discDir)
+                    LocalFileSystem.getInstance().refreshAndFindFileByNioFile(saved)
+                    LocalFileSystem.getInstance().refreshAndFindFileByNioFile(stdXml)
+                    UapNotifications.info(project, "已保存 product.yaml 与 standard.xml", saved.toString())
+                } catch (ex: BusinessException) {
+                    Messages.showErrorDialog(project, ex.message ?: "保存制盘配置失败", "保存配置失败")
+                }
             }
         }
         return arrayOf(okAction, saveOnlyAction, cancelAction)
@@ -498,6 +507,10 @@ class YprDiscCenterDialog(private val project: Project) : DialogWrapper(project,
                 runtimeConfigSnapshot.ymsConfig.ymsConsoleAccessKey
             ).trim()
             super.doOKAction()
+        } catch (ex: BusinessException) {
+            cleanupBuildWorkspace()
+            Messages.showErrorDialog(project, ex.message ?: "保存制盘配置失败", "无法启动制盘")
+            return
         } catch (t: Throwable) {
             cleanupBuildWorkspace()
             throw t
@@ -859,14 +872,22 @@ class YprDiscCenterDialog(private val project: Project) : DialogWrapper(project,
         val allowOverwriteExistingSecret = if (existingPlaintextSecret == null) {
             false
         } else {
-            val fileAk = existingPlaintextSecret.first
-            val storedForKey = if (fileAk.isNotBlank()) {
-                BipCredentialStore.getAccessSecretForKey(project, fileAk).trim()
+            val fileAk = existingPlaintextSecret.first.trim()
+            val storedForKey = if (fileAk.isNotEmpty()) {
+                BipCredentialStore.getAccessSecretForKey(project, fileAk)
             } else {
                 ""
             }
-            val storedActive = BipCredentialStore.getAccessSecret(project).trim()
-            storedForKey.isNotEmpty() || storedActive.isNotEmpty()
+            val storedActive = if (fileAk.isEmpty()) {
+                BipCredentialStore.getAccessSecret(project)
+            } else {
+                ""
+            }
+            canSafelyClearPlaintextSecret(
+                existingPlaintextSecret = existingPlaintextSecret,
+                storedSecretForFileAk = storedForKey,
+                storedActiveSecret = storedActive
+            )
         }
         return YprProductYamlModel.saveDiscConfig(
             discDir = discDir,
@@ -982,4 +1003,24 @@ class YprDiscCenterDialog(private val project: Project) : DialogWrapper(project,
     }
 
     override fun getDimensionServiceKey(): String = "yon.devtools.bip.ypr.disc.dialog"
+
+    companion object {
+        @JvmStatic
+        fun canSafelyClearPlaintextSecret(
+            existingPlaintextSecret: Pair<String, String>?,
+            storedSecretForFileAk: String,
+            storedActiveSecret: String
+        ): Boolean {
+            if (existingPlaintextSecret == null) return false
+            val fileAk = existingPlaintextSecret.first.trim()
+            val fileSecret = existingPlaintextSecret.second.trim()
+            if (fileSecret.isEmpty()) return false
+            return if (fileAk.isNotEmpty()) {
+                storedSecretForFileAk.trim().isNotEmpty()
+            } else {
+                val active = storedActiveSecret.trim()
+                active.isNotEmpty() && active == fileSecret
+            }
+        }
+    }
 }

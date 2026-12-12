@@ -323,8 +323,7 @@ object YmsHomeDeployService {
             hasStrongYmsMarkers ||
                 (configContained && YMS_STRONG_CONFIG_FILES.any { isStrictlyContainedRegularFile(realTarget, configDir.resolve(it)) }) ||
                 isStrictlyContainedRegularFile(realTarget, realTarget.resolve("cacerts")) ||
-                isStrictlyContainedDirectory(realTarget, realTarget.resolve("workarea")) ||
-                isStrictlyContainedDirectory(realTarget, realTarget.resolve("external/lib"))
+                isStrictlyContainedDirectory(realTarget, realTarget.resolve("workarea"))
             )
         if (!hasStrongYmsMarkers && !isDedicatedYmsHomeDir) {
             throw BusinessException("目标目录未检测到可靠的 YMS Home 特征文件 (如 yms.jar / .libraryProjects.list / yonbip_config.json / iuap-yms-module)，为防止误删数据已中止清理: $realTarget")

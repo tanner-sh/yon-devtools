@@ -31,27 +31,6 @@ object ToolUtils {
     private val ODBC_PREFIX_REGEX: Pattern = Pattern.compile("(.*:)([^:]+)")
 
     @JvmStatic
-    fun isNumber(str: String): Boolean = str.matches(Regex("\\d+"))
-
-    @JvmStatic
-    fun isSnNumber(str: String): Boolean = Pattern.compile("(?m)^3\\d{7}$").matcher(str).matches()
-
-    @JvmStatic
-    fun checkIPAddress(ipAddress: String): Boolean =
-        Pattern.compile(
-            "(?m)^(0|[1-9]\\d?|[0-1]\\d{2}|2[0-4]\\d|25[0-5])\\." +
-                "(0|[1-9]\\d?|[0-1]\\d{2}|2[0-4]\\d|25[0-5])\\." +
-                "(0|[1-9]\\d?|[0-1]\\d{2}|2[0-4]\\d|25[0-5])\\." +
-                "(0|[1-9]\\d?|[0-1]\\d{2}|2[0-4]\\d|25[0-5])$"
-        ).matcher(ipAddress).matches()
-
-    @JvmStatic
-    fun is_2length_azAZ09(str: String): Boolean = str.matches(Regex("[YZ][A-Z0-9]"))
-
-    @JvmStatic
-    fun isChinese(str: String): Boolean = str.matches(Regex("[\\u4e00-\\u9fa5]"))
-
-    @JvmStatic
     fun getJDBCInfo(url: String?): Array<String?> {
         val jdbc = arrayOfNulls<String>(3)
         if (url == null) {
@@ -152,6 +131,23 @@ object ToolUtils {
     private fun portPart(requestedPort: String?, originalPort: String?): String {
         val value = if (requestedPort.isNullOrBlank()) originalPort else requestedPort
         return if (value.isNullOrBlank()) "" else ":$value"
+    }
+
+    @JvmStatic
+    fun hasMultipleDescriptorAddresses(url: String?): Boolean {
+        if (url.isNullOrBlank()) return false
+        return countPatternMatches(url, DESCRIPTION_HOST) > 1 ||
+            countPatternMatches(url, DESCRIPTION_PORT) > 1
+    }
+
+    private fun countPatternMatches(input: String, pattern: Pattern): Int {
+        val matcher = pattern.matcher(input)
+        var count = 0
+        while (matcher.find()) {
+            count++
+            if (count > 1) return count
+        }
+        return count
     }
 
     private fun replaceDescriptorValue(url: String, pattern: Pattern, value: String?): String {

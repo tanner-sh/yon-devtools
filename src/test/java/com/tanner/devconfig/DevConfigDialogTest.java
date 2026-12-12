@@ -364,4 +364,51 @@ public class DevConfigDialogTest extends BasePlatformTestCase {
             com.intellij.openapi.util.io.FileUtil.delete(root.toFile());
         }
     }
+
+    public void testClearHomeAfterManualSyncDoesNotRestoreStaleSyncedMarkersOnDispose() throws Exception {
+        UapProjectEnvironment env = UapProjectEnvironment.getInstance(getProject());
+        String previousHome = env.getUapHomePath();
+        String previousSyncedHome = env.getLastSyncedHomePath();
+        String previousSyncedApp = env.getLastSyncedWebApp();
+        String previousSyncedMode = env.getLastSyncedZeroMutationMode();
+        java.nio.file.Path homeA = java.nio.file.Files.createTempDirectory("uap-clear-home-A");
+        java.nio.file.Path homeB = java.nio.file.Files.createTempDirectory("uap-clear-home-B");
+        try {
+            java.nio.file.Files.createDirectories(homeA.resolve("external/classes"));
+            java.nio.file.Files.createDirectories(homeB.resolve("external/classes"));
+
+            env.setUapHomePath(homeA.toString());
+            com.tanner.library.action.LibrariesUtil.setLibraries(getProject(), homeA.toString());
+            assertEquals(homeA.toString(), env.getLastSyncedHomePath());
+
+            UapDevConfigPanel panel = new UapDevConfigPanel(getProject(), true);
+            try {
+                // Switch to Home B and click manual sync (sets manualSyncedUnsavedChange = true)
+                panel.getHomeBrowseField().setText(homeB.toString());
+                panel.getSetLibBtn().doClick();
+                assertTrue(panel.isLibSynced());
+
+                // Then clear Home and save
+                panel.getHomeBrowseField().setText("");
+                assertEquals(UapDevConfigPanel.SaveOutcome.CLEARED_HOME, panel.saveAll());
+                assertEquals("", env.getUapHomePath());
+                assertEquals("", env.getLastSyncedHomePath());
+            } finally {
+                // Closing Settings / Dialog calls dispose() -> must NOT restore Home A's stale lastSynced markers!
+                panel.dispose();
+            }
+
+            assertEquals("", env.getUapHomePath());
+            assertEquals("", env.getLastSyncedHomePath());
+            assertEquals("", env.getLastSyncedWebApp());
+            assertEquals("", env.getLastSyncedZeroMutationMode());
+        } finally {
+            env.setUapHomePath(previousHome);
+            env.setLastSyncedHomePath(previousSyncedHome);
+            env.setLastSyncedWebApp(previousSyncedApp);
+            env.setLastSyncedZeroMutationMode(previousSyncedMode);
+            com.intellij.openapi.util.io.FileUtil.delete(homeA.toFile());
+            com.intellij.openapi.util.io.FileUtil.delete(homeB.toFile());
+        }
+    }
 }

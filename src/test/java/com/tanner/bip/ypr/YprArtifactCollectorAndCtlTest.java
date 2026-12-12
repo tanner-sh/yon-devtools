@@ -1000,8 +1000,7 @@ public class YprArtifactCollectorAndCtlTest {
         Path resolvedEmpty = YprCtlMavenResolver.resolveYprCtlJarFromRepo(localRepo, "2.0.0-RELEASE", (cand, expected) -> {
             attempted.add(cand.getCoordinates());
             try {
-                Files.createDirectories(expected.getParent());
-                Files.writeString(expected, "v2-jar", StandardCharsets.UTF_8);
+                writeMinimalValidV2KernelJar(expected, cand.getVersion());
                 return new kotlin.Pair<>(true, "ok");
             } catch (Exception e) {
                 return new kotlin.Pair<>(false, e.getMessage());
@@ -1027,6 +1026,116 @@ public class YprArtifactCollectorAndCtlTest {
             fail("Must throw BusinessException when requested v2 kernel cannot be downloaded");
         } catch (BusinessException expected) {
             assertTrue(expected.getMessage().contains("iuap-ypr-ctl-v2:2.0.0-RELEASE"));
+        }
+    }
+
+    @Test
+    public void corruptedCachedOrDownloadedV2KernelJarIsPurgedAndRejected() throws Exception {
+        Path localRepo = tempFolder.newFolder("m2-kernel-corrupt-test").toPath();
+        Path v2Target = YprCtlMavenResolver.computeLocalRepoJarPath(localRepo, "2.0.0-RELEASE", YprCtlMavenResolver.ARTIFACT_ID_V2);
+        Files.createDirectories(v2Target.getParent());
+        Files.writeString(v2Target, "<html>502 Bad Gateway</html>", StandardCharsets.UTF_8);
+
+        // 1. Corrupted cached file must trigger re-download and succeed when fresh valid v2 JAR is fetched
+        java.util.concurrent.atomic.AtomicInteger downloadCalls = new java.util.concurrent.atomic.AtomicInteger();
+        Path resolved = YprCtlMavenResolver.resolveYprCtlJarFromRepo(localRepo, "2.0.0-RELEASE", (cand, expected) -> {
+            downloadCalls.incrementAndGet();
+            try {
+                writeMinimalValidV2KernelJar(expected, cand.getVersion());
+                return new kotlin.Pair<>(true, "ok");
+            } catch (Exception e) {
+                return new kotlin.Pair<>(false, e.getMessage());
+            }
+        });
+        assertEquals(1, downloadCalls.get());
+        assertEquals(v2Target, resolved);
+        assertTrue(YprCtlMavenResolver.inspectYprCtlJar(resolved).getValidV2Jar());
+
+        // 2. If re-downloaded JAR is ALSO corrupted, it must be deleted and rejected with BusinessException
+        Files.writeString(v2Target, "", StandardCharsets.UTF_8);
+        try {
+            YprCtlMavenResolver.resolveYprCtlJarFromRepo(localRepo, "2.0.0-RELEASE", (cand, expected) -> {
+                try {
+                    Files.writeString(expected, "not-a-jar-proxy-error", StandardCharsets.UTF_8);
+                    return new kotlin.Pair<>(true, "ok");
+                } catch (Exception e) {
+                    return new kotlin.Pair<>(false, e.getMessage());
+                }
+            });
+            fail("Expected BusinessException when downloaded v2 kernel JAR is corrupted");
+        } catch (BusinessException expected) {
+            assertTrue(expected.getMessage().contains("校验失败"));
+            assertFalse("Corrupted downloaded JAR must be cleaned from local cache", Files.exists(v2Target));
+        }
+    }
+
+    @Test
+    public void emptyScriptsSubdirDoesNotShadowPopulatedDbDirWhenStagingSqlModules() throws Exception {
+        Path ws = tempFolder.newFolder("sql-shadow-ws").toPath();
+        Path modDir = Files.createDirectories(ws.resolve("demo-app-scripts"));
+        Files.writeString(
+                modDir.resolve("module.xml"),
+                "<module name=\"demo-app-scripts\" description=\"demo\"><service_type>sql</service_type></module>",
+                StandardCharsets.UTF_8
+        );
+        // Empty scripts/ (with only .gitkeep) alongside populated db/
+        Path emptyScripts = Files.createDirectories(modDir.resolve("scripts"));
+        Files.writeString(emptyScripts.resolve(".gitkeep"), "", StandardCharsets.UTF_8);
+        Path dbDir = Files.createDirectories(modDir.resolve("db/patch"));
+        Files.writeString(modDir.resolve("db/DBDescribe.xml"), "<service/>", StandardCharsets.UTF_8);
+        Files.writeString(dbDir.resolve("001_init.sql"), "CREATE TABLE t_demo(id INT);", StandardCharsets.UTF_8);
+
+        Path discDir = Files.createDirectories(ws.resolve("disks/c-demo"));
+        int copied = YprArtifactCollector.stageSqlScriptModules(
+                List.of(new com.tanner.bip.ypr.BipSqlModuleScanner.SqlScriptModule("demo-app-scripts", "demo", modDir)),
+                discDir
+        );
+
+        assertTrue("Expected SQL files from db/ to be staged", copied >= 2);
+        assertTrue(Files.isRegularFile(discDir.resolve("package/demo-app-scripts/db/demo-app-scripts/db/DBDescribe.xml")));
+        assertTrue(Files.isRegularFile(discDir.resolve("package/demo-app-scripts/db/demo-app-scripts/db/patch/001_init.sql")));
+    }
+
+    @Test
+    public void gitkeepPlaceholderInBuildProductDoesNotShadowPopulatedDistDir() throws Exception {
+        Path ws = tempFolder.newFolder("fe-gitkeep-shadow-ws").toPath();
+        Path feDir = Files.createDirectories(ws.resolve("demo-fe"));
+        Path buildProductDir = Files.createDirectories(feDir.resolve("yonyoucloud-buildproduct"));
+        Path gitkeep = Files.writeString(buildProductDir.resolve(".gitkeep"), "", StandardCharsets.UTF_8);
+        Path distDir = Files.createDirectories(feDir.resolve("dist"));
+        Path indexHtml = Files.writeString(distDir.resolve("index.html"), "<html><body>ok</body></html>", StandardCharsets.UTF_8);
+
+        assertFalse(".gitkeep must not be treated as a valid frontend payload file",
+                YprArtifactCollector.INSTANCE.isValidFrontendPayloadFile$yon_devtools(gitkeep));
+        assertTrue("index.html must be treated as a valid frontend payload file",
+                YprArtifactCollector.INSTANCE.isValidFrontendPayloadFile$yon_devtools(indexHtml));
+
+        Path discDir = Files.createDirectories(ws.resolve("disks/c-demo"));
+        Path zipPath = YprArtifactCollector.packageFrontendBuildOutput(feDir, "demo-fe", discDir, "udm");
+        assertTrue(Files.isRegularFile(zipPath));
+        boolean foundIndexHtml = false;
+        boolean foundGitkeep = false;
+        try (java.util.zip.ZipFile zf = new java.util.zip.ZipFile(zipPath.toFile())) {
+            java.util.Enumeration<? extends java.util.zip.ZipEntry> entries = zf.entries();
+            while (entries.hasMoreElements()) {
+                String name = entries.nextElement().getName();
+                if (name.endsWith("/index.html")) foundIndexHtml = true;
+                if (name.endsWith(".gitkeep")) foundGitkeep = true;
+            }
+        }
+        assertTrue("Frontend ZIP must package real dist/index.html rather than yonyoucloud-buildproduct/.gitkeep", foundIndexHtml);
+        assertFalse("Frontend ZIP must not include .gitkeep placeholder", foundGitkeep);
+    }
+
+    private static void writeMinimalValidV2KernelJar(Path targetJar, String version) throws Exception {
+        Files.createDirectories(targetJar.getParent());
+        java.util.jar.Manifest manifest = new java.util.jar.Manifest();
+        manifest.getMainAttributes().put(java.util.jar.Attributes.Name.MANIFEST_VERSION, "1.0");
+        manifest.getMainAttributes().putValue("Main-Class", "com.yonyou.iuap.ypr.YprCtlApplication");
+        try (java.util.jar.JarOutputStream jos = new java.util.jar.JarOutputStream(Files.newOutputStream(targetJar), manifest)) {
+            jos.putNextEntry(new java.util.jar.JarEntry("META-INF/maven/com.yonyou.iuap/iuap-ypr-ctl-v2/pom.properties"));
+            jos.write(("version=" + version + "\n").getBytes(StandardCharsets.UTF_8));
+            jos.closeEntry();
         }
     }
 }

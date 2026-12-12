@@ -1170,12 +1170,18 @@ object YprArtifactCollector {
             Files.createDirectories(pkgModDir)
 
             val srcScriptsSubDir = sqlMod.moduleDir.resolve("scripts")
+            val srcDbSubDir = sqlMod.moduleDir.resolve("db")
             val targetDbDir = pkgModDir.resolve("db").resolve(code)
             Files.createDirectories(targetDbDir)
             totalCopied += when {
-                srcScriptsSubDir.isDirectory() -> syncDatabaseScripts(srcScriptsSubDir, targetDbDir)
-                sqlMod.moduleDir.resolve("db").isDirectory() ->
-                    syncDatabaseScripts(sqlMod.moduleDir.resolve("db"), targetDbDir.resolve("db"))
+                srcScriptsSubDir.isDirectory() && hasAnyValidSqlPayloadFile(srcScriptsSubDir) ->
+                    syncDatabaseScripts(srcScriptsSubDir, targetDbDir)
+                srcDbSubDir.isDirectory() && hasAnyValidSqlPayloadFile(srcDbSubDir) ->
+                    syncDatabaseScripts(srcDbSubDir, targetDbDir.resolve("db"))
+                srcScriptsSubDir.isDirectory() ->
+                    syncDatabaseScripts(srcScriptsSubDir, targetDbDir)
+                srcDbSubDir.isDirectory() ->
+                    syncDatabaseScripts(srcDbSubDir, targetDbDir.resolve("db"))
                 else -> 0
             }
 
@@ -1885,15 +1891,42 @@ object YprArtifactCollector {
         }
     }
 
-    private val IGNORED_FRONTEND_SYSTEM_FILES = setOf(".DS_Store", "Thumbs.db", "desktop.ini")
+    private val IGNORED_PAYLOAD_SYSTEM_OR_PLACEHOLDER_FILES = setOf(
+        ".ds_store",
+        "thumbs.db",
+        "desktop.ini",
+        ".gitkeep",
+        ".keep",
+        ".placeholder",
+        ".gitignore"
+    )
+
+    internal fun isIgnoredPayloadFileName(fileName: String): Boolean {
+        if (fileName.isEmpty() || fileName.startsWith("._")) {
+            return true
+        }
+        return fileName.lowercase() in IGNORED_PAYLOAD_SYSTEM_OR_PLACEHOLDER_FILES
+    }
+
+    internal fun hasAnyValidSqlPayloadFile(dir: Path): Boolean {
+        if (!dir.isDirectory()) return false
+        return runCatching {
+            Files.walk(dir).use { stream ->
+                stream.anyMatch { path ->
+                    if (!Files.isRegularFile(path) && !Files.isSymbolicLink(path)) {
+                        return@anyMatch false
+                    }
+                    val name = path.fileName?.toString().orEmpty()
+                    !isIgnoredPayloadFileName(name)
+                }
+            }
+        }.getOrDefault(false)
+    }
 
     internal fun isValidFrontendPayloadFile(file: Path): Boolean {
         if (!file.isRegularFile()) return false
         val name = file.fileName?.toString().orEmpty()
-        if (name.isEmpty() || name in IGNORED_FRONTEND_SYSTEM_FILES || name.startsWith("._")) {
-            return false
-        }
-        return true
+        return !isIgnoredPayloadFileName(name)
     }
 
     private fun locateFrontendDistDir(feDir: Path): Path? {

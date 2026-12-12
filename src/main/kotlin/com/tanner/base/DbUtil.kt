@@ -410,33 +410,4 @@ object DbUtil {
             LOG.debug("JDBC 驱动不支持网络读取超时", exception)
         }
     }
-
-    @JvmStatic
-    fun closeResource(
-        connection: Connection?,
-        preparedStatement: PreparedStatement?,
-        resultSet: ResultSet?
-    ) {
-        if (resultSet != null) {
-            try {
-                resultSet.close()
-            } catch (exception: SQLException) {
-                LOG.warn("关闭 JDBC ResultSet 失败", exception)
-            }
-        }
-        if (preparedStatement != null) {
-            try {
-                preparedStatement.close()
-            } catch (exception: SQLException) {
-                LOG.warn("关闭 JDBC PreparedStatement 失败", exception)
-            }
-        }
-        if (connection != null) {
-            try {
-                connection.close()
-            } catch (exception: SQLException) {
-                LOG.warn("关闭 JDBC Connection 失败", exception)
-            }
-        }
-    }
 }

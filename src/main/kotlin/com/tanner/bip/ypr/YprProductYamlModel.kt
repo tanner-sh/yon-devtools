@@ -516,6 +516,7 @@ object YprProductYamlModel {
      */
     @JvmStatic
     @JvmOverloads
+    @Throws(BusinessException::class)
     fun ensureStandardDeploymentXml(
         discDir: Path,
         moduleCodes: Collection<String>,
@@ -566,8 +567,11 @@ object YprProductYamlModel {
             val writer = StringWriter()
             transformer.transform(DOMSource(doc), StreamResult(writer))
             Files.writeString(xmlPath, writer.toString(), StandardCharsets.UTF_8)
-        } catch (_: Exception) {
-            // Keep user's existing file untouched if custom XML couldn't be parsed
+        } catch (e: Exception) {
+            throw BusinessException(
+                "解析现有 standard.xml 失败 ($xmlPath)：${e.message ?: e.javaClass.simpleName}，已保留原文件未覆盖，请修复 XML 格式后重试",
+                e
+            )
         }
         return xmlPath
     }

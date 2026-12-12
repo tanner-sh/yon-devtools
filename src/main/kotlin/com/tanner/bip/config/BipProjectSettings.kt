@@ -59,19 +59,10 @@ class BipProjectSettings : PersistentStateComponent<BipProjectSettings.State> {
     fun effectiveYmsCloudOrigin(): String =
         BipEndpointResolver.resolveYmsCloudOrigin(myState.workbenchUrl, myState.ymsCloudUrl)
 
-    fun effectiveYprOrigin(): String =
-        BipEndpointResolver.resolveYprOrigin(myState.workbenchUrl, myState.ymsCloudUrl, myState.yprUrl)
-
     fun effectiveMavenRepoDomain(): String {
         val explicit = myState.mavenRepoDomain.trim()
         val wbOrigin = effectiveWorkbenchOrigin()
         return deriveEffectiveMavenRepoDomain(explicit, wbOrigin)
-    }
-
-    fun effectiveNpmRegistryUrl(): String {
-        val explicit = myState.npmRegistryUrl.trim()
-        val wbOrigin = effectiveWorkbenchOrigin()
-        return deriveEffectiveNpmRegistryUrl(explicit, wbOrigin)
     }
 
     fun effectiveYmsHome(project: Project): Path {
