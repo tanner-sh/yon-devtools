@@ -75,13 +75,13 @@ object UapNotifications {
         }
     }
 
-    fun exportFailed(project: Project?, title: String, error: Throwable, bip: Boolean = false, retry: () -> Unit) {
+    fun exportFailed(project: Project?, title: String, error: Throwable, bip: Boolean = false, runLog: Boolean = false, retry: () -> Unit) {
         val detail = error.message?.takeIf { it.isNotBlank() } ?: error.javaClass.simpleName
         runOnEdt {
             val group = NotificationGroupManager.getInstance().getNotificationGroup(GROUP_ID) ?: return@runOnEdt
             val message = StringUtil.escapeXmlEntities(detail.lineSequence().first().take(220))
             val notification = group.createNotification(title, message, NotificationType.ERROR)
-            notification.addAction(NotificationAction.createSimpleExpiring("重新执行…") {
+            notification.addAction(NotificationAction.createSimpleExpiring(if (bip) "重新构建…" else "重新执行…") {
                 if (project?.isDisposed != true) retry()
             })
             notification.addAction(NotificationAction.createSimpleExpiring("打开配置") {
@@ -89,6 +89,15 @@ object UapNotifications {
                 if (bip) settings.showSettingsDialog(project, BipDevConfigurable::class.java)
                 else settings.showSettingsDialog(project, UapDevConfigurable::class.java)
             })
+            if (bip && project != null) {
+                notification.addAction(NotificationAction.createSimple("查看日志") {
+                    if (project.isDisposed) return@createSimple
+                    val run = com.intellij.openapi.wm.ToolWindowManager.getInstance(project)
+                        .getToolWindow(com.intellij.openapi.wm.ToolWindowId.RUN)
+                    if (runLog && run != null) run.activate(null)
+                    else RevealFileAction.openFile(File(com.intellij.openapi.application.PathManager.getLogPath(), "idea.log"))
+                })
+            }
             notification.addAction(NotificationAction.createSimple("查看详情") {
                 Messages.showErrorDialog(project, detail, title)
             })

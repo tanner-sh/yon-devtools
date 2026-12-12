@@ -84,6 +84,28 @@ class ExportPatcherUtil @JvmOverloads @Throws(BusinessException::class) construc
     var zipName: String = ""
         private set
     private var stagingOwned = false
+    data class PreviewRow(val source: Path, val target: String, val problem: String? = null)
+
+    private var previewRows: MutableList<PreviewRow>? = null
+
+    fun preview(indicator: ProgressIndicator): List<PreviewRow> {
+        val rows = ArrayList<PreviewRow>()
+        val originalCloud = cloudFlag
+        val previousPath = exportPath
+        exportedTargetOrigins.clear()
+        previewRows = rows
+        exportPath = targetZipPath.toString()
+        try {
+            writePatch(indicator, false)
+            return rows
+        } finally {
+            previewRows = null
+            exportPath = previousPath
+            cloudFlag = originalCloud
+            exportedTargetOrigins.clear()
+        }
+    }
+
     private var exportedFiles = 0
     private val exportedTargetOrigins = HashMap<Path, Path>()
 
@@ -304,32 +326,37 @@ class ExportPatcherUtil @JvmOverloads @Throws(BusinessException::class) construc
                 val fromFile = File(fileUrl)
                 val fileName = fromFile.name
                 val isExplicitFile = fromFile.toPath().toAbsolutePath().normalize() in explicitlySelectedPaths
-                if (checkOrSkipTestContent(module, fromFile, isExplicitFile)) {
-                    continue
-                }
-                if (fileName.endsWith(TYPE_JAVA)) {//导出java文件
-                    if (outPath == null) {
-                        throw BusinessException("please set output folder or rebuild module ! module:$moduleName")
+                try {
+                    if (checkOrSkipTestContent(module, fromFile, isExplicitFile)) {
+                        continue
                     }
-                    val exportedClassName = exportJava(
-                        module = module,
-                        moduleName = moduleName,
-                        ncModuleName = ncModuleName,
-                        compilerOutputUrl = outPath.toString(),
-                        fromFile = fromFile,
-                        explicitlySelected = isExplicitFile
-                    ) ?: continue
-                    classNameSet.add(exportedClassName)
-                } else if (fileName.endsWith(TYPE_XML)) {//导出xml文件
-                    exportXml(module, moduleName, ncModuleName, fromFile, isExplicitFile)
-                } else if (fileName.endsWith(TYPE_UPM) || fileName.endsWith(TYPE_REST)) {//upm文件
-                    exportUpm(moduleName, ncModuleName, fromFile)
-                } else if (fileName.endsWith(TYPE_BMF) || fileName.endsWith(TYPE_BPF)) {//导出元数据文件
-                    exportMetaFile(module, moduleName, ncModuleName, fromFile)
-                } else if (fileName.endsWith(TYPE_PROPERTIES)) {//导出多语文件
-                    exportProperties(module, moduleName, fromFile)
-                } else if (fileName.endsWith(TYPE_OPENAPI_MD)) {
-                    exportOpenApiMD(module, moduleName, fromFile)
+                    if (fileName.endsWith(TYPE_JAVA)) {//导出java文件
+                        if (outPath == null) {
+                            throw BusinessException("please set output folder or rebuild module ! module:$moduleName")
+                        }
+                        val exportedClassName = exportJava(
+                            module = module,
+                            moduleName = moduleName,
+                            ncModuleName = ncModuleName,
+                            compilerOutputUrl = outPath.toString(),
+                            fromFile = fromFile,
+                            explicitlySelected = isExplicitFile
+                        ) ?: continue
+                        classNameSet.add(exportedClassName)
+                    } else if (fileName.endsWith(TYPE_XML)) {//导出xml文件
+                        exportXml(module, moduleName, ncModuleName, fromFile, isExplicitFile)
+                    } else if (fileName.endsWith(TYPE_UPM) || fileName.endsWith(TYPE_REST)) {//upm文件
+                        exportUpm(moduleName, ncModuleName, fromFile)
+                    } else if (fileName.endsWith(TYPE_BMF) || fileName.endsWith(TYPE_BPF)) {//导出元数据文件
+                        exportMetaFile(module, moduleName, ncModuleName, fromFile)
+                    } else if (fileName.endsWith(TYPE_PROPERTIES)) {//导出多语文件
+                        exportProperties(module, moduleName, fromFile)
+                    } else if (fileName.endsWith(TYPE_OPENAPI_MD)) {
+                        exportOpenApiMD(module, moduleName, fromFile)
+                    }
+                } catch (error: BusinessException) {
+                    val rows = previewRows ?: throw error
+                    rows.add(PreviewRow(fromFile.toPath(), "", error.message ?: "无法导出"))
                 }
                 if (allCount > 0) {
                     progressIndicator.fraction = count.toDouble() / allCount
@@ -347,6 +374,7 @@ class ExportPatcherUtil @JvmOverloads @Throws(BusinessException::class) construc
         moduleIndex -= 1
         count -= 1
         LOG.info("Finished patch export, module count: $moduleIndex, file count: $count")
+        if (previewRows != null) return
         if (exportedFiles == 0) {
             throw BusinessException("没有可导出的补丁文件，请检查文件类型与目录")
         }
@@ -798,7 +826,13 @@ class ExportPatcherUtil @JvmOverloads @Throws(BusinessException::class) construc
         } else { //普通web项目
             exportPath + webServerName + PATH_WEB_INF + PATH_CLASSES
         }
-        if (fromFile.lastModified() > File(compilerOutputUrl + className).lastModified()) {
+        val compiled = File(compilerOutputUrl + className)
+        if (!compiled.isFile || fromFile.lastModified() > compiled.lastModified()) {
+            previewRows?.let {
+                val target = Path.of(exportPath).relativize(Path.of(toPath + className).normalize())
+                it.add(PreviewRow(fromFile.toPath(), target.toString(), if (compiled.isFile) "编译产物过期" else "缺少编译产物"))
+                return null
+            }
             throw BusinessException(
                 className.substring(1).replace(File.separator, ".") + " is old, please rebuild : " + moduleName
             )
@@ -819,6 +853,7 @@ class ExportPatcherUtil @JvmOverloads @Throws(BusinessException::class) construc
      * @param fileUrlSet  fileUrlSet
      */
     private fun getFileUrl(elementPath: String, fileUrlSet: MutableSet<String>, module: ModuleSnapshot) {
+        com.intellij.openapi.progress.ProgressManager.checkCanceled()
         val file = File(elementPath)
         if (!file.exists()) {
             return
@@ -904,6 +939,13 @@ class ExportPatcherUtil @JvmOverloads @Throws(BusinessException::class) construc
     private fun copySinglePatchArtifactCheckingConflict(from: File, normalizedTarget: Path) {
         val normSource = from.toPath().toAbsolutePath().normalize()
         val existingSource = exportedTargetOrigins[normalizedTarget]
+        previewRows?.let {
+            val target = Path.of(exportPath).relativize(normalizedTarget).toString()
+            val problem = if (existingSource != null && existingSource != normSource) "目标冲突：$existingSource" else null
+            if (existingSource != normSource) it.add(PreviewRow(normSource, target, problem))
+            exportedTargetOrigins.putIfAbsent(normalizedTarget, normSource)
+            return
+        }
         if (existingSource != null && existingSource != normSource) {
             throw BusinessException(
                 "补丁文件目标路径冲突：两个不同源文件映射到同一补丁位置 [$normalizedTarget] -> [$existingSource] vs [$normSource]"

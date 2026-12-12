@@ -634,6 +634,14 @@ class UapDataSourceComponent @JvmOverloads constructor(
         mutationListeners.add(listener)
     }
 
+    private var pendingSelection: String? = null
+
+    fun restoreSelection(name: String?) {
+        if (name.isNullOrBlank()) return
+        if (isDataSourceLoading) pendingSelection = name
+        else if (name in dsMetaMap) dbBox.selectedItem = name
+    }
+
     fun addLoadingStateListener(listener: (Boolean) -> Unit) {
         loadingStateListeners.add(listener)
     }
@@ -686,6 +694,8 @@ class UapDataSourceComponent @JvmOverloads constructor(
         loadedXmlBytes = propXml
         currentFieldsModified = false
         isDataSourceLoading = false
+        restoreSelection(pendingSelection)
+        pendingSelection = null
         if (mode == Mode.MANAGER) {
             rebuildOverviewTableRows()
         }

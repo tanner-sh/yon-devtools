@@ -2,6 +2,24 @@
     <resource-bundle>messages.YonDevToolsBundle</resource-bundle>
 
     <actions>
+        <group id="dev.editor.group" class="com.tanner.ui.CompactPopupActionGroup" text="Yon DevTools" popup="true">
+            <add-to-group group-id="EditorPopupMenu" anchor="last"/>
+            <action id="dev.editor.Dictionary" class="com.tanner.ui.SelectedDictionaryAction" text="查询数据字典与表结构">
+                <keyboard-shortcut keymap="$default" first-keystroke="ctrl alt Y" second-keystroke="D"/>
+            </action>
+            <action id="dev.editor.Language" class="com.tanner.ui.SelectedLanguageAction" text="检索多语 Key">
+                <keyboard-shortcut keymap="$default" first-keystroke="ctrl alt Y" second-keystroke="L"/>
+            </action>
+            <action id="dev.editor.NccAction" class="com.tanner.ui.SelectedNccAction" text="定位 NCC Action 实现">
+                <keyboard-shortcut keymap="$default" first-keystroke="ctrl alt Y" second-keystroke="A"/>
+            </action>
+            <action id="dev.editor.Deployment" class="com.tanner.ui.SelectedDeploymentAction" text="查看类所属模块与部署位置">
+                <keyboard-shortcut keymap="$default" first-keystroke="ctrl alt Y" second-keystroke="M"/>
+            </action>
+            <action id="dev.editor.Stack" class="com.tanner.ui.SelectedStackAction" text="跳转到堆栈源码">
+                <keyboard-shortcut keymap="$default" first-keystroke="ctrl alt Y" second-keystroke="S"/>
+            </action>
+        </group>
         <action id="dev.sync.project" class="com.tanner.ui.SyncProjectLibrariesAction" text="同步项目 UAP 类路径"/>
         <action id="dev.health" class="com.tanner.ui.EnvironmentCheckAction" text="环境健康检查…"/>
         <action class="com.tanner.ui.OpenYonOverviewSettingsAction"

@@ -52,6 +52,9 @@ import javax.swing.JList
 import kotlin.io.path.isDirectory
 import kotlin.io.path.isRegularFile
 
+private val buildStages = listOf("环境与内核", "配置与暂存", "后端", "前端", "脚本与平台配置", "制盘", "校验与发布")
+private fun stageTitle(step: Int) = "$step/${buildStages.size} ${buildStages[step - 1]}"
+
 class YprDiscCenterDialog(private val project: Project) : DialogWrapper(project, true) {
 
     private data class PackagableUnit(
@@ -319,6 +322,7 @@ class YprDiscCenterDialog(private val project: Project) : DialogWrapper(project,
             preferredSize = Dimension(JBUI.scale(720), JBUI.scale(215))
         }
         return panel {
+            row { comment(buildStages.mapIndexed { i, name -> "${i + 1}. $name" }.joinToString(" → ")) }
             row { cell(moduleFilter).align(AlignX.FILL) }
             row {
                 cell(tableCard).align(Align.FILL).resizableColumn()
@@ -456,6 +460,7 @@ class YprDiscCenterDialog(private val project: Project) : DialogWrapper(project,
     }
 
     override fun doOKAction() {
+        val started = System.nanoTime()
         if (!BipProjectSdkHelper.ensureCompatibleProjectSdkOnEdt(project)) {
             return
         }
@@ -531,18 +536,49 @@ class YprDiscCenterDialog(private val project: Project) : DialogWrapper(project,
             super.doOKAction()
         } catch (ex: BusinessException) {
             cleanupBuildWorkspace()
-            Messages.showErrorDialog(project, ex.message ?: "保存制盘配置失败", "无法启动制盘")
+            Messages.showErrorDialog(project, ex.message ?: "保存制盘配置失败", "YPR 2/7 · 保存配置失败")
             return
         } catch (t: Throwable) {
             cleanupBuildWorkspace()
             throw t
         }
 
+        val owner = project
+        val retry = {
+            YprDiscCenterDialog(owner).apply {
+                discCombo.selectedItem = discName
+                buildModeCombo.selectedItem = mode
+                rebuildArtifactsCheck.isSelected = shouldRebuild
+                baselineSerialField.text = serialNum
+                baselineVersionField.text = baselineVer
+                patchUsageCombo.selectedItem = usage
+                yprRepoDirField.text = yprRepo?.toString().orEmpty()
+                scriptSourceDirField.text = scriptSourceDir?.toString().orEmpty()
+            }.show()
+        }
+        var stage = 1
+        var context = ""
+        fun failed(error: Throwable) {
+            val detail = context.ifBlank { selectedCodes.take(6).joinToString() }
+            val message = listOfNotNull(error.message ?: error.javaClass.simpleName,
+                detail.takeIf { it.isNotBlank() }?.let { "上下文：$it" }).joinToString("\n")
+            UapNotifications.exportFailed(owner, "YPR ${stageTitle(stage)} 失败 ($discName)",
+                IllegalStateException(message, error), bip = true, runLog = stage == 6, retry = retry)
+        }
+
         UapBackgroundTasks.run(
             project = project,
-            title = "正在准备旗舰版 YPR 制品归集与制盘引擎…",
+            title = "YPR · $discName",
             backgroundWork = { indicator ->
                 try {
+                    fun advance(step: Int) {
+                        stage = step
+                        indicator.text = stageTitle(step)
+                        indicator.text2 = stageTitle(step)
+                        indicator.isIndeterminate = false
+                        indicator.fraction = (step - 1) / 7.0
+                    }
+                    advance(1)
                     val settingsXml = BipMavenSettingsService.ensureAndBindProjectMavenSettings(project, overwriteExisting = false)
                     val yprCtlJar = YprCtlMavenResolver.resolveYprCtlJar(project, indicator)
                     val isLegacyV1 = YprCtlMavenResolver.isLegacyV1YprCtlJar(yprCtlJar)
@@ -551,6 +587,7 @@ class YprDiscCenterDialog(private val project: Project) : DialogWrapper(project,
                     com.intellij.openapi.diagnostic.Logger.getInstance(YprDiscCenterDialog::class.java)
                         .info("YPR build [$mode] using kernel: $kernelSummary")
 
+                    advance(2)
                     val stagingDiscDir = YprArtifactCollector.createIsolatedStagingDisc(
                         workspaceRoot = workspaceRoot,
                         sourceDiscDirectory = discDir,
@@ -585,9 +622,11 @@ class YprDiscCenterDialog(private val project: Project) : DialogWrapper(project,
                             indicator = indicator,
                             scriptSourceDirectory = scriptSourceDir,
                             sqlModules = sqlList,
-                            legacyV1Jar = isLegacyV1
+                            legacyV1Jar = isLegacyV1,
+                            onStage = ::advance
                         )
                     } else {
+                        advance(5)
                         if (sqlList.isNotEmpty()) {
                             YprArtifactCollector.stageSqlScriptModules(sqlList, stagingDiscDir, isLegacyV1)
                         }
@@ -637,6 +676,7 @@ class YprDiscCenterDialog(private val project: Project) : DialogWrapper(project,
                         stagingDiscDir
                     )
                 } catch (t: Throwable) {
+                    if (stage in 3..4) context = indicator.text.orEmpty()
                     cleanupBuildWorkspace()
                     throw t
                 }
@@ -645,10 +685,11 @@ class YprDiscCenterDialog(private val project: Project) : DialogWrapper(project,
                 val stagingOutDir = stagingDiscDir.resolve("output")
                 val realOutDir = discDir.resolve("output")
                 try {
+                    stage = 6
                     handedOffToChildProcess.set(true)
                     BipProcessConsoleRunner.runInRunToolWindowWithProcessOutcome(
                         project = project,
-                        tabTitle = "YonBIP YPR:${mode.name} ($discName / $showVer)",
+                        tabTitle = "YonBIP YPR ${stageTitle(6)} · ${mode.name} ($discName / $showVer)",
                         commandLine = javaCmd
                     ) { outcome ->
                         val verification = YprCtlMavenResolver.verifyBuildOutcome(
@@ -675,20 +716,18 @@ class YprDiscCenterDialog(private val project: Project) : DialogWrapper(project,
                                     detailMsg
                                 )
                             } else {
-                                UapNotifications.error(
-                                    project,
-                                    "旗舰版 YPR 构建失败 ($discName)",
-                                    verification.failureReason
-                                )
+                                if (outcome.exitCode == 0) stage = 7
+                                failed(IllegalStateException(verification.failureReason))
                             }
                             return@runInRunToolWindowWithProcessOutcome
                         }
+                        stage = 7
                         UapBackgroundTasks.run(
                             project = project,
-                            title = "正在执行出盘归档权限修复与平台格式对齐…",
+                            title = "YPR ${stageTitle(stage)} · $discName",
                             backgroundWork = { postIndicator ->
                                 try {
-                                    YprArtifactCollector.normalizeAndPublishStagedBuild(
+                                    val archives = YprArtifactCollector.normalizeAndPublishStagedBuild(
                                         producedArchivesInStaging = verification.producedArchives,
                                         stagingDiscDir = stagingDiscDir,
                                         sourceDiscDirectory = discDir,
@@ -696,18 +735,19 @@ class YprDiscCenterDialog(private val project: Project) : DialogWrapper(project,
                                         indicator = postIndicator,
                                         syncScriptsAndYmsCache = true
                                     )
+                                    archives to UapNotifications.exportStats(started, archives.sumOf { it.toFile().length() })
                                 } finally {
                                     cleanupBuildWorkspace()
                                 }
                             },
-                            onSuccess = { publishedArchives ->
+                            onSuccess = { (publishedArchives, stats) ->
                                 LocalFileSystem.getInstance().refreshAndFindFileByNioFile(realOutDir)?.refresh(true, true)
                                 val primaryArchive = publishedArchives.first()
                                 val archiveNames = publishedArchives.joinToString(", ") { it.fileName.toString() }
                                 UapNotifications.notifyFileExported(
                                     project,
                                     "旗舰版 YPR 构建成功 ($discName)",
-                                    "目标版本: $showVer  |  已生成: $archiveNames",
+                                    "目标版本: $showVer  |  已生成: $archiveNames · $stats",
                                     primaryArchive.toFile()
                                 )
                             },
@@ -719,21 +759,17 @@ class YprDiscCenterDialog(private val project: Project) : DialogWrapper(project,
                                     "归档发布已在写回前取消，源产品盘现有产物保持不变"
                                 )
                             },
-                            errorNotificationTitle = "YPR 出盘归档标准化失败 ($discName)",
+                            onFailure = ::failed,
                             onFinally = { cleanupBuildWorkspace() }
                         )
                     }
                 } catch (e: Throwable) {
                     cleanupBuildWorkspace()
-                    UapNotifications.error(
-                        project,
-                        "启动 YPR 制盘进程失败 ($discName)",
-                        e.message ?: e.javaClass.simpleName
-                    )
+                    failed(e)
                 }
             },
             onCanceled = { cleanupBuildWorkspace() },
-            errorNotificationTitle = "YPR 制品归集或构建准备失败",
+            onFailure = ::failed,
             onFinally = {
                 // Guarantees lock & secret-bearing staging dir are cleaned up even if Project was closed before onSuccess ran!
                 if (!handedOffToChildProcess.get()) {

@@ -138,6 +138,7 @@ class DataDictionaryExportDlg private constructor(
                     button("反选") { changeVisible(true) }
                     button("仅选筛选结果") { changeVisible(false) }
                     button("粘贴表名…") { pasteNames() }
+                    button("查看字段…") { showColumns() }
                 }
                 row {
                     cell(checkableTable.scrollPane).align(Align.FILL).resizableColumn()
@@ -171,6 +172,33 @@ class DataDictionaryExportDlg private constructor(
         installListeners()
         updateExportButton()
         dataSourceComponent.reloadAsync()
+    }
+
+    private fun showColumns() {
+        val settings = loadedConnection
+        val row = table().selectedRow.takeIf { it >= 0 } ?: if (table().rowCount == 1) 0 else -1
+        if (settings == null || row < 0 || !isCurrentConnection(settings)) {
+            UapNotifications.warn(project, "查看字段", "请先加载并选中一行数据表")
+            return
+        }
+        val name = table().getValueAt(row, 2).toString()
+        UapBackgroundTasks.runModalSafe(
+            project, isDisposedCheck = { isHostDisposed },
+            backgroundWork = {
+                ClassLoaderUtil.getUapJdbcClassLoader(settings.homePath).use { loader ->
+                    DbUtil.getConnection(loader, settings.driverClass, settings.jdbcUrl, settings.user, settings.password)
+                        .use { DbUtil.getEngine(it).getAllColumnInfo(it, name, false) }
+                }
+            },
+            onSuccess = { fields ->
+                if (isCurrentConnection(settings)) com.tanner.ui.ResultTableDialog(
+                    project, "$name · ${fields.size} 个字段",
+                    arrayOf("字段", "类型", "可空", "默认值", "备注", "枚举"),
+                    fields.map { arrayOf(it.columnName, it.type, it.nullAble, it.defaultValue, it.comment, it.enumValue) }
+                ).show()
+            },
+            errorNotificationTitle = "读取 $name 字段失败"
+        )
     }
 
     fun prefill(names: List<String>) {
@@ -415,7 +443,8 @@ class DataDictionaryExportDlg private constructor(
         val targetDirPath = target.parent.toString()
         prefs["file"] = target.fileName.toString().substringBeforeLast('.')
         prefs["filterDef"] = filterDefFields
-        prefs["pattern"] = filterField.text.trim()
+        val pattern = filterField.text.trim()
+        prefs["pattern"] = pattern
         prefs["format"] = requestedFormat
         project?.let { UapProjectEnvironment.getInstance(it)?.lastDataDictExportPath = targetDirPath }
         close(OK_EXIT_CODE)
@@ -457,8 +486,15 @@ class DataDictionaryExportDlg private constructor(
             onFailure = { error ->
                 val names = selectedTables.mapNotNull { it.tableName }
                 val owner = project
+                val source = settings.dataSourceName
                 UapNotifications.exportFailed(owner, "导出数据字典失败", error) {
                     DataDictionaryExportDlg(owner).apply {
+                        dataSourceComponent.restoreSelection(source)
+                        filterField.text = pattern
+                        exportPathField.text = targetDirPath
+                        fileName.text = target.fileName.toString().substringBeforeLast('.')
+                        exportAsBox.selectedItem = requestedFormat
+                        needFilterDefField.isSelected = filterDefFields
                         requestedNames = names.map { it.uppercase() }.toSet()
                     }.show()
                 }

@@ -11,6 +11,10 @@ import com.intellij.openapi.fileEditor.FileDocumentManager
 import com.intellij.openapi.fileEditor.OpenFileDescriptor
 import com.intellij.openapi.module.ModuleManager
 import com.intellij.openapi.project.Project
+import com.intellij.openapi.progress.ProgressManager
+import com.intellij.openapi.progress.ProcessCanceledException
+import com.tanner.ui.ResultTableDialog
+import com.intellij.ide.actions.RevealFileAction
 import com.intellij.openapi.roots.CompilerModuleExtension
 import com.intellij.openapi.ui.DialogPanel
 import com.intellij.openapi.ui.DialogWrapper
@@ -60,7 +64,10 @@ import javax.swing.JPanel
 import javax.swing.event.ListDataEvent
 import javax.swing.event.ListDataListener
 
-class PatcherDialog(private val event: AnActionEvent) : DialogWrapper(event.project) {
+class PatcherDialog private constructor(
+    private val ownerProject: Project?, selectedFiles: Array<VirtualFile>?
+) : DialogWrapper(ownerProject) {
+    constructor(event: AnActionEvent) : this(event.project, event.getData(CommonDataKeys.VIRTUAL_FILE_ARRAY))
 
     companion object {
         private val IGNORED_COMPILE_DIR_NAMES = setOf("target", "out", "build")
@@ -153,10 +160,8 @@ class PatcherDialog(private val event: AnActionEvent) : DialogWrapper(event.proj
         }
     }
 
-    @Volatile
-    private var dialogDisposed = false
     private val savePathField: TextFieldWithBrowseButton = UapUiComponents.createDirectoryBrowseField(
-        project = event.project,
+        project = ownerProject,
         chooserTitle = "选择补丁输出目录"
     )
     private val patcherNameField = JBTextField()
@@ -195,7 +200,6 @@ class PatcherDialog(private val event: AnActionEvent) : DialogWrapper(event.proj
     private val centerPanel: DialogPanel
 
     init {
-        val selectedFiles = event.getData(CommonDataKeys.VIRTUAL_FILE_ARRAY)
         selectedFiles?.forEach { fileListModel.addElement(it) }
 
         loadDefaults()
@@ -257,6 +261,7 @@ class PatcherDialog(private val event: AnActionEvent) : DialogWrapper(event.proj
                     cell(compression)
                     label("命名规则：")
                     cell(naming)
+                    button("预览映射…") { prepareExport(true) }
                 }
                 row {
                     cell(autoCompileCheckBox)
@@ -307,13 +312,13 @@ class PatcherDialog(private val event: AnActionEvent) : DialogWrapper(event.proj
 
     private fun configureFileList() {
         fieldList.setEmptyText("当前未选择导出文件，点击上方 + 按钮添加文件或目录")
-        fieldList.cellRenderer = VirtualFileListCellRenderer(event.project)
+        fieldList.cellRenderer = VirtualFileListCellRenderer(ownerProject)
         ListSpeedSearch.installOn(fieldList) { it.name }
 
         fieldList.addMouseListener(object : MouseAdapter() {
             override fun mouseClicked(e: MouseEvent) {
                 if (e.clickCount == 2) {
-                    val project = event.project ?: return
+                    val project = ownerProject ?: return
                     val selected = fieldList.selectedValue ?: return
                     if (!selected.isDirectory && selected.isValid) {
                         OpenFileDescriptor(project, selected).navigate(true)
@@ -336,7 +341,7 @@ class PatcherDialog(private val event: AnActionEvent) : DialogWrapper(event.proj
     }
 
     private fun addMoreFiles() {
-        val project = event.project
+        val project = ownerProject
         val descriptor = FileChooserDescriptor(true, true, false, false, false, true)
             .withTitle("添加要打入补丁的文件或目录")
         val baseDir = project?.basePath?.let { LocalFileSystem.getInstance().findFileByIoFile(File(it)) }
@@ -374,7 +379,7 @@ class PatcherDialog(private val event: AnActionEvent) : DialogWrapper(event.proj
     }
 
     private fun loadDefaults() {
-        val environment = UapProjectEnvironment.getInstance(event.project)
+        val environment = UapProjectEnvironment.getInstance(ownerProject)
         val defaultDir = YonDevToolsPaths.resolveDefaultExportDir(
             environment?.lastPatcherPath,
             environment?.mostRecentExportPath()
@@ -385,7 +390,7 @@ class PatcherDialog(private val event: AnActionEvent) : DialogWrapper(event.proj
             userName = System.getProperty("user.name", "developer")
         }
         savePathField.text = FileUtil.toSystemDependentName(defaultDir.toString())
-        val prefs = UiPrefs(event.project, "patch")
+        val prefs = UiPrefs(ownerProject, "patch")
         compression.selectedIndex = prefs["compression"].toIntOrNull()?.takeIf { it in 0..2 } ?: 0
         naming.selectedIndex = if (prefs.flag("short")) 1 else 0
         projectNameField.text = prefs["project"]
@@ -409,11 +414,13 @@ class PatcherDialog(private val event: AnActionEvent) : DialogWrapper(event.proj
         return errors.firstOrNull()
     }
 
-    override fun doOKAction() {
-        if (doValidate() != null) {
+    override fun doOKAction() = prepareExport(false)
+
+    private fun prepareExport(previewOnly: Boolean) {
+        if (!previewOnly && doValidate() != null) {
             return
         }
-        val project = event.project
+        val project = ownerProject
         val exportPath = savePathField.text.trim()
         val patchName = patcherNameField.text.trim()
         val developerName = developerField.text.trim()
@@ -433,8 +440,8 @@ class PatcherDialog(private val event: AnActionEvent) : DialogWrapper(event.proj
             util = ExportPatcherUtil(
                 project,
                 selectedFiles,
-                exportPath,
-                patchName,
+                if (previewOnly) "." else exportPath,
+                if (previewOnly) "preview" else patchName,
                 srcFlagCheckBox.isSelected,
                 serverNameField.text.trim(),
                 cloudFlagCheckBox.isSelected,
@@ -444,8 +451,8 @@ class PatcherDialog(private val event: AnActionEvent) : DialogWrapper(event.proj
                 needClearBrowserCache.isSelected,
                 functionDescription.text,
                 configDescription.text,
-                developerName,
-                versionText,
+                if (previewOnly) "dev" else developerName,
+                if (previewOnly) versionText.ifBlank { "ncc" } else versionText,
                 compression = intArrayOf(-1, 1, 9)[compression.selectedIndex],
                 shortName = naming.selectedIndex == 1
             )
@@ -455,12 +462,39 @@ class PatcherDialog(private val event: AnActionEvent) : DialogWrapper(event.proj
             return
         }
 
-        val replaceExisting = Files.exists(output, LinkOption.NOFOLLOW_LINKS)
-        if (replaceExisting) {
-            if (!Files.isRegularFile(output, LinkOption.NOFOLLOW_LINKS)) {
-                UapNotifications.error(project, "导出路径冲突", "目标补丁路径不是普通文件：\n$output")
+        var replaceExisting = false
+        val progress = ProgressManager.getInstance()
+        try {
+            if (previewOnly) {
+                do {
+                    var rows = emptyList<ExportPatcherUtil.PreviewRow>()
+                    if (!progress.runProcessWithProgressSynchronously(Runnable {
+                            rows = util.preview(progress.progressIndicator)
+                        }, "检查补丁映射", true, project)) return
+                    val issues = rows.count { it.problem != null }
+                    val preview = ResultTableDialog(
+                        project, "补丁映射 · ${rows.size} 项 · $issues 个问题",
+                        arrayOf("源文件", "补丁内路径", "检查结果"),
+                        rows.map { arrayOf(it.source.toString(), it.target, it.problem ?: "正常") }
+                    ) { RevealFileAction.openFile(rows[it].source.toFile()) }
+                    preview.show()
+                    if (preview.exitCode == OK_EXIT_CODE) prepareExport(false)
+                } while (preview.exitCode == ResultTableDialog.RECHECK)
                 return
             }
+            if (!progress.runProcessWithProgressSynchronously(Runnable {
+                    replaceExisting = Files.exists(output, LinkOption.NOFOLLOW_LINKS)
+                    require(!replaceExisting || Files.isRegularFile(output, LinkOption.NOFOLLOW_LINKS)) {
+                        "目标补丁路径不是普通文件：\n$output"
+                    }
+                }, "检查导出位置", true, project)) return
+        } catch (cancel: ProcessCanceledException) {
+            throw cancel
+        } catch (error: Exception) {
+            UapNotifications.error(project, "补丁检查失败", error.message ?: "请检查路径及编译产物")
+            return
+        }
+        if (replaceExisting) {
             val confirmed = MessageDialogBuilder.yesNo(
                 "替换已有补丁",
                 "目标位置已存在同名补丁包，是否覆盖？\n$output"
@@ -487,7 +521,39 @@ class PatcherDialog(private val event: AnActionEvent) : DialogWrapper(event.proj
             this["cloud"] = cloudFlagCheckBox.isSelected
             this["deploy"] = needDeployCheckBox.isSelected
         }
-        val shouldAutoCompile = autoCompileCheckBox.isSelected
+        val includeSources = srcFlagCheckBox.isSelected
+        val compile = autoCompileCheckBox.isSelected
+        val cloud = cloudFlagCheckBox.isSelected
+        val deploy = needDeployCheckBox.isSelected
+        val customer = projectNameField.text
+        val zipLevel = compression.selectedIndex
+        val namingIndex = naming.selectedIndex
+        val server = serverNameField.text
+        val functionText = functionDescription.text
+        val configText = configDescription.text
+        val clearSwing = needClearSwingCache.isSelected
+        val clearBrowser = needClearBrowserCache.isSelected
+        val retry = {
+            PatcherDialog(project, selectedFiles).apply {
+                savePathField.text = exportPath
+                patcherNameField.text = patchName
+                developerField.text = developerName
+                uapVersionField.text = versionText
+                projectNameField.text = customer
+                srcFlagCheckBox.isSelected = includeSources
+                autoCompileCheckBox.isSelected = compile
+                cloudFlagCheckBox.isSelected = cloud
+                needDeployCheckBox.isSelected = deploy
+                compression.selectedIndex = zipLevel
+                naming.selectedIndex = namingIndex
+                serverNameField.text = server
+                functionDescription.text = functionText
+                configDescription.text = configText
+                needClearSwingCache.isSelected = clearSwing
+                needClearBrowserCache.isSelected = clearBrowser
+            }.show()
+        }
+        val shouldAutoCompile = compile
         val javaFilesToCompile = if (shouldAutoCompile) collectJavaFilesToCompile(selectedFiles, project) else emptyList()
 
         // Must close the modal DialogWrapper BEFORE invoking ProjectTaskManager.compile or Task.Backgroundable!
@@ -504,23 +570,19 @@ class PatcherDialog(private val event: AnActionEvent) : DialogWrapper(event.proj
                         return@onSuccess
                     }
                     if (result.hasErrors()) {
-                        UapNotifications.error(project, "增量编译未通过，已中止导出补丁", "请先在构建窗口修复编译错误后再导出补丁")
+                        UapNotifications.exportFailed(project, "增量编译未通过", IllegalStateException("请先修复构建窗口中的错误"), retry = retry)
                         return@onSuccess
                     }
                     refreshCompilerOutputs(project)
-                    runExportTask(project, util, output, replaceExisting)
+                    runExportTask(project, util, output, replaceExisting, retry)
                 }
                 .onError { err ->
                     if (!project.isDisposed) {
-                        UapNotifications.error(
-                            project,
-                            "自动增量编译异常",
-                            err.message ?: "自动编译未能完成，请手动编译模块后重试"
-                        )
+                        UapNotifications.exportFailed(project, "自动增量编译异常", err, retry = retry)
                     }
                 }
         } else {
-            runExportTask(project, util, output, replaceExisting)
+            runExportTask(project, util, output, replaceExisting, retry)
         }
     }
 
@@ -541,7 +603,8 @@ class PatcherDialog(private val event: AnActionEvent) : DialogWrapper(event.proj
         project: Project?,
         util: ExportPatcherUtil,
         output: Path,
-        replaceExisting: Boolean
+        replaceExisting: Boolean,
+        retry: () -> Unit
     ) {
         UapBackgroundTasks.run(
             project = project,
@@ -560,13 +623,8 @@ class PatcherDialog(private val event: AnActionEvent) : DialogWrapper(event.proj
                     output.toFile()
                 )
             },
-            errorNotificationTitle = "导出 UAP 补丁失败"
+            onFailure = { UapNotifications.exportFailed(project, "导出 UAP 补丁失败", it, retry = retry) }
         )
-    }
-
-    override fun dispose() {
-        dialogDisposed = true
-        super.dispose()
     }
 
     override fun getDimensionServiceKey(): String = "yon.devtools.uap.patcher.export.dialog"

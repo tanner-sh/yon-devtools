@@ -2,7 +2,7 @@ package com.tanner.ui
 
 import com.intellij.openapi.actionSystem.*
 import com.intellij.openapi.application.ApplicationManager
-import com.intellij.openapi.application.ReadAction
+import com.intellij.openapi.util.Computable
 import com.intellij.openapi.project.DumbAwareAction
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.ui.DialogWrapper
@@ -148,16 +148,16 @@ internal object EnvironmentCheck {
         val home = uap?.uapHomePath.orEmpty()
         val bip = BipProjectSettings.getInstance(project)
         val root = project.basePath?.let(Path::of)
-        val stack = ReadAction.compute<YonProjectStackDetector.ProjectStack, RuntimeException> {
+        val stack = ApplicationManager.getApplication().runReadAction(Computable {
             YonProjectStackDetector.detectStack(project)
-        }
+        })
         fun check(title: String, action: String?, test: () -> Boolean) {
             val ok = try { test() } catch (e: com.intellij.openapi.progress.ProcessCanceledException) {
                 throw e
             } catch (_: Exception) { false }
             add(CheckRow(title, ok, if (ok) null else action))
         }
-        val jdk = ReadAction.compute<Int?, RuntimeException> { BipProjectSdkHelper.getProjectSdkFeature(project) }
+        val jdk = ApplicationManager.getApplication().runReadAction(Computable { BipProjectSdkHelper.getProjectSdkFeature(project) })
         val needs17 = root != null && BipProjectSdkHelper.detectProjectRequiresJdk17Plus(root)
         check("项目 JDK ${jdk ?: "未设置"}" + if (needs17) "（需要 17+）" else "", "ProjectStructure") {
             jdk != null && (!needs17 || jdk >= 17)

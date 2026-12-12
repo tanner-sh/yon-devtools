@@ -200,9 +200,26 @@ public class ExportPatcherUtilTest extends HeavyPlatformTestCase {
                     "dev",
                     "ncc2105"
             );
+            var mappings = exporter.preview(new EmptyProgressIndicator());
+            assertFalse(Files.exists(exporter.getZipPath()));
+            assertTrue(mappings.size() >= 5);
+            var mtime = Files.getLastModifiedTime(compiledClass);
+            Files.setLastModifiedTime(compiledClass, java.nio.file.attribute.FileTime.fromMillis(1000));
+            assertTrue(exporter.preview(new EmptyProgressIndicator()).stream()
+                    .anyMatch(row -> "编译产物过期".equals(row.getProblem())));
+            Path hidden = compiledClass.resolveSibling("BillVO.tmp");
+            Files.move(compiledClass, hidden);
+            assertTrue(exporter.preview(new EmptyProgressIndicator()).stream()
+                    .anyMatch(row -> "缺少编译产物".equals(row.getProblem())));
+            Files.move(hidden, compiledClass);
+            Files.setLastModifiedTime(compiledClass, mtime);
             exporter.exportPatcher(new EmptyProgressIndicator());
 
             try (ZipFile zf = new ZipFile(exporter.getZipPath().toFile())) {
+                for (var row : mappings) {
+                    assertNull(row.getProblem());
+                    assertNotNull(row.getTarget(), zf.getEntry(row.getTarget().replace('\\', '/')));
+                }
                 assertNotNull(
                         "Java class under parent /src/ workspace must be exported",
                         zf.getEntry("replacement/modules/arap/classes/nc/vo/arap/BillVO.class")
@@ -325,6 +342,9 @@ public class ExportPatcherUtilTest extends HeavyPlatformTestCase {
                     "dev",
                     "ncc2105"
             );
+            assertTrue(conflictExporter.preview(new EmptyProgressIndicator()).stream()
+                    .anyMatch(row -> row.getProblem() != null && row.getProblem().contains("冲突")));
+            assertFalse(Files.exists(conflictExporter.getZipPath()));
             BusinessException conflictErr = org.junit.Assert.assertThrows(
                     BusinessException.class,
                     () -> conflictExporter.exportPatcher(new EmptyProgressIndicator())

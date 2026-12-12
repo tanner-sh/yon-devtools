@@ -194,7 +194,20 @@ class ScriptExportDlg private constructor(private val project: com.intellij.open
                 )
             },
             onFailure = { error ->
-                UapNotifications.exportFailed(project, "导出脚本失败", error) { ScriptExportDlg(project).show() }
+                val owner = project
+                val source = settings.dataSourceName
+                UapNotifications.exportFailed(owner, "导出脚本失败", error) {
+                    ScriptExportDlg(owner).apply {
+                        dataSourceComponent.restoreSelection(source)
+                        exportPathField.text = exportPath
+                        exportModeComboBox.selectedIndex = exportMode
+                        splitGoCheckBox.isSelected = splitGo
+                        heavyNodeCodeText.text = heavyNodeCode
+                        lightNodeCodeText.text = lightNodeCode
+                        mdNameText.text = mdName
+                        mdModuleText.text = mdModule
+                    }.show()
+                }
             }
         )
     }

@@ -63,7 +63,8 @@ object UapToolWindowContentBuilder {
     }
 
     @JvmStatic
-    fun activateLangSearchTab(project: Project?) {
+    @JvmOverloads
+    fun activateLangSearchTab(project: Project?, query: String? = null) {
         if (project == null || project.isDisposed) {
             return
         }
@@ -71,7 +72,13 @@ object UapToolWindowContentBuilder {
         toolWindow.activate({
             val langContent = ensureLangSearchContent(project, toolWindow)
             toolWindow.contentManager.setSelectedContent(langContent, true)
-            langContent.getUserData(LANG_PANEL_KEY)?.focusSearchInput()
+            langContent.getUserData(LANG_PANEL_KEY)?.apply {
+                if (!query.isNullOrBlank()) {
+                    searchField.text = query
+                    triggerSearch()
+                }
+                focusSearchInput()
+            }
         }, true)
     }
 

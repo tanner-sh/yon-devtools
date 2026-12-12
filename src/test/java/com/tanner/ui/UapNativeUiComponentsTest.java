@@ -294,7 +294,13 @@ public class UapNativeUiComponentsTest extends BasePlatformTestCase {
             dsB.setPassword("");
             dsB.setPasswordDecoded(false);
 
+            selector.setDataSourceLoading(true);
+            selector.restoreSelection("ds_beta");
             DataSourceUtil.fillCombo(selector.databaseBox(), new DataSourceMeta[]{dsA, dsB}, selector);
+            selector.markDataSourcesLoaded(tempHome.toString(), null);
+            assertEquals("ds_beta", selector.getCurrMeta().getDataSourceName());
+            selector.restoreSelection("ds_missing");
+            assertEquals("ds_beta", selector.getCurrMeta().getDataSourceName());
             selector.databaseBox().setSelectedItem("ds_alpha");
             selector.passwordField().setText("secret-for-alpha");
 

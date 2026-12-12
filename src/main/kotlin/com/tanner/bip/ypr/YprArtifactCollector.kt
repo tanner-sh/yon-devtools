@@ -1051,17 +1051,21 @@ object YprArtifactCollector {
         indicator: ProgressIndicator? = null,
         scriptSourceDirectory: Path? = null,
         sqlModules: List<BipSqlModuleScanner.SqlScriptModule> = emptyList(),
-        legacyV1Jar: Boolean = false
+        legacyV1Jar: Boolean = false,
+        onStage: (Int) -> Unit = {}
     ) {
         Files.createDirectories(discDirectory.resolve("package"))
         Files.createDirectories(discDirectory.resolve("scripts"))
 
         if (backendModules.isNotEmpty()) {
+            onStage(3)
             stageBackendModules(project, backendModules, discDirectory, indicator)
         }
         if (frontendProjects.isNotEmpty()) {
+            onStage(4)
             stageFrontendProjects(project, frontendProjects, discDirectory, indicator)
         }
+        onStage(5)
         if (sqlModules.isNotEmpty()) {
             indicator?.text = "正在归集引擎脚本模块 (${sqlModules.size} 项)…"
             stageSqlScriptModules(sqlModules, discDirectory, legacyV1Jar)
