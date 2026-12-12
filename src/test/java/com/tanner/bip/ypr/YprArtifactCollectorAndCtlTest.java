@@ -740,9 +740,23 @@ public class YprArtifactCollectorAndCtlTest {
                 "should-not-be-published-on-cancel",
                 StandardCharsets.UTF_8
         );
-        com.intellij.openapi.progress.EmptyProgressIndicator canceledIndicator =
-                new com.intellij.openapi.progress.EmptyProgressIndicator();
-        canceledIndicator.cancel();
+        com.intellij.openapi.progress.ProgressIndicator canceledIndicator =
+                (com.intellij.openapi.progress.ProgressIndicator) java.lang.reflect.Proxy.newProxyInstance(
+                        getClass().getClassLoader(),
+                        new Class[]{com.intellij.openapi.progress.ProgressIndicator.class},
+                        (proxy, method, args) -> {
+                            String m = method.getName();
+                            if ("checkCanceled".equals(m)) {
+                                throw new com.intellij.openapi.progress.ProcessCanceledException();
+                            }
+                            if ("isCanceled".equals(m)) {
+                                return true;
+                            }
+                            if (method.getReturnType() == boolean.class) return false;
+                            if (method.getReturnType() == double.class) return 0.0;
+                            return null;
+                        }
+                );
         try {
             YprArtifactCollector.normalizeAndPublishStagedBuild(
                     List.of(stagedNewPatch),
@@ -762,5 +776,117 @@ public class YprArtifactCollectorAndCtlTest {
                 Files.exists(sourceDisc.resolve("package/i-fi-demo/new-uncommitted.war")));
         assertArrayEquals("Existing baseline archive in sourceDisc/output must remain intact on cancel!",
                 originalArchiveBytes, Files.readAllBytes(existingSourceArchive));
+    }
+
+    @Test
+    public void rollsBackEntireArchiveAndModuleBatchOnMidPublishFailure() throws Exception {
+        Path staging = tempFolder.newFolder("ypr-tx-staging").toPath();
+        Path source = tempFolder.newFolder("ypr-tx-source").toPath();
+
+        // 1. Archive batch rollback: a.tar.gz replaced, then b.tar.gz blocked by a non-empty directory -> a.tar.gz must roll back to old A
+        Path stagingOut = Files.createDirectories(staging.resolve("output/Product"));
+        Path sourceOut = Files.createDirectories(source.resolve("output/Product"));
+        Path stagedA = Files.writeString(stagingOut.resolve("a.tar.gz"), "new-A", StandardCharsets.UTF_8);
+        Path stagedB = Files.writeString(stagingOut.resolve("b.tar.gz"), "new-B", StandardCharsets.UTF_8);
+        Path existingA = Files.writeString(sourceOut.resolve("a.tar.gz"), "old-A", StandardCharsets.UTF_8);
+        Path blockingDirB = Files.createDirectories(sourceOut.resolve("b.tar.gz"));
+        Files.writeString(blockingDirB.resolve("blocker.txt"), "occupied", StandardCharsets.UTF_8);
+
+        org.junit.Assert.assertThrows(
+                BusinessException.class,
+                () -> YprArtifactCollector.publishProducedArchivesToSourceDisc(
+                        List.of(stagedA, stagedB),
+                        staging,
+                        source
+                )
+        );
+        assertEquals("First archive must roll back to old-A when second archive move fails",
+                "old-A", Files.readString(existingA, StandardCharsets.UTF_8));
+        assertTrue("Blocking directory must stay intact", Files.isRegularFile(blockingDirB.resolve("blocker.txt")));
+
+        // 2. Module batch rollback: mod1 replaces cleanly, mod2 target is occupied by a regular file -> mod1 must roll back!
+        Path stagedMod1 = Files.createDirectories(staging.resolve("package/mod1"));
+        Files.writeString(stagedMod1.resolve("app.war"), "new-mod1", StandardCharsets.UTF_8);
+        Path stagedMod2 = Files.createDirectories(staging.resolve("package/mod2"));
+        Files.writeString(stagedMod2.resolve("app.war"), "new-mod2", StandardCharsets.UTF_8);
+
+        Path sourceMod1 = Files.createDirectories(source.resolve("package/mod1"));
+        Files.writeString(sourceMod1.resolve("app.war"), "old-mod1", StandardCharsets.UTF_8);
+        Path sourceMod2Blocker = Files.writeString(source.resolve("package/mod2"), "file-blocks-dir", StandardCharsets.UTF_8);
+
+        org.junit.Assert.assertThrows(
+                BusinessException.class,
+                () -> YprArtifactCollector.syncSelectedStagedArtifactsToSourceDisc(
+                        staging,
+                        source,
+                        List.of("mod1", "mod2"),
+                        false
+                )
+        );
+        assertEquals("mod1 must roll back to old-mod1 when mod2 fails",
+                "old-mod1", Files.readString(sourceMod1.resolve("app.war"), StandardCharsets.UTF_8));
+        assertTrue(Files.isRegularFile(sourceMod2Blocker));
+    }
+
+    @Test
+    public void preservesEnabledExternalDependenciesInProductDiscAndIgnoresDsStoreOnlyFrontendDir() throws Exception {
+        // P2-11: Product disc keeps enabled external dependency `platform` while pruning unchecked workspace module & disabled external dep
+        Path discDir = tempFolder.newFolder("disc-ext-deps").toPath();
+        Path pkgDir = Files.createDirectories(discDir.resolve("package"));
+        Files.writeString(Files.createDirectories(pkgDir.resolve("backend")).resolve("backend-module.war"), "be", StandardCharsets.UTF_8);
+        Files.writeString(Files.createDirectories(pkgDir.resolve("fe-unchecked")).resolve("fe.zip"), "fe", StandardCharsets.UTF_8);
+        Files.writeString(Files.createDirectories(pkgDir.resolve("platform")).resolve("platform-module.war"), "plat", StandardCharsets.UTF_8);
+        Files.writeString(Files.createDirectories(pkgDir.resolve("disabled-ext")).resolve("dis.war"), "dis", StandardCharsets.UTF_8);
+
+        YprProductYamlModel.YprDependencyItem depBe = new YprProductYamlModel.YprDependencyItem();
+        depBe.setCode("backend");
+        depBe.setInstallFlag(true);
+        YprProductYamlModel.YprDependencyItem depPlatform = new YprProductYamlModel.YprDependencyItem();
+        depPlatform.setCode("platform");
+        depPlatform.setInstallFlag(true);
+        YprProductYamlModel.YprDependencyItem depDisabled = new YprProductYamlModel.YprDependencyItem();
+        depDisabled.setCode("disabled-ext");
+        depDisabled.setInstallFlag(false);
+
+        Set<String> prunable = YprArtifactCollector.computePrunableProductDiscModules(
+                List.of("backend", "fe-unchecked"),
+                List.of(depBe, depPlatform, depDisabled)
+        );
+        YprArtifactCollector.pruneUnselectedPackageDirs(discDir, List.of("backend"), prunable, false);
+        assertTrue("Selected backend stays", Files.isRegularFile(pkgDir.resolve("backend/backend-module.war")));
+        assertTrue("Enabled external dependency platform MUST be preserved", Files.isRegularFile(pkgDir.resolve("platform/platform-module.war")));
+        assertFalse("Unchecked workspace module pruned", Files.exists(pkgDir.resolve("fe-unchecked")));
+        assertFalse("Explicitly disabled external dependency pruned", Files.exists(pkgDir.resolve("disabled-ext")));
+
+        // Empty workspace in Product mode must NOT wipe enabled external dependencies either
+        YprArtifactCollector.pruneUnselectedPackageDirs(discDir, List.of(), Set.of(), false);
+        assertTrue("Enabled external dependency survives empty workspace prune", Files.isRegularFile(pkgDir.resolve("platform/platform-module.war")));
+
+        // P2-12: yonyoucloud-buildproduct containing ONLY .DS_Store must be skipped in favor of dist/app.js
+        Path feDir = tempFolder.newFolder("fe-dsstore").toPath();
+        Files.writeString(Files.createDirectories(feDir.resolve("yonyoucloud-buildproduct")).resolve(".DS_Store"), "mac-junk", StandardCharsets.UTF_8);
+        Files.writeString(Files.createDirectories(feDir.resolve("dist")).resolve("app.js"), "console.log('ok');", StandardCharsets.UTF_8);
+
+        Path feZip = YprArtifactCollector.packageFrontendBuildOutput(feDir, "demo-fe", discDir, "demo");
+        boolean foundAppJs = false;
+        try (java.util.zip.ZipFile zf = new java.util.zip.ZipFile(feZip.toFile())) {
+            var entries = zf.entries();
+            while (entries.hasMoreElements()) {
+                String name = entries.nextElement().getName();
+                assertFalse("ZIP must never include .DS_Store", name.endsWith(".DS_Store"));
+                if (name.endsWith("/app.js")) {
+                    foundAppJs = true;
+                }
+            }
+        }
+        assertTrue("Frontend ZIP must contain dist/app.js instead of empty yonyoucloud-buildproduct", foundAppJs);
+
+        // If ONLY .DS_Store exists across all candidate dirs, packaging must fail cleanly
+        Path emptyFeDir = tempFolder.newFolder("fe-dsstore-only").toPath();
+        Files.writeString(Files.createDirectories(emptyFeDir.resolve("yonyoucloud-buildproduct")).resolve(".DS_Store"), "mac-junk", StandardCharsets.UTF_8);
+        org.junit.Assert.assertThrows(
+                BusinessException.class,
+                () -> YprArtifactCollector.packageFrontendBuildOutput(emptyFeDir, "empty-fe", discDir, "empty")
+        );
     }
 }

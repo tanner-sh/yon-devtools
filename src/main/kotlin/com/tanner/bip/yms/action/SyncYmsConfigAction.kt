@@ -25,12 +25,10 @@ class SyncYmsConfigAction : AbstractAnAction(), DumbAware {
             title = "正在同步 YonBIP 旗舰版平台配置与 SSL 证书…",
             backgroundWork = {
                 val deployed = YmsHomeDeployService.scanDeployedModules(ymsHome)
-                val selectedSet = settings.state.selectedModules.toSet()
-                val active = if (selectedSet.isNotEmpty()) {
-                    deployed.filter { it.name in selectedSet }.ifEmpty { deployed }
-                } else {
-                    deployed
-                }
+                val active = YmsHomeDeployService.resolveSelectedDeployedModules(
+                    deployed,
+                    settings.state.selectedModules
+                )
                 YmsConfigSyncService.syncAllToYmsHome(
                     project = project,
                     ymsHome = ymsHome,

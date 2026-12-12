@@ -107,24 +107,42 @@ object BipMavenSettingsService {
         val managedSettings = YonDevToolsPaths.projectMavenSettingsPath(root)
         val legacyYoncodeSettings = YonDevToolsPaths.legacyYoncodeSettingsPath(root)
 
+        val normRoot = root.toAbsolutePath().normalize()
+        val normRootSettings = rootSettings.toAbsolutePath().normalize()
+        val normManagedSettings = managedSettings.toAbsolutePath().normalize()
+        val normLegacyYoncode = legacyYoncodeSettings.toAbsolutePath().normalize()
+
         val chosenPath = if (!overwriteExisting) {
-            val currentlyBound = BipIdeaMavenBridge.getProjectUserSettingsFile(project)?.takeIf { it.isRegularFile() }
+            val currentlyBound = BipIdeaMavenBridge.getProjectUserSettingsFile(project)
+                ?.toAbsolutePath()?.normalize()
+                ?.takeIf { it.isRegularFile() }
             when {
-                currentlyBound != null && currentlyBound.startsWith(root) -> {
+                currentlyBound != null && currentlyBound.startsWith(normRoot) -> {
                     when (currentlyBound) {
-                        rootSettings -> prepareUsableRootSettingsXml(rootSettings, managedSettings).effectiveSettingsPath
-                        legacyYoncodeSettings -> migrateLegacySettingsXml(root, legacyYoncodeSettings, managedSettings)
+                        normManagedSettings -> ensureManagedSettingsXml(project, overwrite = false)
+                        normLegacyYoncode -> {
+                            val migrated = migrateLegacySettingsXml(root, normLegacyYoncode, normManagedSettings)
+                            val creds = BipCredentialStore.getMavenRepoCredentials(project)
+                            syncCredentialsInManagedSettingsXml(migrated, creds?.first, creds?.second)
+                            migrated
+                        }
+                        normRootSettings -> prepareUsableRootSettingsXml(normRootSettings, normManagedSettings).effectiveSettingsPath
                         else -> {
-                            upgradeExistingSettingsInPlace(currentlyBound)
-                            currentlyBound
+                            // User-maintained project settings (e.g. config/team-settings.xml) MUST NEVER be modified in-place;
+                            // if repository/HTTP/schema upgrades are needed, emit a sanitized copy into .yon-devtools/maven/settings.xml.
+                            prepareUsableRootSettingsXml(currentlyBound, normManagedSettings).effectiveSettingsPath
                         }
                     }
                 }
-                managedSettings.isRegularFile() -> ensureManagedSettingsXml(project, overwrite = false)
-                rootSettings.isRegularFile() ->
-                    prepareUsableRootSettingsXml(rootSettings, managedSettings).effectiveSettingsPath
-                legacyYoncodeSettings.isRegularFile() ->
-                    migrateLegacySettingsXml(root, legacyYoncodeSettings, managedSettings)
+                normManagedSettings.isRegularFile() -> ensureManagedSettingsXml(project, overwrite = false)
+                normRootSettings.isRegularFile() ->
+                    prepareUsableRootSettingsXml(normRootSettings, normManagedSettings).effectiveSettingsPath
+                normLegacyYoncode.isRegularFile() -> {
+                    val migrated = migrateLegacySettingsXml(root, normLegacyYoncode, normManagedSettings)
+                    val creds = BipCredentialStore.getMavenRepoCredentials(project)
+                    syncCredentialsInManagedSettingsXml(migrated, creds?.first, creds?.second)
+                    migrated
+                }
                 else -> ensureManagedSettingsXml(project, overwrite = false)
             }
         } else {
@@ -441,7 +459,10 @@ object BipMavenSettingsService {
         if (overwrite || !targetPath.exists()) {
             val legacyPath = YonDevToolsPaths.legacyYoncodeSettingsPath(root)
             if (!overwrite && legacyPath.isRegularFile()) {
-                return migrateLegacySettingsXml(root, legacyPath, targetPath)
+                val migrated = migrateLegacySettingsXml(root, legacyPath, targetPath)
+                val creds = BipCredentialStore.getMavenRepoCredentials(project)
+                syncCredentialsInManagedSettingsXml(migrated, creds?.first, creds?.second)
+                return migrated
             }
             val effectiveDomain = resolveRecommendedMavenRepoDomain(project)
             val creds = BipCredentialStore.getMavenRepoCredentials(project)
@@ -450,12 +471,102 @@ object BipMavenSettingsService {
                 username = creds?.first,
                 password = creds?.second
             )
-            Files.writeString(targetPath, xml, StandardCharsets.UTF_8)
+            writeSettingsAtomically(targetPath, xml)
             refreshSettingsInVfs(targetPath)
         } else {
             upgradeExistingSettingsInPlace(targetPath)
+            val creds = BipCredentialStore.getMavenRepoCredentials(project)
+            syncCredentialsInManagedSettingsXml(targetPath, creds?.first, creds?.second)
         }
         return targetPath
+    }
+
+    /**
+     * Synchronizes ONLY the plugin-managed `<server><id>jfrog</id>...</server>` credentials inside
+     * `.yon-devtools/maven/settings.xml` whenever credentials are updated or cleared, preserving any
+     * other user-defined `<server>` entries and never touching non-managed project XML files.
+     */
+    @JvmStatic
+    fun syncExistingManagedSettingsCredentials(project: Project): Boolean {
+        val basePath = project.basePath?.takeIf { it.isNotBlank() } ?: return false
+        val managedPath = YonDevToolsPaths.projectMavenSettingsPath(Paths.get(basePath))
+        if (!managedPath.isRegularFile()) return false
+        val creds = BipCredentialStore.getMavenRepoCredentials(project)
+        return syncCredentialsInManagedSettingsXml(managedPath, creds?.first, creds?.second)
+    }
+
+    @JvmStatic
+    fun syncCredentialsInManagedSettingsXml(
+        managedSettingsFile: Path,
+        username: String?,
+        password: String?
+    ): Boolean {
+        if (!managedSettingsFile.isRegularFile()) return false
+        val raw = runCatching { Files.readString(managedSettingsFile, StandardCharsets.UTF_8) }.getOrNull()
+            ?: return false
+        val updated = updateJfrogServerCredentialsInXml(raw, username, password)
+        if (updated == raw) return false
+        writeSettingsAtomically(managedSettingsFile, updated)
+        refreshSettingsInVfs(managedSettingsFile)
+        return true
+    }
+
+    @JvmStatic
+    internal fun updateJfrogServerCredentialsInXml(
+        xmlContent: String,
+        username: String?,
+        password: String?
+    ): String {
+        val cleanUser = username?.trim().orEmpty()
+        val cleanPass = password.orEmpty()
+        val serverBlockRegex = Regex("(?s)<server\\b[^>]*>.*?</server>")
+        val idTagRegex = Regex("(?s)<id>\\s*jfrog\\s*</id>")
+        val usernameLineRegex = Regex("(?m)^[ \\t]*<username>.*?</username>[ \\t]*\\r?\\n?")
+        val passwordLineRegex = Regex("(?m)^[ \\t]*<password>.*?</password>[ \\t]*\\r?\\n?")
+
+        return serverBlockRegex.replace(xmlContent) { match ->
+            val block = match.value
+            if (!idTagRegex.containsMatchIn(block)) {
+                return@replace block
+            }
+            val idMatch = idTagRegex.find(block) ?: return@replace block
+            val indentMatch = Regex("(?m)^([ \\t]*)<id>\\s*jfrog\\s*</id>").find(block)
+            val indent = indentMatch?.groupValues?.get(1) ?: "            "
+            val stripped = block
+                .replace(usernameLineRegex, "")
+                .replace(passwordLineRegex, "")
+
+            if (cleanUser.isEmpty() && cleanPass.isEmpty()) {
+                return@replace stripped
+            }
+            val authLines = buildString {
+                if (cleanUser.isNotEmpty()) {
+                    append('\n').append(indent).append("<username>")
+                        .append(StringUtil.escapeXmlEntities(cleanUser)).append("</username>")
+                }
+                if (cleanPass.isNotEmpty()) {
+                    append('\n').append(indent).append("<password>")
+                        .append(StringUtil.escapeXmlEntities(cleanPass)).append("</password>")
+                }
+            }
+            val strippedIdMatch = idTagRegex.find(stripped) ?: return@replace stripped
+            stripped.substring(0, strippedIdMatch.range.last + 1) +
+                authLines +
+                stripped.substring(strippedIdMatch.range.last + 1)
+        }
+    }
+
+    private fun writeSettingsAtomically(targetPath: Path, content: String) {
+        val normTarget = targetPath.toAbsolutePath().normalize()
+        val parent = normTarget.parent ?: throw IllegalStateException("无效 Maven settings 路径: $targetPath")
+        Files.createDirectories(parent)
+        val tmp = parent.resolve(".${normTarget.fileName}.${java.util.UUID.randomUUID().toString().take(8)}.tmp")
+        try {
+            Files.writeString(tmp, content, StandardCharsets.UTF_8)
+            Files.move(tmp, normTarget, java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+        } finally {
+            Files.deleteIfExists(tmp)
+        }
     }
 
     @JvmStatic
@@ -469,13 +580,13 @@ object BipMavenSettingsService {
         val user = username?.trim().orEmpty()
         val pass = password.orEmpty()
 
-        val authBlock = if (user.isNotEmpty() || pass.isNotEmpty()) {
-            """
-            <username>${StringUtil.escapeXmlEntities(user)}</username>
-            <password>${StringUtil.escapeXmlEntities(pass)}</password>
-            """.trimIndent().prependIndent("            ") + "\n"
-        } else {
-            ""
+        val authBlock = buildString {
+            if (user.isNotEmpty()) {
+                appendLine("            <username>${StringUtil.escapeXmlEntities(user)}</username>")
+            }
+            if (pass.isNotEmpty()) {
+                appendLine("            <password>${StringUtil.escapeXmlEntities(pass)}</password>")
+            }
         }
 
         return buildString {

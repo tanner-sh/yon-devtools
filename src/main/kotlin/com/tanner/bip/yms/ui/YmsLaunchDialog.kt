@@ -257,8 +257,7 @@ class YmsLaunchDialog(private val project: Project) : DialogWrapper(project, tru
                     indicator = indicator
                 )
                 val deployedAll = YmsHomeDeployService.scanDeployedModules(ymsHome)
-                val activeModules = deployedAll.filter { it.name in selectedNames }
-                    .ifEmpty { deployedAll }
+                val activeModules = YmsHomeDeployService.resolveSelectedDeployedModules(deployedAll, selectedNames)
 
                 indicator.text = "正在拉取远端 YMS 配置中心、节点映射与 SSL 证书…"
                 val syncSummary = YmsConfigSyncService.syncAllToYmsHome(project, ymsHome, activeModules)

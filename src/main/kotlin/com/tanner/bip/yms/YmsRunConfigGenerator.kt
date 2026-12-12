@@ -329,13 +329,17 @@ object YmsRunConfigGenerator {
 
         val boundScope = envs[BOUND_SCOPE_ENV_KEY]?.trim().orEmpty()
         val profileEnv = envs["mw_profiles_active"]?.trim().orEmpty()
-        if (boundScope.isNotEmpty()) {
-            if (currentProjectScope.isNotEmpty() && boundScope != currentProjectScope) {
-                throw BusinessException(
-                    "已保存的 YMS 运行配置绑定环境 ($boundScope) 与当前项目环境 ($currentProjectScope) 不一致，请先在「YMS 本地启动与联调中心」重新同步并更新运行配置"
-                )
-            }
-        } else if (profileEnv.isNotEmpty() && profileEnv != effectiveProjectEnv) {
+        if (boundScope.isNotEmpty() && currentProjectScope.isNotEmpty() && boundScope != currentProjectScope) {
+            throw BusinessException(
+                "已保存的 YMS 运行配置绑定环境 ($boundScope) 与当前项目环境 ($currentProjectScope) 不一致，请先在「YMS 本地启动与联调中心」重新同步并更新运行配置"
+            )
+        }
+        if (profileEnv.isEmpty()) {
+            throw BusinessException(
+                "已保存的 YMS 运行配置缺少 mw_profiles_active 环境变量，请先在「YMS 本地启动与联调中心」重新生成运行配置"
+            )
+        }
+        if (profileEnv != effectiveProjectEnv) {
             throw BusinessException(
                 "已保存的 YMS 运行配置环境 (mw_profiles_active=$profileEnv) 与当前项目环境 ($effectiveProjectEnv) 不一致，请重新同步并更新运行配置"
             )
@@ -355,6 +359,11 @@ object YmsRunConfigGenerator {
             targetScope.substring(sepIdx + 1)
         } else {
             effectiveProjectEnv
+        }
+        if (profileEnv != scopeEnv) {
+            throw BusinessException(
+                "已保存的 YMS 运行配置实际变量 (mw_profiles_active=$profileEnv) 与绑定作用域 ($targetScope) 冲突，请重新同步并更新运行配置"
+            )
         }
 
         val configDir = ymsHomeDir.resolve("config")

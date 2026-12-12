@@ -166,4 +166,54 @@ public class BipMavenSettingsServiceTest {
         Assert.assertEquals("http://192.0.2.10", vs.getWorkbenchUrl());
         Assert.assertEquals("ak1", vs.getAccessKey());
     }
+
+    @Test
+    public void keepsCustomUserSettingsFileUntouchedAndClearsManagedCredentialsCleanly() throws Exception {
+        Path ws = tempFolder.newFolder("custom-maven-ws").toPath();
+        Path customSettings = Files.createDirectories(ws.resolve("config")).resolve("team-settings.xml");
+        String originalCustomXml = """
+                <!-- Team maintained settings -->
+                <settings xmlns="http://maven.apache.org/SETTINGS/1.0.0"
+                          xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+                          xsi:schemaLocation="http://maven.apache.org/SETTINGS/1.0.0 http://maven.apache.org/xsd/settings-1.0.0.xsd">
+                    <profiles>
+                        <profile>
+                            <id>team</id>
+                            <repositories>
+                                <repository>
+                                    <id>team-http</id>
+                                    <url>http://10.20.30.40/artifactory/repository/</url>
+                                </repository>
+                            </repositories>
+                        </profile>
+                    </profiles>
+                </settings>
+                """;
+        Files.writeString(customSettings, originalCustomXml, StandardCharsets.UTF_8);
+
+        Path managedTarget = ws.resolve(".yon-devtools/maven/settings.xml");
+        BipMavenSettingsService.SanitizedRootSettings sanitized =
+                BipMavenSettingsService.prepareUsableRootSettingsXml(customSettings, managedTarget);
+
+        Assert.assertEquals(managedTarget, sanitized.getEffectiveSettingsPath());
+        Assert.assertEquals(
+                "Custom team-settings.xml must remain byte-for-byte unchanged",
+                originalCustomXml,
+                Files.readString(customSettings, StandardCharsets.UTF_8)
+        );
+        String managedContent = Files.readString(managedTarget, StandardCharsets.UTF_8);
+        Assert.assertTrue(managedContent.contains("Team maintained settings"));
+        Assert.assertTrue(managedContent.contains("SETTINGS/1.2.0"));
+        Assert.assertTrue(managedContent.contains("maven-default-http-blocker"));
+
+        // Verify managed credential sync scrubs jfrog password while leaving custom servers untouched
+        Path managedCredFile = ws.resolve(".yon-devtools/maven/cred-settings.xml");
+        String rendered = BipMavenSettingsService.renderSettingsXml("https://repo.yyrd.com", "alice", "s3cr3t");
+        Files.writeString(managedCredFile, rendered, StandardCharsets.UTF_8);
+        Assert.assertTrue(BipMavenSettingsService.syncCredentialsInManagedSettingsXml(managedCredFile, null, null));
+        String afterClear = Files.readString(managedCredFile, StandardCharsets.UTF_8);
+        Assert.assertFalse(afterClear.contains("s3cr3t"));
+        Assert.assertFalse(afterClear.contains("<username>"));
+        Assert.assertFalse(afterClear.contains("<password>"));
+    }
 }

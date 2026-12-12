@@ -199,6 +199,33 @@ object YmsHomeDeployService {
         return ymsHome
     }
 
+    /**
+     * Resolves active deployed modules matching [requestedModuleNames]:
+     * - When [requestedModuleNames] is empty (explicit full scope), returns all [deployedModules].
+     * - When [requestedModuleNames] is non-empty, strictly verifies EVERY requested module exists in [deployedModules]
+     *   and fails fast listing missing modules instead of silently widening to all deployed modules.
+     */
+    @JvmStatic
+    @Throws(BusinessException::class)
+    fun resolveSelectedDeployedModules(
+        deployedModules: List<DeployedYmsModule>,
+        requestedModuleNames: Collection<String>
+    ): List<DeployedYmsModule> {
+        val requested = requestedModuleNames.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        if (requested.isEmpty()) {
+            return deployedModules
+        }
+        val byName = deployedModules.associateBy { it.name }
+        val missing = requested.filter { it !in byName }
+        if (missing.isNotEmpty()) {
+            val deployedDesc = if (deployedModules.isEmpty()) "无" else deployedModules.joinToString(", ") { it.name }
+            throw BusinessException(
+                "所选 YMS 模块在 YMS Home 中缺失（缺失: ${missing.joinToString(", ")}；当前已部署: $deployedDesc），已中止操作以避免扩大为全量模块，请先重新部署或更新模块选择"
+            )
+        }
+        return requested.map { byName.getValue(it) }
+    }
+
     @JvmStatic
     @Throws(BusinessException::class)
     fun cleanYmsHome(project: Project, ymsHome: Path) {

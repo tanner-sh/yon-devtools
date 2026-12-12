@@ -456,7 +456,10 @@ class YprDiscCenterDialog(private val project: Project) : DialogWrapper(project,
             BipProjectSettings.getInstance(project).state.yprScriptSourceDir = scriptSourceDirField.text.trim()
             selectedUnits = collectSelectedUnits()
             selectedCodes = selectedUnits.map { it.code }
-            allKnownCodes = (units.map { it.code } + loadedConfig.dependencies.map { it.code }).toSet()
+            allKnownCodes = YprArtifactCollector.computePrunableProductDiscModules(
+                workspaceModuleCodes = units.map { it.code },
+                declaredDependencies = loadedConfig.dependencies
+            )
             mode = buildModeCombo.selectedItem as? YprCtlMavenResolver.YprBuildMode
                 ?: YprCtlMavenResolver.YprBuildMode.PRODUCT_DISC
             strictPatchPrune = mode != YprCtlMavenResolver.YprBuildMode.PRODUCT_DISC

@@ -453,4 +453,109 @@ public class YmsConfigSyncServiceTest {
                 Files.exists(configDir.resolve("extra_env_a_only.json")));
         Assert.assertTrue(Files.readString(configDir.resolve("yms_middleware.json"), StandardCharsets.UTF_8).contains("env-b-redis"));
     }
+
+    @Test
+    public void preservesCustomSubdirectoriesAndEmptyDirsAcrossConsoleConfigSync() throws Exception {
+        Path configDir = Files.createDirectories(temp.newFolder("yms-custom-tree").toPath().resolve("config"));
+        Files.writeString(configDir.resolve("user.txt"), "top-level-custom", StandardCharsets.UTF_8);
+        Path nestedDir = Files.createDirectories(configDir.resolve("custom/deep"));
+        Files.writeString(nestedDir.resolve("sample.conf"), "k=v\n", StandardCharsets.UTF_8);
+        Path emptySubDir = Files.createDirectories(configDir.resolve("custom/empty-dir"));
+        Assert.assertTrue(Files.isDirectory(emptySubDir));
+
+        Map<String, JsonElement> envAFull = YmsConfigSyncService.parseConsoleConfigResponse("""
+                {
+                  "module_config.json": {"env": "A"},
+                  "yms_middleware.json": {"redis": "a"},
+                  "yonbip_config.json": {"tenant": "a"},
+                  "stale_only_a.json": {"x": 1}
+                }
+                """);
+        YmsConfigSyncService.writeScopedConsoleConfigs(configDir, "https://env-a.yonyoucloud.com", "dev", envAFull);
+
+        Assert.assertEquals("top-level-custom", Files.readString(configDir.resolve("user.txt"), StandardCharsets.UTF_8));
+        Assert.assertEquals("k=v\n", Files.readString(configDir.resolve("custom/deep/sample.conf"), StandardCharsets.UTF_8));
+        Assert.assertTrue(Files.isDirectory(configDir.resolve("custom/empty-dir")));
+        Assert.assertTrue(Files.isRegularFile(configDir.resolve("stale_only_a.json")));
+
+        // Switch environment -> stale managed JSON purged, custom subtree still intact
+        Map<String, JsonElement> envBFull = YmsConfigSyncService.parseConsoleConfigResponse("""
+                {
+                  "module_config.json": {"env": "B"},
+                  "yms_middleware.json": {"redis": "b"},
+                  "yonbip_config.json": {"tenant": "b"}
+                }
+                """);
+        YmsConfigSyncService.writeScopedConsoleConfigs(configDir, "https://env-b.yonyoucloud.com", "test", envBFull);
+
+        Assert.assertFalse(Files.exists(configDir.resolve("stale_only_a.json")));
+        Assert.assertEquals("top-level-custom", Files.readString(configDir.resolve("user.txt"), StandardCharsets.UTF_8));
+        Assert.assertEquals("k=v\n", Files.readString(configDir.resolve("custom/deep/sample.conf"), StandardCharsets.UTF_8));
+        Assert.assertTrue(Files.isDirectory(configDir.resolve("custom/empty-dir")));
+
+        // Symlink inside config directory must abort swap safely without deleting original config tree
+        Path externalTarget = temp.newFile("outside-secret.txt").toPath();
+        Files.writeString(externalTarget, "secret", StandardCharsets.UTF_8);
+        Files.createSymbolicLink(configDir.resolve("custom/link.txt"), externalTarget);
+        try {
+            YmsConfigSyncService.writeScopedConsoleConfigs(configDir, "https://env-a.yonyoucloud.com", "dev", envAFull);
+            Assert.fail("Expected BusinessException when symlink is present in config directory");
+        } catch (BusinessException expected) {
+            Assert.assertTrue(expected.getMessage().contains("符号链接"));
+        }
+        Assert.assertTrue("Original env-b config must survive aborted swap",
+                YmsConfigSyncService.hasScopedRequiredCachedConfigs(configDir, "https://env-b.yonyoucloud.com", "test"));
+        Assert.assertEquals("k=v\n", Files.readString(configDir.resolve("custom/deep/sample.conf"), StandardCharsets.UTF_8));
+    }
+
+    @Test
+    public void rejectsEmptyTruncatedOrNonContainerCachedCoreConfigsInPreLaunchCheck() throws Exception {
+        Path configDir = Files.createDirectories(temp.newFolder("yms-corrupt-cache").toPath().resolve("config"));
+        JsonObject route = JsonParser.parseString("{\"modA\":{\"context\":\"/modA\",\"ip_nodes\":[\"127.0.0.1:62871\"]}}").getAsJsonObject();
+        YmsConfigSyncService.writeScopedIpNodeMapping(configDir, "https://env-a.yonyoucloud.com", "dev", route);
+        Map<String, JsonElement> validConsole = YmsConfigSyncService.parseConsoleConfigResponse("""
+                {
+                  "module_config.json": {"env": "dev"},
+                  "yms_middleware.json": {"redis": "ok"},
+                  "yonbip_config.json": {"tenant": "t1"}
+                }
+                """);
+        YmsConfigSyncService.writeScopedConsoleConfigs(configDir, "https://env-a.yonyoucloud.com", "dev", validConsole);
+
+        // Baseline valid cache passes both checks
+        Assert.assertTrue(YmsConfigSyncService.hasScopedRequiredCachedConfigs(configDir, "https://env-a.yonyoucloud.com", "dev"));
+        YmsConfigSyncService.verifyConfigBundleScope(configDir, "https://env-a.yonyoucloud.com", "dev", true);
+
+        // 1. Empty module_config.json -> MUST fail both checks
+        Files.writeString(configDir.resolve("module_config.json"), "", StandardCharsets.UTF_8);
+        Assert.assertFalse(YmsConfigSyncService.hasScopedRequiredCachedConfigs(configDir, "https://env-a.yonyoucloud.com", "dev"));
+        try {
+            YmsConfigSyncService.verifyConfigBundleScope(configDir, "https://env-a.yonyoucloud.com", "dev", true);
+            Assert.fail("Expected BusinessException for empty module_config.json");
+        } catch (BusinessException expected) {
+            Assert.assertTrue(expected.getMessage().contains("module_config.json"));
+        }
+
+        // Restore module_config.json, truncate yms_middleware.json -> MUST fail
+        Files.writeString(configDir.resolve("module_config.json"), "{\"env\":\"dev\"}", StandardCharsets.UTF_8);
+        Files.writeString(configDir.resolve("yms_middleware.json"), "{\"redis\":", StandardCharsets.UTF_8);
+        Assert.assertFalse(YmsConfigSyncService.hasScopedRequiredCachedConfigs(configDir, "https://env-a.yonyoucloud.com", "dev"));
+        try {
+            YmsConfigSyncService.verifyConfigBundleScope(configDir, "https://env-a.yonyoucloud.com", "dev", true);
+            Assert.fail("Expected BusinessException for truncated yms_middleware.json");
+        } catch (BusinessException expected) {
+            Assert.assertTrue(expected.getMessage().contains("yms_middleware.json"));
+        }
+
+        // Restore yms_middleware.json, put wrong JSON primitive type in yonbip_config.json -> MUST fail
+        Files.writeString(configDir.resolve("yms_middleware.json"), "{\"redis\":\"ok\"}", StandardCharsets.UTF_8);
+        Files.writeString(configDir.resolve("yonbip_config.json"), "\"just-a-string\"", StandardCharsets.UTF_8);
+        Assert.assertFalse(YmsConfigSyncService.hasScopedRequiredCachedConfigs(configDir, "https://env-a.yonyoucloud.com", "dev"));
+        try {
+            YmsConfigSyncService.verifyConfigBundleScope(configDir, "https://env-a.yonyoucloud.com", "dev", true);
+            Assert.fail("Expected BusinessException for non-container yonbip_config.json");
+        } catch (BusinessException expected) {
+            Assert.assertTrue(expected.getMessage().contains("yonbip_config.json"));
+        }
+    }
 }

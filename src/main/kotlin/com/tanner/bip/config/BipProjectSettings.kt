@@ -30,6 +30,7 @@ class BipProjectSettings : PersistentStateComponent<BipProjectSettings.State> {
         var yprUrl: String = "",
         var accessKey: String = "",
         var envCode: String = "dev",
+        var envCodeExplicitlySet: Boolean = false,
         var ymsHomePath: String = "",
         var ymsVersion: String = "",
         var ymsModulePluginVersion: String = "8.3.1-SNAPSHOT",
@@ -72,6 +73,9 @@ class BipProjectSettings : PersistentStateComponent<BipProjectSettings.State> {
 
     override fun loadState(state: State) {
         stateLoaded = true
+        if (state.envCode.isNotBlank()) {
+            state.envCodeExplicitlySet = true
+        }
         myState = state
     }
 
@@ -186,8 +190,9 @@ class BipProjectSettings : PersistentStateComponent<BipProjectSettings.State> {
             myState.yprUrl = vs.yprUrl
             changed = true
         }
-        if (myState.envCode.isBlank() && vs.envCode.isNotBlank()) {
+        if ((!myState.envCodeExplicitlySet || myState.envCode.isBlank()) && vs.envCode.isNotBlank()) {
             myState.envCode = vs.envCode
+            myState.envCodeExplicitlySet = true
             changed = true
         }
         if (myState.accessKey.isBlank() && vs.accessKey.isNotBlank()) {

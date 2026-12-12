@@ -116,12 +116,21 @@ object YprDiscArchiveNormalizer {
             // so any hard-linked files in siblingBuildDir NEVER have their permissions or XML contents mutated!
             val tmp = Files.createTempDirectory("ypr-norm-")
             tempExtractRoot = tmp
-            val workingBuildDir = if (siblingBuildDir.isDirectory()) {
+            val hasValidExplodedDir = siblingBuildDir.isDirectory() && hasValidYprManifestUnder(siblingBuildDir)
+            val workingBuildDir = if (hasValidExplodedDir) {
                 val copiedBuildDir = tmp.resolve(requireSafeArchiveSegment(rawPkgName, "出盘构建目录名"))
                 copyExplodedDirectoryUnlinked(siblingBuildDir, copiedBuildDir, indicator)
                 copiedBuildDir
             } else {
-                extractTarGzToDirectory(normArchive, tmp, indicator)
+                try {
+                    extractTarGzToDirectory(normArchive, tmp, indicator)
+                } catch (extractErr: Exception) {
+                    if (extractErr is BusinessException) throw extractErr
+                    throw BusinessException(
+                        "制盘归档损坏或无法解压 ($normArchive): ${extractErr.message ?: extractErr.javaClass.simpleName}",
+                        extractErr
+                    )
+                }
                 val topChildren = Files.list(tmp).use { it.toList() }
                 if (topChildren.size == 1 && topChildren[0].isDirectory()) topChildren[0] else tmp
             }
@@ -136,6 +145,7 @@ object YprDiscArchiveNormalizer {
                 ),
                 "出盘归档包名"
             )
+            verifyNormalizedBuildHasValidPayload(workingBuildDir, canonicalPkgName)
             indicator?.checkCanceled()
 
             val normParentDir = parentDir.toAbsolutePath().normalize()
@@ -287,13 +297,9 @@ object YprDiscArchiveNormalizer {
             parentSerialNum = childText(root, "serialNum")
             canonicalPackageName = rawPackageName
         } else {
-            parentType = "Product"
-            parentCode = productConfig.code
-            parentName = productConfig.name.ifBlank { parentCode }
-            showVersion = productConfig.showVersion
-            parentVersion = YprProductYamlModel.computeInnerCode(showVersion, productConfig.productLineCode.ifBlank { "c" })
-            parentSerialNum = ""
-            canonicalPackageName = rawPackageName
+            throw BusinessException(
+                "制盘归档缺少有效的 Product/ypr.xml 或 Patch/ypr.xml 清单，已拒绝发布空盘或损坏包: $rawPackageName"
+            )
         }
 
         // 2. Normalize all Application/* microservices
@@ -339,6 +345,41 @@ object YprDiscArchiveNormalizer {
         // Ensure any newly created metadata files also carry 0755 permissions on disk
         purgeStrayFilesAndFixPermissions(buildDir)
         return canonicalPackageName
+    }
+
+    private fun hasValidYprManifestUnder(dir: Path): Boolean {
+        if (!dir.isDirectory()) return false
+        return findSingleYprXmlUnder(dir.resolve("Product")) != null ||
+            findSingleYprXmlUnder(dir.resolve("Patch")) != null
+    }
+
+    @Throws(BusinessException::class)
+    private fun verifyNormalizedBuildHasValidPayload(buildDir: Path, packageName: String) {
+        val productYpr = findSingleYprXmlUnder(buildDir.resolve("Product"))
+        val patchYpr = findSingleYprXmlUnder(buildDir.resolve("Patch"))
+        if (productYpr == null && patchYpr == null) {
+            throw BusinessException("标准化后的制盘归档缺少 Product/Patch 清单 (ypr.xml): $packageName")
+        }
+        var regularFileCount = 0
+        var hasNonManifestPayload = false
+        Files.walkFileTree(buildDir, object : SimpleFileVisitor<Path>() {
+            override fun visitFile(file: Path, attrs: BasicFileAttributes): FileVisitResult {
+                if (!attrs.isRegularFile) return FileVisitResult.CONTINUE
+                val name = file.fileName?.toString().orEmpty()
+                if (name == ".DS_Store" || name == "Thumbs.db") return FileVisitResult.CONTINUE
+                regularFileCount++
+                val normFile = file.toAbsolutePath().normalize()
+                if (normFile != productYpr?.toAbsolutePath()?.normalize() &&
+                    normFile != patchYpr?.toAbsolutePath()?.normalize()
+                ) {
+                    hasNonManifestPayload = true
+                }
+                return FileVisitResult.CONTINUE
+            }
+        })
+        if (regularFileCount == 0 || !hasNonManifestPayload) {
+            throw BusinessException("制盘归档 [$packageName] 不包含任何有效业务文件（仅空目录或仅有顶层清单），已拒绝发布")
+        }
     }
 
     private fun relocateProductInnerVersionIfNeeded(productYprXml: Path, expectedInnerVersion: String): String {

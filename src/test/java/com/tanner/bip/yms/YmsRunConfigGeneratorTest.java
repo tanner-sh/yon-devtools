@@ -210,4 +210,66 @@ public class YmsRunConfigGeneratorTest {
             Assert.assertTrue(expected.getMessage().contains("不一致"));
         }
     }
+
+    @Test
+    public void rejectsProfileMismatchEvenWithMatchingBoundScopeAndStrictModuleResolution() throws Exception {
+        // P2-13: Bound scope + project + disk are all dev, but mw_profiles_active was manually changed to prod -> BLOCKED!
+        Path ymsHome = tempFolder.newFolder("profile-mismatch-home").toPath();
+        Path configDir = Files.createDirectories(ymsHome.resolve("config"));
+        com.google.gson.JsonObject routeA = com.google.gson.JsonParser.parseString(
+                "{\"modA\":{\"context\":\"/modA\",\"ip_nodes\":[\"127.0.0.1:62871\"]}}"
+        ).getAsJsonObject();
+        Map<String, com.google.gson.JsonElement> consoleA = YmsConfigSyncService.parseConsoleConfigResponse("""
+                {
+                  "module_config.json": {"env": "dev"},
+                  "yms_middleware.json": {"redis": "dev"},
+                  "yonbip_config.json": {"tenant": "dev"}
+                }
+                """);
+        YmsConfigSyncService.writeScopedIpNodeMapping(configDir, "https://env-a.yonyoucloud.com", "dev", routeA);
+        YmsConfigSyncService.writeScopedConsoleConfigs(configDir, "https://env-a.yonyoucloud.com", "dev", consoleA);
+
+        Map<String, String> tamperedEnvs = new java.util.LinkedHashMap<>();
+        tamperedEnvs.put(YmsRunConfigGenerator.BOUND_SCOPE_ENV_KEY, "https://env-a.yonyoucloud.com|dev");
+        tamperedEnvs.put("mw_profiles_active", "prod");
+        tamperedEnvs.put("YMS_ENABLE_MODULE", "modA");
+
+        try {
+            YmsRunConfigGenerator.verifyPreLaunchEnvironment(ymsHome, tamperedEnvs, "https://env-a.yonyoucloud.com", "dev");
+            Assert.fail("Expected BusinessException when mw_profiles_active=prod disagrees with boundScope=dev");
+        } catch (com.tanner.base.BusinessException expected) {
+            Assert.assertTrue(expected.getMessage().contains("mw_profiles_active"));
+        }
+
+        // Missing mw_profiles_active must also be blocked
+        Map<String, String> missingProfileEnvs = new java.util.LinkedHashMap<>(tamperedEnvs);
+        missingProfileEnvs.remove("mw_profiles_active");
+        try {
+            YmsRunConfigGenerator.verifyPreLaunchEnvironment(ymsHome, missingProfileEnvs, "https://env-a.yonyoucloud.com", "dev");
+            Assert.fail("Expected BusinessException when mw_profiles_active is missing");
+        } catch (com.tanner.base.BusinessException expected) {
+            Assert.assertTrue(expected.getMessage().contains("mw_profiles_active"));
+        }
+
+        // P2-21: Selected modules not found on disk must NEVER widen to all deployed modules
+        List<YmsHomeDeployService.DeployedYmsModule> deployed = List.of(
+                new YmsHomeDeployService.DeployedYmsModule("mod-b", "/mod-b", ymsHome.resolve("modules/mod-b"))
+        );
+        try {
+            YmsHomeDeployService.resolveSelectedDeployedModules(deployed, List.of("mod-a"));
+            Assert.fail("Expected BusinessException when requested mod-a is absent");
+        } catch (com.tanner.base.BusinessException expected) {
+            Assert.assertTrue(expected.getMessage().contains("mod-a"));
+        }
+        try {
+            YmsHomeDeployService.resolveSelectedDeployedModules(deployed, List.of("mod-b", "mod-missing"));
+            Assert.fail("Expected BusinessException on partial match with missing module");
+        } catch (com.tanner.base.BusinessException expected) {
+            Assert.assertTrue(expected.getMessage().contains("mod-missing"));
+        }
+        // Empty selection (explicit full scope) returns all deployed
+        Assert.assertEquals(1, YmsHomeDeployService.resolveSelectedDeployedModules(deployed, List.of()).size());
+        // Exact match returns matched module
+        Assert.assertEquals("mod-b", YmsHomeDeployService.resolveSelectedDeployedModules(deployed, List.of("mod-b")).get(0).getName());
+    }
 }

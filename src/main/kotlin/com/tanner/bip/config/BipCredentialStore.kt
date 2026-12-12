@@ -76,8 +76,7 @@ object BipCredentialStore {
             val projectAk = runCatching {
                 BipProjectSettings.getInstance(project).state.accessKey.trim()
             }.getOrDefault("")
-            val existingDefaultSk = PasswordSafe.instance.getPassword(attributes(project, "accessSecret")).orEmpty().trim()
-            if (cleanAk.isEmpty() || projectAk == cleanAk || (projectAk.isEmpty() && existingDefaultSk.isEmpty())) {
+            if (cleanAk.isEmpty() || (projectAk.isNotEmpty() && projectAk == cleanAk)) {
                 val defaultAttr = attributes(project, "accessSecret")
                 if (cleanSk.isEmpty()) {
                     PasswordSafe.instance.set(defaultAttr, null)
@@ -111,7 +110,9 @@ object BipCredentialStore {
         val projectAk = runCatching {
             BipProjectSettings.getInstance(project).state.accessKey.trim()
         }.getOrDefault("")
-        if (defaultSk.isNotEmpty() && (defaultUserAk == cleanAk || projectAk == cleanAk)) {
+        val defaultBoundToRequestedAk = defaultUserAk == cleanAk ||
+            ((defaultUserAk.isEmpty() || defaultUserAk == "ak") && projectAk.isNotEmpty() && projectAk == cleanAk)
+        if (defaultSk.isNotEmpty() && defaultBoundToRequestedAk) {
             return defaultSk
         }
         val vsConfig = BipProjectSettings.readVsCodeYdsConfig(project)
@@ -119,7 +120,7 @@ object BipCredentialStore {
             setAccessSecretForKey(project, cleanAk, vsConfig.accessSecret)
             return vsConfig.accessSecret.trim()
         }
-        return if (projectAk.isEmpty()) defaultSk else ""
+        return ""
     }
 
     @JvmStatic

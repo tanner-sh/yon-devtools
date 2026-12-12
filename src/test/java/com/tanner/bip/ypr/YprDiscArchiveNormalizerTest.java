@@ -212,6 +212,31 @@ public class YprDiscArchiveNormalizerTest {
         );
     }
 
+    @Test
+    public void rejectsCorruptOrEmptyDiscArchivesEvenWhenEmptySiblingDirectoryExists() throws Exception {
+        Path discDir = createDiscWithConfig("c-bad", "空盘测试", "c.5.0.2507", false);
+        Path outDir = Files.createDirectories(discDir.resolve("output/Product"));
+
+        // 1. 7-byte corrupt tar.gz paired with empty sibling dir bad/ -> must throw BusinessException
+        Path badTar = outDir.resolve("bad.tar.gz");
+        Files.writeString(badTar, "not-tgz", StandardCharsets.UTF_8);
+        Files.createDirectories(outDir.resolve("bad"));
+        org.junit.Assert.assertThrows(
+                com.tanner.base.BusinessException.class,
+                () -> YprDiscArchiveNormalizer.normalizeArchive(badTar, discDir)
+        );
+
+        // 2. Valid tar.gz archive containing only empty directories (no Product/Patch ypr.xml) -> must throw
+        Path emptySrc = Files.createDirectories(tempFolder.newFolder("empty-src").toPath());
+        Files.createDirectories(emptySrc.resolve("Product"));
+        Path emptyTar = outDir.resolve("empty-only.tar.gz");
+        YprDiscArchiveNormalizer.writeDirectoryToTarGz(emptySrc, "empty-only", emptyTar);
+        org.junit.Assert.assertThrows(
+                com.tanner.base.BusinessException.class,
+                () -> YprDiscArchiveNormalizer.normalizeArchive(emptyTar, discDir)
+        );
+    }
+
     private Path createDiscWithConfig(String code, String name, String showVersion, boolean needMultilang) throws Exception {
         Path discDir = tempFolder.newFolder("disc-" + showVersion.replace('.', '_')).toPath();
         YprProductYamlModel.YprProductConfig cfg = new YprProductYamlModel.YprProductConfig();

@@ -394,46 +394,80 @@ class BipConfigPanel(private val project: Project) : Disposable {
 
     @Throws(ConfigurationException::class)
     fun apply() {
+        // Phase 1: Validate ALL form inputs BEFORE mutating project settings, credentials, or sessions
         val portText = serverPortField.text.trim().ifBlank { BipProjectSettings.DEFAULT_SERVER_PORT.toString() }
         val parsedPort = portText.toIntOrNull()
         if (parsedPort == null || parsedPort !in 1..65535) {
             throw ConfigurationException("本地启动端口必须是 1~65535 之间的整数")
         }
+        val candidateBindPattern = bindPatternField.text.trim()
+        if (candidateBindPattern.isNotEmpty()) {
+            runCatching { Regex(candidateBindPattern) }.onFailure {
+                throw ConfigurationException("网卡匹配正则语法无效：${it.message}")
+            }
+        }
 
+        val candidateWorkbenchUrl = workbenchUrlField.text.trim()
+        val candidateYmsCloudUrl = ymsCloudUrlField.text.trim()
+        val candidateYprUrl = yprUrlField.text.trim()
+        val candidateEnvCode = envCodeField.text.trim().ifBlank { "dev" }
+        val candidateAccessKey = accessKeyField.text.trim()
+        val candidateAccessSecret = String(accessSecretField.password).trim()
+        val candidateYmsHome = ymsHomeBrowseField.text.trim()
+        val candidateYmsVersion = ymsVersionField.text.trim()
+        val candidateYmsPluginVersion = ymsPluginVersionField.text.trim().ifBlank { "8.3.1-SNAPSHOT" }
+        val candidateBindAddress = bindAddressField.text.trim()
+        val candidateExternalRdbga = externalRdbgaField.text.trim()
+        val candidateMavenRepoDomain = mavenRepoDomainField.text.trim()
+        val candidateMavenRepoUser = mavenRepoUserField.text.trim()
+        val candidateMavenRepoPass = String(mavenRepoPassField.password)
+        val candidateNpmRegistry = npmRegistryField.text.trim()
+        val candidateNodeExtraCa = nodeExtraCaField.text.trim()
+        val candidateNpmSkipSsl = npmSkipSslCheck.isSelected
+        val candidateNodeDir = nodeDirBrowseField.text.trim()
+        val candidateChromePath = chromePathBrowseField.text.trim()
+        val candidateYprCtlVersion = yprCtlVersionField.text.trim().ifBlank { BipProjectSettings.DEFAULT_YPR_CTL_VERSION }
+        val candidateYprCtlCustomJar = yprCtlCustomJarField.text.trim()
+
+        // Phase 2: Commit validated state atomically
         val settings = BipProjectSettings.getInstance(project).state
         val previousOrigin = BipEndpointResolver.normalizeOrigin(settings.workbenchUrl).lowercase()
-        val newOrigin = BipEndpointResolver.normalizeOrigin(workbenchUrlField.text.trim()).lowercase()
+        val newOrigin = BipEndpointResolver.normalizeOrigin(candidateWorkbenchUrl).lowercase()
+
+        settings.workbenchUrl = candidateWorkbenchUrl
+        settings.ymsCloudUrl = candidateYmsCloudUrl
+        settings.yprUrl = candidateYprUrl
+        settings.envCode = candidateEnvCode
+        settings.envCodeExplicitlySet = true
+        settings.accessKey = candidateAccessKey
+        settings.ymsHomePath = candidateYmsHome
+        settings.ymsVersion = candidateYmsVersion
+        settings.ymsModulePluginVersion = candidateYmsPluginVersion
+        settings.serverBindAddress = candidateBindAddress
+        settings.serverBindAddressPattern = candidateBindPattern
+        settings.serverPort = parsedPort
+        settings.externalRdbgaEntries = candidateExternalRdbga
+        settings.mavenRepoDomain = candidateMavenRepoDomain
+        settings.npmRegistryUrl = candidateNpmRegistry
+        settings.nodeExtraCaCertsPath = candidateNodeExtraCa
+        settings.npmSkipSslVerify = candidateNpmSkipSsl
+        settings.nodeBinDirectoryPath = candidateNodeDir
+        settings.chromeExecutablePath = candidateChromePath
+        settings.yprCtlVersion = candidateYprCtlVersion
+        settings.yprCtlCustomJarPath = candidateYprCtlCustomJar
+
+        // Phase 3: Persist credentials, sync managed Maven settings, and clean up obsolete sessions
+        BipCredentialStore.setAccessSecret(project, settings.accessKey, candidateAccessSecret)
+        BipCredentialStore.setMavenRepoCredentials(
+            project,
+            candidateMavenRepoUser,
+            candidateMavenRepoPass
+        )
+        com.tanner.bip.deps.BipMavenSettingsService.syncExistingManagedSettingsCredentials(project)
         if (previousOrigin.isNotEmpty() && previousOrigin != newOrigin) {
             // Workbench platform origin changed -> purge cached auto session cookie from the old origin
             BipCredentialStore.setAutoSessionCookie(project, "")
         }
-        settings.workbenchUrl = workbenchUrlField.text.trim()
-        settings.ymsCloudUrl = ymsCloudUrlField.text.trim()
-        settings.yprUrl = yprUrlField.text.trim()
-        settings.envCode = envCodeField.text.trim().ifBlank { "dev" }
-        settings.accessKey = accessKeyField.text.trim()
-        settings.ymsHomePath = ymsHomeBrowseField.text.trim()
-        settings.ymsVersion = ymsVersionField.text.trim()
-        settings.ymsModulePluginVersion = ymsPluginVersionField.text.trim().ifBlank { "8.3.1-SNAPSHOT" }
-        settings.serverBindAddress = bindAddressField.text.trim()
-        settings.bindPatternSafeAssign(bindPatternField.text.trim())
-        settings.serverPort = parsedPort
-        settings.externalRdbgaEntries = externalRdbgaField.text.trim()
-        settings.mavenRepoDomain = mavenRepoDomainField.text.trim()
-        settings.npmRegistryUrl = npmRegistryField.text.trim()
-        settings.nodeExtraCaCertsPath = nodeExtraCaField.text.trim()
-        settings.npmSkipSslVerify = npmSkipSslCheck.isSelected
-        settings.nodeBinDirectoryPath = nodeDirBrowseField.text.trim()
-        settings.chromeExecutablePath = chromePathBrowseField.text.trim()
-        settings.yprCtlVersion = yprCtlVersionField.text.trim().ifBlank { BipProjectSettings.DEFAULT_YPR_CTL_VERSION }
-        settings.yprCtlCustomJarPath = yprCtlCustomJarField.text.trim()
-
-        BipCredentialStore.setAccessSecret(project, settings.accessKey, String(accessSecretField.password).trim())
-        BipCredentialStore.setMavenRepoCredentials(
-            project,
-            mavenRepoUserField.text.trim(),
-            String(mavenRepoPassField.password)
-        )
         applyManualCookieRespectingOriginChange(
             previousOrigin = previousOrigin,
             newOrigin = newOrigin,
@@ -481,15 +515,6 @@ class BipConfigPanel(private val project: Project) : Disposable {
         loadedManualCookieOrigin = newOrigin
         manualCookieBoundFieldOrigin = newOrigin
         manualCookieTypedForCurrentOrigin = false
-    }
-
-    private fun BipProjectSettings.State.bindPatternSafeAssign(pattern: String) {
-        if (pattern.isNotEmpty()) {
-            runCatching { Regex(pattern) }.onFailure {
-                throw ConfigurationException("网卡匹配正则语法无效：${it.message}")
-            }
-        }
-        this.serverBindAddressPattern = pattern
     }
 
     fun reset() {

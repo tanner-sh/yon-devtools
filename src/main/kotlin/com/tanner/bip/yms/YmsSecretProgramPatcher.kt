@@ -31,17 +31,18 @@ class YmsSecretProgramPatcher : JavaProgramPatcher() {
         if (project.isDisposed) {
             return
         }
-        if (YmsRunConfigGenerator.isPluginGeneratedYmsApplicationConfig(appConfig)) {
-            try {
-                YmsRunConfigGenerator.verifySavedApplicationConfiguration(appConfig)
-            } catch (e: BusinessException) {
-                UapNotifications.error(
-                    project,
-                    "已拦截跨环境 YMS 启动",
-                    e.message ?: "YMS 运行配置环境作用域校验未通过"
-                )
-                throw ProcessCanceledException()
-            }
+        if (!YmsRunConfigGenerator.isPluginGeneratedYmsApplicationConfig(appConfig)) {
+            return
+        }
+        try {
+            YmsRunConfigGenerator.verifySavedApplicationConfiguration(appConfig)
+        } catch (e: BusinessException) {
+            UapNotifications.error(
+                project,
+                "已拦截跨环境 YMS 启动",
+                e.message ?: "YMS 运行配置环境作用域校验未通过"
+            )
+            throw ProcessCanceledException()
         }
         val bipSettings = BipProjectSettings.getInstance(project)
         bipSettings.hydrateFromVsCodeIfMissing(project)

@@ -516,14 +516,118 @@ object YprArtifactCollector {
                 return@any false
             }
             val resourcesDir = xmlPath.parent?.resolve("resources") ?: return@any false
-            resourcesDir.isDirectory() && hasAnyRegularFile(resourcesDir)
+            resourcesDir.isDirectory() && hasAnyValidFrontendPayloadFile(resourcesDir)
+        }
+    }
+
+    private data class StagedReplacement(
+        val stagedTmp: Path,
+        val target: Path,
+        val isDirectory: Boolean
+    )
+
+    private data class CommittedReplacement(
+        val target: Path,
+        val backup: Path?,
+        val isDirectory: Boolean
+    )
+
+    /**
+     * Atomically commits a batch of pre-staged `.tmp` files and/or directories into their final destinations.
+     * If ANY move fails mid-batch, every previously committed item is rolled back in reverse order
+     * (newly created items are deleted; replaced items are restored from their `.bak` siblings).
+     * Backups are deleted ONLY after the entire batch succeeds.
+     */
+    @Throws(BusinessException::class)
+    private fun commitBatchReplacementsAtomically(
+        stagedItems: List<StagedReplacement>
+    ) {
+        val committed = ArrayList<CommittedReplacement>(stagedItems.size)
+        try {
+            for (item in stagedItems) {
+                val normTarget = item.target.toAbsolutePath().normalize()
+                val parent = normTarget.parent ?: throw BusinessException("无效的目标提交路径: $normTarget")
+                Files.createDirectories(parent)
+
+                var backupOld: Path? = null
+                if (Files.exists(normTarget, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+                    if (!item.isDirectory && Files.isDirectory(normTarget, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+                        throw BusinessException("目标文件路径被目录占用，无法替换: $normTarget")
+                    }
+                    if (item.isDirectory && Files.isRegularFile(normTarget, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+                        throw BusinessException("目标目录路径被普通文件占用，无法替换: $normTarget")
+                    }
+                    val bak = parent.resolve(".${normTarget.fileName}.bak-${System.nanoTime()}-${UUID.randomUUID().toString().take(6)}")
+                    Files.move(normTarget, bak, StandardCopyOption.REPLACE_EXISTING)
+                    backupOld = bak
+                }
+                try {
+                    Files.move(item.stagedTmp, normTarget, StandardCopyOption.REPLACE_EXISTING)
+                } catch (moveErr: Exception) {
+                    if (backupOld != null && Files.exists(backupOld, java.nio.file.LinkOption.NOFOLLOW_LINKS) &&
+                        !Files.exists(normTarget, java.nio.file.LinkOption.NOFOLLOW_LINKS)
+                    ) {
+                        runCatching { Files.move(backupOld, normTarget, StandardCopyOption.REPLACE_EXISTING) }
+                    }
+                    throw BusinessException("提交目标失败 ($normTarget): ${moveErr.message}", moveErr)
+                }
+                committed.add(CommittedReplacement(target = normTarget, backup = backupOld, isDirectory = item.isDirectory))
+            }
+        } catch (err: Throwable) {
+            val rollbackFailures = ArrayList<String>()
+            for (entry in committed.asReversed()) {
+                try {
+                    if (Files.exists(entry.target, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+                        if (Files.isDirectory(entry.target, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+                            YonDevToolsPaths.deleteRecursivelyQuietly(entry.target)
+                        } else {
+                            Files.deleteIfExists(entry.target)
+                        }
+                    }
+                    if (entry.backup != null && Files.exists(entry.backup, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+                        Files.move(entry.backup, entry.target, StandardCopyOption.REPLACE_EXISTING)
+                    }
+                } catch (rbErr: Exception) {
+                    rollbackFailures.add("${entry.target} (备份保留于 ${entry.backup}): ${rbErr.message}")
+                }
+            }
+            if (rollbackFailures.isNotEmpty()) {
+                val baseMsg = err.message ?: err.javaClass.simpleName
+                throw BusinessException(
+                    "$baseMsg；批量回滚部分失败（已保留备份）：${rollbackFailures.joinToString("; ")}",
+                    err
+                )
+            }
+            if (err is BusinessException) throw err
+            throw BusinessException("批量发布失败并已回滚全部变更: ${err.message}", err)
+        } finally {
+            for (item in stagedItems) {
+                if (Files.exists(item.stagedTmp, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+                    if (Files.isDirectory(item.stagedTmp, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+                        YonDevToolsPaths.deleteRecursivelyQuietly(item.stagedTmp)
+                    } else {
+                        runCatching { Files.deleteIfExists(item.stagedTmp) }
+                    }
+                }
+            }
+        }
+        // Entire batch succeeded -> delete backups cleanly
+        for (entry in committed) {
+            entry.backup?.let { bak ->
+                if (Files.exists(bak, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+                    if (Files.isDirectory(bak, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+                        YonDevToolsPaths.deleteRecursivelyQuietly(bak)
+                    } else {
+                        runCatching { Files.deleteIfExists(bak) }
+                    }
+                }
+            }
         }
     }
 
     /**
-     * Atomically replaces each selected module directory in [sourceDiscDirectory]`/package/` from [stagingDiscDir]
-     * (building a complete sibling temp directory first and swapping via `Files.move`, rolling back on failure),
-     * without ever deleting unselected modules in [sourceDiscDirectory]`/package/`.
+     * Atomically replaces all selected module directories, scripts, and YMS cache in [sourceDiscDirectory] from
+     * [stagingDiscDir] inside a single transactional batch (any failure rolls back all earlier replacements).
      */
     @JvmStatic
     fun syncSelectedStagedArtifactsToSourceDisc(
@@ -532,71 +636,85 @@ object YprArtifactCollector {
         selectedModuleCodes: Collection<String>,
         syncScriptsAndYmsCache: Boolean = true
     ) {
-        val normStaging = stagingDiscDir.toAbsolutePath().normalize()
-        val normSource = sourceDiscDirectory.toAbsolutePath().normalize()
-        if (normStaging == normSource) return
-
-        Files.createDirectories(normSource.resolve("package"))
-        for (rawCode in selectedModuleCodes) {
-            val code = rawCode.trim()
-            if (!BipSqlModuleScanner.isValidSinglePathSegment(code)) continue
-            val stagedMod = resolveSafePackageModuleDir(normStaging, code)
-            if (stagedMod.isDirectory()) {
-                val targetMod = resolveSafePackageModuleDir(normSource, code)
-                replaceDirectoryAtomically(stagedMod, targetMod)
-            }
-        }
-        if (syncScriptsAndYmsCache) {
-            val stagedScripts = normStaging.resolve("scripts")
-            if (stagedScripts.isDirectory()) {
-                syncDatabaseScripts(stagedScripts, normSource.resolve("scripts"))
-            }
-            val stagedYmsCache = normStaging.resolve(LOCAL_YMS_APPS_DIR_REL)
-            val targetYmsCache = normSource.resolve(LOCAL_YMS_APPS_DIR_REL)
-            if (stagedYmsCache.isDirectory()) {
-                replaceDirectoryAtomically(stagedYmsCache, targetYmsCache)
-            }
+        val stagedItems = prepareSelectedArtifactReplacements(
+            stagingDiscDir = stagingDiscDir,
+            sourceDiscDirectory = sourceDiscDirectory,
+            selectedModuleCodes = selectedModuleCodes,
+            syncScriptsAndYmsCache = syncScriptsAndYmsCache
+        )
+        if (stagedItems.isNotEmpty()) {
+            commitBatchReplacementsAtomically(stagedItems)
         }
     }
 
-    private fun replaceDirectoryAtomically(sourceDir: Path, targetDir: Path) {
-        val normTarget = targetDir.toAbsolutePath().normalize()
-        val parent = normTarget.parent ?: throw BusinessException("无效的目录替换路径: $targetDir")
-        Files.createDirectories(parent)
-        val tmpNew = parent.resolve(".${normTarget.fileName}.sync-${UUID.randomUUID().toString().take(8)}.tmp")
-        var backupOld: Path? = null
+    private fun prepareSelectedArtifactReplacements(
+        stagingDiscDir: Path,
+        sourceDiscDirectory: Path,
+        selectedModuleCodes: Collection<String>,
+        syncScriptsAndYmsCache: Boolean,
+        indicator: ProgressIndicator? = null
+    ): List<StagedReplacement> {
+        val normStaging = stagingDiscDir.toAbsolutePath().normalize()
+        val normSource = sourceDiscDirectory.toAbsolutePath().normalize()
+        if (normStaging == normSource) return emptyList()
+
+        val stagedItems = ArrayList<StagedReplacement>()
         try {
-            Files.createDirectories(tmpNew)
-            copyDirectoryTree(sourceDir, tmpNew)
-            if (normTarget.exists()) {
-                val bak = parent.resolve(".${normTarget.fileName}.bak-${System.nanoTime()}")
-                Files.move(normTarget, bak, StandardCopyOption.REPLACE_EXISTING)
-                backupOld = bak
-            }
-            try {
-                Files.move(tmpNew, normTarget, StandardCopyOption.REPLACE_EXISTING)
-            } catch (moveErr: Exception) {
-                if (backupOld != null && backupOld.exists() && !normTarget.exists()) {
-                    runCatching { Files.move(backupOld, normTarget, StandardCopyOption.REPLACE_EXISTING) }
+            val sourcePkgDir = normSource.resolve("package")
+            Files.createDirectories(sourcePkgDir)
+            for (rawCode in selectedModuleCodes) {
+                indicator?.checkCanceled()
+                val code = rawCode.trim()
+                if (!BipSqlModuleScanner.isValidSinglePathSegment(code)) continue
+                val stagedMod = resolveSafePackageModuleDir(normStaging, code)
+                if (stagedMod.isDirectory()) {
+                    val targetMod = resolveSafePackageModuleDir(normSource, code)
+                    val tmpMod = targetMod.parent.resolve(".${targetMod.fileName}.sync-${UUID.randomUUID().toString().take(8)}.tmp")
+                    Files.createDirectories(tmpMod)
+                    stagedItems.add(StagedReplacement(stagedTmp = tmpMod, target = targetMod, isDirectory = true))
+                    copyDirectoryTree(stagedMod, tmpMod)
                 }
-                throw BusinessException("更新制品目录失败: ${moveErr.message}", moveErr)
             }
-            backupOld?.let { YonDevToolsPaths.deleteRecursivelyQuietly(it) }
-        } finally {
-            if (tmpNew.exists()) {
-                YonDevToolsPaths.deleteRecursivelyQuietly(tmpNew)
+            if (syncScriptsAndYmsCache) {
+                val stagedScripts = normStaging.resolve("scripts")
+                if (stagedScripts.isDirectory()) {
+                    indicator?.checkCanceled()
+                    val targetScripts = normSource.resolve("scripts")
+                    val tmpScripts = normSource.resolve(".scripts.sync-${UUID.randomUUID().toString().take(8)}.tmp")
+                    Files.createDirectories(tmpScripts)
+                    stagedItems.add(StagedReplacement(stagedTmp = tmpScripts, target = targetScripts, isDirectory = true))
+                    if (targetScripts.isDirectory()) {
+                        copyDirectoryTree(targetScripts, tmpScripts)
+                    }
+                    syncDatabaseScripts(stagedScripts, tmpScripts)
+                }
+                val stagedYmsCache = normStaging.resolve(LOCAL_YMS_APPS_DIR_REL)
+                if (stagedYmsCache.isDirectory()) {
+                    indicator?.checkCanceled()
+                    val targetYmsCache = normSource.resolve(LOCAL_YMS_APPS_DIR_REL)
+                    Files.createDirectories(targetYmsCache.parent)
+                    val tmpYms = targetYmsCache.parent.resolve(".${targetYmsCache.fileName}.sync-${UUID.randomUUID().toString().take(8)}.tmp")
+                    Files.createDirectories(tmpYms)
+                    stagedItems.add(StagedReplacement(stagedTmp = tmpYms, target = targetYmsCache, isDirectory = true))
+                    copyDirectoryTree(stagedYmsCache, tmpYms)
+                }
             }
+            return stagedItems
+        } catch (t: Throwable) {
+            for (item in stagedItems) {
+                YonDevToolsPaths.deleteRecursivelyQuietly(item.stagedTmp)
+            }
+            throw t
         }
     }
 
     /**
      * Two-phase cancellable post-processing and atomic source-disc commit:
-     * 1. **Cancellable phase**: Normalizes produced archives strictly inside [stagingDiscDir] and stages `.tmp` copies,
-     *    checking [indicator]`?.checkCanceled()` throughout and right before the first destination swap—so cancelling
-     *    at any point leaves [sourceDiscDirectory] 100% untouched.
-     * 2. **Atomic commit phase**: Once the final pre-swap cancellation check passes, completes destination `Files.move`
-     *    and selected `package/` directory swaps without mid-commit interruption so [sourceDiscDirectory] is never left
-     *    half-updated.
+     * 1. **Cancellable prepare phase**: Validates and normalizes produced archives strictly inside [stagingDiscDir],
+     *    then stages `.tmp` copies for ALL archives, selected module dirs, scripts, and YMS cache, checking
+     *    [indicator]`?.checkCanceled()` throughout and right before the commit barrier.
+     * 2. **Transactional batch commit phase**: Replaces every destination inside a single rollback-capable transaction
+     *    so any failure mid-publish restores ALL earlier archives, modules, scripts, and cache to their pre-publish state.
      */
     @JvmStatic
     @JvmOverloads
@@ -609,37 +727,67 @@ object YprArtifactCollector {
         syncScriptsAndYmsCache: Boolean = true
     ): List<Path> {
         indicator?.checkCanceled()
+        if (producedArchivesInStaging.isEmpty()) {
+            throw BusinessException("未找到可发布的制盘归档产物，已中止发布")
+        }
         indicator?.text = "正在标准化归档权限与平台目录结构（可随时取消）…"
         val normalizedInStaging = YprDiscArchiveNormalizer.normalizeProducedArchives(
             producedArchives = producedArchivesInStaging,
             discDirectory = stagingDiscDir,
             indicator = indicator
-        ).ifEmpty { producedArchivesInStaging }
+        )
+        if (normalizedInStaging.isEmpty()) {
+            throw BusinessException("标准化后未产出有效制盘归档，已中止发布")
+        }
 
-        // Pre-commit cancellation check before copying/publishing to sourceDiscDirectory
+        // Prepare ALL archive swaps AND ALL selected module/script/cache swaps BEFORE mutating sourceDiscDirectory
         indicator?.checkCanceled()
-        val published = publishProducedArchivesToSourceDisc(
+        val archiveSwaps = prepareArchiveReplacements(
             producedArchivesInStaging = normalizedInStaging,
             stagingDiscDir = stagingDiscDir,
             sourceDiscDirectory = sourceDiscDirectory,
             indicator = indicator
         )
-        // Once archive swap succeeded, complete selected module writeback atomically so output/ and package/ stay consistent
-        syncSelectedStagedArtifactsToSourceDisc(
-            stagingDiscDir = stagingDiscDir,
-            sourceDiscDirectory = sourceDiscDirectory,
-            selectedModuleCodes = selectedModuleCodes,
-            syncScriptsAndYmsCache = syncScriptsAndYmsCache
-        )
-        return published
+        val artifactSwaps = try {
+            prepareSelectedArtifactReplacements(
+                stagingDiscDir = stagingDiscDir,
+                sourceDiscDirectory = sourceDiscDirectory,
+                selectedModuleCodes = selectedModuleCodes,
+                syncScriptsAndYmsCache = syncScriptsAndYmsCache,
+                indicator = indicator
+            )
+        } catch (t: Throwable) {
+            for (item in archiveSwaps) {
+                runCatching { Files.deleteIfExists(item.stagedTmp) }
+            }
+            throw t
+        }
+
+        val allSwaps = archiveSwaps + artifactSwaps
+        if (allSwaps.isEmpty()) {
+            return normalizedInStaging
+        }
+
+        // Final cancellation barrier right before modifying any destination file in sourceDiscDirectory!
+        try {
+            indicator?.checkCanceled()
+        } catch (t: Throwable) {
+            for (item in allSwaps) {
+                if (item.isDirectory) YonDevToolsPaths.deleteRecursivelyQuietly(item.stagedTmp)
+                else runCatching { Files.deleteIfExists(item.stagedTmp) }
+            }
+            throw t
+        }
+        indicator?.isIndeterminate = true
+        indicator?.text = "正在原子提交归档产物与模块目录（请勿关闭工程）…"
+        commitBatchReplacementsAtomically(allSwaps)
+        return archiveSwaps.map { it.target }
     }
 
     /**
      * Copies newly produced (and normalized) `.tar.gz` archives from `<stagingDiscDir>/output/...`
-     * back into `<sourceDiscDirectory>/output/...`, returning their final paths in [sourceDiscDirectory].
-     *
-     * Honours [indicator]`?.checkCanceled()` while streaming bytes into sibling `.tmp` files and performs a final
-     * cancellation check right before committing `Files.move(..., REPLACE_EXISTING)`.
+     * back into `<sourceDiscDirectory>/output/...` inside a single rollback-capable batch transaction,
+     * returning their final paths in [sourceDiscDirectory].
      */
     @JvmStatic
     @JvmOverloads
@@ -654,7 +802,37 @@ object YprArtifactCollector {
         val targetOut = sourceDiscDirectory.toAbsolutePath().normalize().resolve("output").normalize()
         if (stagingOut == targetOut) return producedArchivesInStaging
 
-        val preparedSwaps = ArrayList<Pair<Path, Path>>(producedArchivesInStaging.size)
+        val archiveSwaps = prepareArchiveReplacements(
+            producedArchivesInStaging = producedArchivesInStaging,
+            stagingDiscDir = stagingDiscDir,
+            sourceDiscDirectory = sourceDiscDirectory,
+            indicator = indicator
+        )
+        try {
+            indicator?.checkCanceled()
+        } catch (t: Throwable) {
+            for (item in archiveSwaps) {
+                runCatching { Files.deleteIfExists(item.stagedTmp) }
+            }
+            throw t
+        }
+        indicator?.isIndeterminate = true
+        indicator?.text = "正在原子提交归档产物与模块目录（请勿关闭工程）…"
+        commitBatchReplacementsAtomically(archiveSwaps)
+        return archiveSwaps.map { it.target }
+    }
+
+    private fun prepareArchiveReplacements(
+        producedArchivesInStaging: List<Path>,
+        stagingDiscDir: Path,
+        sourceDiscDirectory: Path,
+        indicator: ProgressIndicator? = null
+    ): List<StagedReplacement> {
+        val stagingOut = stagingDiscDir.toAbsolutePath().normalize().resolve("output").normalize()
+        val targetOut = sourceDiscDirectory.toAbsolutePath().normalize().resolve("output").normalize()
+        if (stagingOut == targetOut) return emptyList()
+
+        val preparedSwaps = ArrayList<StagedReplacement>(producedArchivesInStaging.size)
         try {
             for (stagedArchive in producedArchivesInStaging) {
                 indicator?.checkCanceled()
@@ -670,7 +848,7 @@ object YprArtifactCollector {
                 }
                 Files.createDirectories(dest.parent)
                 val tmpDest = dest.parent.resolve(".${dest.fileName}.${UUID.randomUUID().toString().take(8)}.tmp")
-                preparedSwaps.add(tmpDest to dest)
+                preparedSwaps.add(StagedReplacement(stagedTmp = tmpDest, target = dest, isDirectory = false))
                 Files.newInputStream(normArchive).use { input ->
                     Files.newOutputStream(tmpDest).use { output ->
                         val buf = ByteArray(65536)
@@ -683,21 +861,12 @@ object YprArtifactCollector {
                     }
                 }
             }
-            // Final cancellation barrier right before modifying any destination file in sourceDiscDirectory!
-            indicator?.checkCanceled()
-            indicator?.isIndeterminate = true
-            indicator?.text = "正在原子提交归档产物与模块目录（请勿关闭工程）…"
-
-            val published = ArrayList<Path>(preparedSwaps.size)
-            for ((tmpDest, dest) in preparedSwaps) {
-                Files.move(tmpDest, dest, StandardCopyOption.REPLACE_EXISTING)
-                published.add(dest)
+            return preparedSwaps
+        } catch (t: Throwable) {
+            for (item in preparedSwaps) {
+                runCatching { Files.deleteIfExists(item.stagedTmp) }
             }
-            return published
-        } finally {
-            for ((tmpDest, _) in preparedSwaps) {
-                runCatching { Files.deleteIfExists(tmpDest) }
-            }
+            throw t
         }
     }
 
@@ -913,7 +1082,7 @@ object YprArtifactCollector {
             if (name.isEmpty() || name.startsWith(".")) continue
             if (name in selectedSet) continue
 
-            val shouldPrune = strictSelectedOnly || knownSet.isEmpty() || name in knownSet
+            val shouldPrune = strictSelectedOnly || name in knownSet
             if (shouldPrune) {
                 if (Files.isSymbolicLink(child)) {
                     if (Files.deleteIfExists(child)) pruned++
@@ -924,6 +1093,27 @@ object YprArtifactCollector {
             }
         }
         return pruned
+    }
+
+    /**
+     * Computes the exact set of module codes eligible for pruning during a `PRODUCT_DISC` build:
+     * - All modules discovered in the workspace (so unchecked workspace modules are pruned);
+     * - External dependencies explicitly disabled (`installFlag == false`) in `product.yaml`.
+     * Enabled external dependencies (`installFlag == true`) that do not exist in the workspace are preserved.
+     */
+    @JvmStatic
+    fun computePrunableProductDiscModules(
+        workspaceModuleCodes: Collection<String>,
+        declaredDependencies: Collection<YprProductYamlModel.YprDependencyItem>
+    ): Set<String> {
+        val out = LinkedHashSet<String>()
+        workspaceModuleCodes.map { it.trim() }.filter { it.isNotEmpty() }.forEach(out::add)
+        declaredDependencies
+            .filter { !it.installFlag }
+            .map { it.code.trim() }
+            .filter { it.isNotEmpty() }
+            .forEach(out::add)
+        return out
     }
 
     /**
@@ -1518,13 +1708,16 @@ object YprArtifactCollector {
                     }
 
                     override fun visitFile(file: Path, attrs: BasicFileAttributes): FileVisitResult {
-                        if (file.fileName?.toString() != ".DS_Store") {
+                        if (isValidFrontendPayloadFile(file)) {
                             val rel = outputBuildDir.relativize(file).toString().replace('\\', '/')
                             if (rel.isNotEmpty()) sortedFiles.add(rel to file)
                         }
                         return FileVisitResult.CONTINUE
                     }
                 })
+                if (sortedFiles.isEmpty()) {
+                    throw BusinessException("前端构建目录 [$outputBuildDir] 不包含任何有效业务产物文件，已拒绝生成空前端包")
+                }
                 sortedDirs.forEach(::ensureZipDir)
                 sortedFiles.sortedBy { it.first }.forEach { (rel, file) -> putFileEntry(rel, file) }
                 putBytesEntry("$effectiveDomain/module.xml", moduleXmlBytes)
@@ -1550,13 +1743,16 @@ object YprArtifactCollector {
                 val sortedFiles = ArrayList<Pair<String, Path>>()
                 Files.walkFileTree(outputBuildDir, object : SimpleFileVisitor<Path>() {
                     override fun visitFile(file: Path, attrs: BasicFileAttributes): FileVisitResult {
-                        if (file.fileName?.toString() != ".DS_Store") {
+                        if (isValidFrontendPayloadFile(file)) {
                             val rel = outputBuildDir.relativize(file).toString().replace('\\', '/')
                             if (rel.isNotEmpty()) sortedFiles.add(rel to file)
                         }
                         return FileVisitResult.CONTINUE
                     }
                 })
+                if (sortedFiles.isEmpty()) {
+                    throw BusinessException("前端构建目录 [$outputBuildDir] 不包含任何有效业务产物文件，已拒绝生成空前端包")
+                }
                 sortedFiles.sortedBy { it.first }.forEach { (rel, file) ->
                     putFileEntry("$effectiveDomain/$versionTs/$rel", file)
                 }
@@ -1671,6 +1867,17 @@ object YprArtifactCollector {
         }
     }
 
+    private val IGNORED_FRONTEND_SYSTEM_FILES = setOf(".DS_Store", "Thumbs.db", "desktop.ini")
+
+    internal fun isValidFrontendPayloadFile(file: Path): Boolean {
+        if (!file.isRegularFile()) return false
+        val name = file.fileName?.toString().orEmpty()
+        if (name.isEmpty() || name in IGNORED_FRONTEND_SYSTEM_FILES || name.startsWith("._")) {
+            return false
+        }
+        return true
+    }
+
     private fun locateFrontendDistDir(feDir: Path): Path? {
         // Note: yonyoucloud-buildproduct (created by MDF build.js / ynpm-tool) must be zipped as root
         // so its internal `<domainKey>/module.xml` and `<domainKey>/version/private_version.json` layout is preserved.
@@ -1679,12 +1886,12 @@ object YprArtifactCollector {
             feDir.resolve("dist"),
             feDir.resolve("build")
         )
-        return candidates.firstOrNull { it.isDirectory() && hasAnyRegularFile(it) }
+        return candidates.firstOrNull { it.isDirectory() && hasAnyValidFrontendPayloadFile(it) }
     }
 
-    private fun hasAnyRegularFile(dir: Path): Boolean {
+    private fun hasAnyValidFrontendPayloadFile(dir: Path): Boolean {
         return runCatching {
-            Files.walk(dir).use { stream -> stream.anyMatch { it.isRegularFile() } }
+            Files.walk(dir).use { stream -> stream.anyMatch { isValidFrontendPayloadFile(it) } }
         }.getOrDefault(false)
     }
 

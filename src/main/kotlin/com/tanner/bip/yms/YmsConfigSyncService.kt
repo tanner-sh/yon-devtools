@@ -14,9 +14,13 @@ import com.tanner.bip.client.BipHttpClient
 import com.tanner.bip.client.BipNetworkUtil
 import com.tanner.bip.config.BipProjectSettings
 import java.nio.charset.StandardCharsets
+import java.nio.file.FileVisitResult
 import java.nio.file.Files
+import java.nio.file.LinkOption
 import java.nio.file.Path
+import java.nio.file.SimpleFileVisitor
 import java.nio.file.StandardCopyOption
+import java.nio.file.attribute.BasicFileAttributes
 import java.util.UUID
 import kotlin.io.path.isDirectory
 import kotlin.io.path.isRegularFile
@@ -367,16 +371,45 @@ object YmsConfigSyncService {
         targetDir: Path,
         excludedNames: Set<String>
     ) {
-        if (!sourceDir.isDirectory()) return
-        Files.list(sourceDir).use { entries ->
-            for (entry in entries.toList()) {
-                val name = entry.fileName?.toString().orEmpty()
-                if (name.isEmpty() || name in excludedNames) continue
-                if (entry.isRegularFile()) {
-                    Files.copy(entry, targetDir.resolve(name), StandardCopyOption.REPLACE_EXISTING)
+        val normSource = sourceDir.toAbsolutePath().normalize()
+        if (!Files.isDirectory(normSource, LinkOption.NOFOLLOW_LINKS)) return
+        val normTarget = targetDir.toAbsolutePath().normalize()
+        Files.walkFileTree(normSource, emptySet(), Int.MAX_VALUE, object : SimpleFileVisitor<Path>() {
+            override fun preVisitDirectory(dir: Path, attrs: BasicFileAttributes): FileVisitResult {
+                if (dir == normSource) {
+                    return FileVisitResult.CONTINUE
                 }
+                if (Files.isSymbolicLink(dir)) {
+                    throw BusinessException("YMS 配置目录包含符号链接，无法安全切换配置目录: $dir")
+                }
+                val rel = normSource.relativize(dir)
+                val destDir = normTarget.resolve(rel).normalize()
+                if (!destDir.startsWith(normTarget)) {
+                    throw BusinessException("非法的 YMS 配置子目录路径: $rel")
+                }
+                Files.createDirectories(destDir)
+                return FileVisitResult.CONTINUE
             }
-        }
+
+            override fun visitFile(file: Path, attrs: BasicFileAttributes): FileVisitResult {
+                if (Files.isSymbolicLink(file)) {
+                    throw BusinessException("YMS 配置目录包含符号链接，无法安全切换配置目录: $file")
+                }
+                val rel = normSource.relativize(file)
+                if (rel.nameCount == 1 && rel.fileName?.toString().orEmpty() in excludedNames) {
+                    return FileVisitResult.CONTINUE
+                }
+                if (attrs.isRegularFile) {
+                    val destFile = normTarget.resolve(rel).normalize()
+                    if (!destFile.startsWith(normTarget)) {
+                        throw BusinessException("非法的 YMS 配置文件路径: $rel")
+                    }
+                    destFile.parent?.let { Files.createDirectories(it) }
+                    Files.copy(file, destFile, LinkOption.NOFOLLOW_LINKS, StandardCopyOption.REPLACE_EXISTING)
+                }
+                return FileVisitResult.CONTINUE
+            }
+        })
     }
 
     private fun swapConfigDirectoryAtomically(stagingDir: Path, targetDir: Path) {
@@ -384,7 +417,10 @@ object YmsConfigSyncService {
         val parent = normTarget.parent ?: throw BusinessException("无效的配置目录替换路径: $targetDir")
         Files.createDirectories(parent)
         var backupOld: Path? = null
-        if (Files.exists(normTarget)) {
+        if (Files.exists(normTarget, LinkOption.NOFOLLOW_LINKS)) {
+            if (Files.isSymbolicLink(normTarget)) {
+                throw BusinessException("YMS 配置目录为符号链接，拒绝覆盖切换: $normTarget")
+            }
             val bak = parent.resolve(".${normTarget.fileName}.bak-${System.nanoTime()}")
             Files.move(normTarget, bak, StandardCopyOption.REPLACE_EXISTING)
             backupOld = bak
@@ -392,10 +428,16 @@ object YmsConfigSyncService {
         try {
             Files.move(stagingDir, normTarget, StandardCopyOption.REPLACE_EXISTING)
         } catch (moveErr: Exception) {
-            if (backupOld != null && Files.exists(backupOld) && !Files.exists(normTarget)) {
-                runCatching { Files.move(backupOld, normTarget, StandardCopyOption.REPLACE_EXISTING) }
+            var rollbackErr: Throwable? = null
+            if (backupOld != null && Files.exists(backupOld, LinkOption.NOFOLLOW_LINKS) && !Files.exists(normTarget, LinkOption.NOFOLLOW_LINKS)) {
+                rollbackErr = runCatching { Files.move(backupOld, normTarget, StandardCopyOption.REPLACE_EXISTING) }.exceptionOrNull()
             }
-            throw BusinessException("原子切换 YMS 配置目录失败: ${moveErr.message}", moveErr)
+            val detail = if (rollbackErr != null) {
+                "原子切换 YMS 配置目录失败: ${moveErr.message}；回滚亦失败 (${rollbackErr.message})，原配置已保留在备份目录: $backupOld"
+            } else {
+                "原子切换 YMS 配置目录失败: ${moveErr.message}"
+            }
+            throw BusinessException(detail, moveErr)
         }
         backupOld?.let { YonDevToolsPaths.deleteRecursivelyQuietly(it) }
     }
@@ -458,8 +500,13 @@ object YmsConfigSyncService {
             }
         }
         val hasCoreFiles = hasAnyCoreConfigFiles(configDir)
-        if ((requireConsoleConfigs || hasCoreFiles) && !hasRequiredCachedConfigs(configDir)) {
-            throw BusinessException("YMS 核心配置文件不完整（缺少 module_config.json / yms_middleware.json / yonbip_config.json），请先同步 YMS 配置")
+        if (requireConsoleConfigs || hasCoreFiles) {
+            val invalidCore = findInvalidCoreCachedConfigs(configDir)
+            if (invalidCore.isNotEmpty()) {
+                throw BusinessException(
+                    "YMS 核心配置文件不完整或已损坏（${invalidCore.joinToString(", ")}），请先重新同步 YMS 配置"
+                )
+            }
         }
         if (requireConsoleConfigs || hasCoreFiles) {
             val consoleScope = readScopeMarker(configDir.resolve(CONSOLE_CONFIG_SCOPE_FILE))
@@ -765,6 +812,28 @@ object YmsConfigSyncService {
         throw lastError ?: BusinessException("未能获取到有效的 YMS 配置中心响应")
     }
 
+    @JvmStatic
+    fun findInvalidCoreCachedConfigs(configDir: Path): List<String> {
+        val problems = ArrayList<String>()
+        for (coreFile in REQUIRED_CORE_CONFIGS) {
+            val path = configDir.resolve(coreFile)
+            if (!path.isRegularFile()) {
+                problems.add("$coreFile(缺失)")
+                continue
+            }
+            val raw = runCatching { Files.readString(path, StandardCharsets.UTF_8) }.getOrNull()
+            if (raw.isNullOrBlank()) {
+                problems.add("$coreFile(空文件)")
+                continue
+            }
+            val parsed = runCatching { JsonParser.parseString(raw) }.getOrNull()
+            if (parsed == null || (!parsed.isJsonObject && !parsed.isJsonArray)) {
+                problems.add("$coreFile(JSON格式非法)")
+            }
+        }
+        return problems
+    }
+
     private fun hasRequiredCachedConfigs(configDir: Path): Boolean =
-        REQUIRED_CORE_CONFIGS.all { configDir.resolve(it).isRegularFile() }
+        findInvalidCoreCachedConfigs(configDir).isEmpty()
 }
