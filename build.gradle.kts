@@ -13,8 +13,19 @@ plugins {
     id("org.jetbrains.intellij.platform") version "2.18.1"
 }
 
+val releaseVersion = providers.gradleProperty("pluginVersion")
+    .map { it.trim() }
+    .orNull
+    ?.takeIf { it.isNotEmpty() }
+
+val releaseChangeNotes = providers.gradleProperty("pluginChangeNotesFile")
+    .map { it.trim() }
+    .orNull
+    ?.takeIf { it.isNotEmpty() }
+    ?.let { file(it).takeIf { f -> f.isFile }?.readText(Charsets.UTF_8) }
+
 group = "com.tanner"
-version = "2.0.0"
+version = releaseVersion ?: "2.0.0"
 
 repositories {
     mavenCentral()
@@ -78,7 +89,7 @@ intellijPlatform {
             sinceBuild = "243"
             untilBuild = provider { null }
         }
-        changeNotes = """
+        changeNotes = releaseChangeNotes ?: """
             <h3>2.0.0</h3>
             <ul>
                 <li>Rebranded as <b>Yon DevTools</b>, unifying classic UAP / NC6x / NCC and YonBIP Flagship Edition workflows.</li>
@@ -108,13 +119,13 @@ intellijPlatform {
     }
 
     signing {
-        certificateChain = providers.environmentVariable("CERTIFICATE_CHAIN")
-        privateKey = providers.environmentVariable("PRIVATE_KEY")
-        password = providers.environmentVariable("PRIVATE_KEY_PASSWORD")
+        certificateChain = providers.environmentVariable("CERTIFICATE_CHAIN").map { it.takeIf(String::isNotBlank) }
+        privateKey = providers.environmentVariable("PRIVATE_KEY").map { it.takeIf(String::isNotBlank) }
+        password = providers.environmentVariable("PRIVATE_KEY_PASSWORD").map { it.takeIf(String::isNotBlank) }
     }
 
     publishing {
-        token = providers.environmentVariable("PUBLISH_TOKEN")
+        token = providers.environmentVariable("PUBLISH_TOKEN").map { it.takeIf(String::isNotBlank) }
     }
 }
 

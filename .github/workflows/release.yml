@@ -1,0 +1,208 @@
+name: Auto Release & Publish
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - 'README.md'
+      - 'AGENTS.md'
+      - 'LICENSE'
+      - 'docs/**'
+      - '.github/**'
+      - '**/*.md'
+  workflow_dispatch:
+    inputs:
+      version_override:
+        description: 'Optional explicit version (e.g. 2.0.1); leave empty to auto-increment patch'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+concurrency:
+  group: plugin-auto-release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (!contains(github.event.head_commit.message, '[skip release]') &&
+       !contains(github.event.head_commit.message, '[no release]'))
+    steps:
+      - name: Check Marketplace publish token
+        id: guard
+        env:
+          HAS_TOKEN: ${{ secrets.PUBLISH_TOKEN != '' }}
+        run: |
+          if [ "$HAS_TOKEN" != "true" ]; then
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            {
+              echo "### Auto Release Skipped"
+              echo "GitHub Actions Secret \`PUBLISH_TOKEN\` is not configured yet."
+              echo "Add \`PUBLISH_TOKEN\` under **Settings -> Secrets and variables -> Actions** to enable automatic JetBrains Marketplace publishing."
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          echo "enabled=true" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout repository
+        if: steps.guard.outputs.enabled == 'true'
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Compute next patch version and release notes
+        if: steps.guard.outputs.enabled == 'true'
+        id: version
+        env:
+          VERSION_OVERRIDE: ${{ inputs.version_override }}
+          RUNNER_TEMP: ${{ runner.temp }}
+        run: |
+          python3 - <<'PY'
+          import html
+          import os
+          import re
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          gradle_text = Path("build.gradle.kts").read_text(encoding="utf-8")
+          m = re.search(r'version\s*=\s*(?:releaseVersion\s*\?:\s*)?"(\d+)\.(\d+)\.(\d+)"', gradle_text)
+          if not m:
+              print("Failed to parse base version from build.gradle.kts", file=sys.stderr)
+              sys.exit(1)
+
+          base_major, base_minor, base_patch = map(int, m.groups())
+
+          tags_out = subprocess.check_output(["git", "tag", "-l"], text=True).splitlines()
+          semver_tags = []
+          for t in tags_out:
+              tm = re.match(r"^v(\d+)\.(\d+)\.(\d+)$", t.strip())
+              if tm:
+                  semver_tags.append((int(tm.group(1)), int(tm.group(2)), int(tm.group(3)), t.strip()))
+
+          override = os.environ.get("VERSION_OVERRIDE", "").strip()
+          if override:
+              if not re.match(r"^\d+\.\d+\.\d+([.-][0-9A-Za-z.-]+)?$", override):
+                  print(f"Invalid version_override: {override}", file=sys.stderr)
+                  sys.exit(1)
+              next_version = override
+          else:
+              matching = [item for item in semver_tags if item[0] == base_major and item[1] == base_minor]
+              if matching:
+                  max_patch = max(item[2] for item in matching)
+                  next_patch = max(base_patch, max_patch + 1)
+                  next_version = f"{base_major}.{base_minor}.{next_patch}"
+              else:
+                  next_version = f"{base_major}.{base_minor}.{base_patch}"
+
+          tag_name = f"v{next_version}"
+          if tag_name in {item[3] for item in semver_tags}:
+              print(f"Tag {tag_name} already exists!", file=sys.stderr)
+              sys.exit(1)
+
+          # Find the latest reachable semver tag for changelog range
+          prev_tag = ""
+          try:
+              prev_tag = subprocess.check_output(
+                  ["git", "describe", "--tags", "--abbrev=0", "--match", "v[0-9]*.[0-9]*.[0-9]*"],
+                  text=True,
+                  stderr=subprocess.DEVNULL,
+              ).strip()
+          except subprocess.CalledProcessError:
+              prev_tag = ""
+
+          log_range = f"{prev_tag}..HEAD" if prev_tag else "HEAD~5..HEAD"
+          try:
+              subjects = subprocess.check_output(
+                  ["git", "log", log_range, "--no-merges", "--pretty=format:%s"],
+                  text=True,
+              ).splitlines()
+          except subprocess.CalledProcessError:
+              subjects = subprocess.check_output(
+                  ["git", "log", "-n", "1", "--pretty=format:%s"],
+                  text=True,
+              ).splitlines()
+
+          subjects = [s.strip() for s in subjects if s.strip()]
+          if not subjects:
+              subjects = [f"Maintenance release {next_version}"]
+
+          temp_dir = Path(os.environ["RUNNER_TEMP"])
+          html_path = temp_dir / "release-notes.html"
+          md_path = temp_dir / "release-notes.md"
+
+          html_items = "\n".join(f"  <li>{html.escape(s)}</li>" for s in subjects)
+          html_notes = f"<h3>{html.escape(next_version)}</h3>\n<ul>\n{html_items}\n</ul>\n"
+          html_path.write_text(html_notes, encoding="utf-8")
+
+          md_items = "\n".join(f"- {s}" for s in subjects)
+          md_header = f"## Yon DevTools v{next_version}\n\n"
+          if prev_tag:
+              md_header += f"Changes since `{prev_tag}`:\n\n"
+          md_path.write_text(md_header + md_items + "\n", encoding="utf-8")
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"next_version={next_version}\n")
+              out.write(f"tag_name={tag_name}\n")
+              out.write(f"notes_html={html_path}\n")
+              out.write(f"notes_md={md_path}\n")
+
+          print(f"Computed next version: {next_version} (previous tag: {prev_tag or 'none'})")
+          PY
+
+      - name: Setup JDK 21
+        if: steps.guard.outputs.enabled == 'true'
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: gradle
+
+      - name: Build, test, and verify plugin
+        if: steps.guard.outputs.enabled == 'true'
+        run: |
+          ./gradlew clean build verifyPlugin --no-daemon \
+            -PpluginVersion="${{ steps.version.outputs.next_version }}" \
+            -PpluginChangeNotesFile="${{ steps.version.outputs.notes_html }}"
+
+      - name: Publish plugin to JetBrains Marketplace
+        if: steps.guard.outputs.enabled == 'true'
+        env:
+          PUBLISH_TOKEN: ${{ secrets.PUBLISH_TOKEN }}
+          CERTIFICATE_CHAIN: ${{ secrets.CERTIFICATE_CHAIN }}
+          PRIVATE_KEY: ${{ secrets.PRIVATE_KEY }}
+          PRIVATE_KEY_PASSWORD: ${{ secrets.PRIVATE_KEY_PASSWORD }}
+        run: |
+          ./gradlew publishPlugin --no-daemon \
+            -PpluginVersion="${{ steps.version.outputs.next_version }}" \
+            -PpluginChangeNotesFile="${{ steps.version.outputs.notes_html }}"
+
+      - name: Push release tag and create GitHub Release
+        if: steps.guard.outputs.enabled == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG_NAME: ${{ steps.version.outputs.tag_name }}
+          NEXT_VERSION: ${{ steps.version.outputs.next_version }}
+          NOTES_MD: ${{ steps.version.outputs.notes_md }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -a "$TAG_NAME" -m "Release $TAG_NAME"
+          git push origin "$TAG_NAME"
+
+          ZIP_FILE="build/distributions/yon-devtools-${NEXT_VERSION}.zip"
+          gh release create "$TAG_NAME" "$ZIP_FILE" \
+            --title "Yon DevTools $TAG_NAME" \
+            --notes-file "$NOTES_MD"
+
+          {
+            echo "### Published Yon DevTools \`$NEXT_VERSION\`"
+            echo "- JetBrains Marketplace: Uploaded (\`$ZIP_FILE\`)"
+            echo "- GitHub Release: \`$TAG_NAME\`"
+          } >> "$GITHUB_STEP_SUMMARY"
