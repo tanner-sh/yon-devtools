@@ -49,7 +49,7 @@ class OracleEngine : IEngine {
         val querySql = StringBuilder(
             "select COLUMN_NAME, COLUMN_ID, DATA_TYPE, DATA_LENGTH, DATA_PRECISION, DATA_SCALE, CHAR_LENGTH, CHAR_USED, NULLABLE, DATA_DEFAULT"
         )
-        querySql.append(" from USER_TAB_COLUMNS where TABLE_NAME = ?")
+        querySql.append(" from USER_TAB_COLUMNS where TABLE_NAME = ? ORDER BY COLUMN_ID")
         val queryResult = DbUtil.executeQuery(
             connection, querySql.toString(), listOf<Any>(tableName), indicator
         )

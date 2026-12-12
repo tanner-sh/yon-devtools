@@ -5,8 +5,7 @@ import com.tanner.base.ConfigureFileUtil;
 import com.tanner.datadictionary.entity.AggTable;
 import com.tanner.datadictionary.entity.ColumnInfo;
 import com.tanner.datadictionary.entity.TableInfo;
-import com.tanner.datadictionary.tool.HtmlBuilder;
-import com.tanner.datadictionary.tool.MarkdownBuilder;
+import com.tanner.datadictionary.tool.DataDictionaryExportTool;
 import com.tanner.patcher.action.ZipUtil;
 import org.junit.Rule;
 import org.junit.Test;
@@ -36,8 +35,8 @@ public class ExportFileTest {
         table.setTableInfo(new TableInfo("demo", "A&B"));
         table.setColumnInfoList(List.of(column));
 
-        new MarkdownBuilder().build(List.of(table), output.getPath());
-        new HtmlBuilder().build(List.of(table), output.getPath());
+        DataDictionaryExportTool.write(List.of(table), output.toPath(), "markdown");
+        DataDictionaryExportTool.write(List.of(table), output.toPath(), "html");
 
         File markdown = new File(output, "datadictionary.md");
         File html = new File(output, "datadictionary.html");
@@ -46,9 +45,7 @@ public class ExportFileTest {
         assertTrue(Files.readString(markdown.toPath()).contains(
                 "|:------:|:------:|:------:|:------:|:------:|:------:|:------:|"));
         assertTrue(Files.readString(markdown.toPath(), StandardCharsets.UTF_8)
-                .contains("&lt;script&gt;\\|下一行<br>内容")
-                || Files.readString(markdown.toPath(), StandardCharsets.UTF_8)
-                .contains("<script>\\|下一行<br>内容"));
+                .contains("&lt;script&gt;\\|下一行<br>内容"));
         String htmlText = Files.readString(html.toPath());
         assertTrue(htmlText.contains("A&amp;B"));
         assertTrue(htmlText.contains("&lt;script&gt;"));

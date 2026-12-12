@@ -12,7 +12,7 @@
 - 一键生成服务端（Server）与 Swing 客户端（Client）调试运行配置
 - UPM 文件与前端鉴权 / Action XML 配置一键同步到 NC Home
 - 快速打开 NC Home、启动 `sysConfig`、清理本地重量端缓存（`NCCACHE`）
-- 预置 SQL 脚本导出与数据库表结构数据字典导出（支持 Markdown / PDF / HTML）
+- 预置 SQL 脚本导出与数据库表结构数据字典导出（支持 Markdown / PDF / HTML）。PDF 使用 IDE 内置 JCEF 渲染。若 JCEF 不可用，可按提示导出 HTML，再用浏览器打印为 PDF。
 - `Search Everywhere` 检索 NCC Action 类直跳源码
 - 标准 UAP 补丁包导出
 - 底部 `Yon DevTools` 工具窗口：日志实时监控与多语资源包检索直跳

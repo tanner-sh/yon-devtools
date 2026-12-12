@@ -79,6 +79,7 @@ public class OracleEngineFallbackTest {
                                 (ps, psMethod, psArgs) -> {
                                     if ("executeQuery".equals(psMethod.getName())) {
                                         if (sql.contains("USER_TAB_COLUMNS")) {
+                                            org.junit.Assert.assertTrue(sql.contains("ORDER BY COLUMN_ID"));
                                             return resultSet(List.of(
                                                     row("COLUMN_NAME", "PK_BILL",
                                                             "COLUMN_ID", BigDecimal.ONE,

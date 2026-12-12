@@ -6,6 +6,7 @@ import com.intellij.openapi.project.Project
 import com.intellij.openapi.ui.ComboBox
 import com.intellij.openapi.ui.DialogPanel
 import com.intellij.openapi.ui.DialogWrapper
+import com.intellij.openapi.ui.Messages
 import com.intellij.openapi.ui.TextFieldWithBrowseButton
 import com.intellij.openapi.util.Disposer
 import com.intellij.openapi.util.io.FileUtil
@@ -25,6 +26,7 @@ import com.tanner.base.UapProjectEnvironment
 import com.tanner.base.YonDevToolsPaths
 import com.tanner.datadictionary.entity.TableInfo
 import com.tanner.datadictionary.tool.DataDictionaryExportTool
+import com.tanner.datadictionary.tool.JcefPdfExporter
 import com.tanner.devconfig.ui.DataSourceViewHost
 import com.tanner.devconfig.ui.UapDataSourceComponent
 import com.tanner.devconfig.util.DataSourceUtil.ConnectionSettings
@@ -274,7 +276,22 @@ class DataDictionaryExportDlg private constructor(
             return
         }
 
-        val exportFormat = (exportAsBox.selectedItem as? String) ?: "pdf"
+        val requestedFormat = (exportAsBox.selectedItem as? String) ?: "pdf"
+        val exportFormat = if (requestedFormat == "pdf" && !JcefPdfExporter.isJcefPdfAvailable()) {
+            val choice = Messages.showOkCancelDialog(
+                project,
+                "当前 IDE 不支持 JCEF，无法直接生成 PDF。是否改为导出带表格样式的 datadictionary.html？" +
+                    "\n用浏览器打开后，选择“打印 → 另存为 PDF”即可。已有 PDF 将保持不变。",
+                "无法直接导出 PDF",
+                "导出 HTML",
+                "取消",
+                Messages.getWarningIcon()
+            )
+            if (choice != Messages.OK) return
+            "html"
+        } else {
+            requestedFormat
+        }
         val filterDefFields = needFilterDefField.isSelected
         project?.let { UapProjectEnvironment.getInstance(it)?.lastDataDictExportPath = targetDirPath }
         close(OK_EXIT_CODE)
