@@ -83,7 +83,9 @@ object UapToolWindowContentBuilder {
         val consoleBuilder = TextConsoleBuilderFactory.getInstance().createBuilder(project)
         ExceptionFilters.getFilters(GlobalSearchScope.allScope(project)).forEach { consoleBuilder.addFilter(it) }
         val consoleView = consoleBuilder.console
+        val controls = LogControls(project, consoleView)
         val logWatcherService = LogWatcherService().apply {
+            outputSink = controls::print
             setConsoleView(consoleView)
         }
 
@@ -104,7 +106,7 @@ object UapToolWindowContentBuilder {
                 override fun isSelected(e: AnActionEvent): Boolean = activeTargetRef.get() == LogWatchTarget.NC_HOME
                 override fun setSelected(e: AnActionEvent, state: Boolean) {
                     if (state && activeTargetRef.getAndSet(LogWatchTarget.NC_HOME) != LogWatchTarget.NC_HOME) {
-                        consoleView.clear()
+                        controls.clear()
                         startWatcher(project, logWatcherService, statusLabel, LogWatchTarget.NC_HOME)
                     }
                 }
@@ -114,7 +116,7 @@ object UapToolWindowContentBuilder {
                 override fun isSelected(e: AnActionEvent): Boolean = activeTargetRef.get() == LogWatchTarget.YMS_HOME
                 override fun setSelected(e: AnActionEvent, state: Boolean) {
                     if (state && activeTargetRef.getAndSet(LogWatchTarget.YMS_HOME) != LogWatchTarget.YMS_HOME) {
-                        consoleView.clear()
+                        controls.clear()
                         startWatcher(project, logWatcherService, statusLabel, LogWatchTarget.YMS_HOME)
                     }
                 }
@@ -141,7 +143,7 @@ object UapToolWindowContentBuilder {
             add(object : AnAction("清空输出", "清空当前日志控制台内容", AllIcons.Actions.GC) {
                 override fun getActionUpdateThread(): ActionUpdateThread = ActionUpdateThread.EDT
                 override fun actionPerformed(e: AnActionEvent) {
-                    consoleView.clear()
+                    controls.clear()
                 }
             })
             addSeparator()
@@ -190,6 +192,7 @@ object UapToolWindowContentBuilder {
         logToolPanel.toolbar = actionToolbar.component
 
         val consoleContainer = JPanel(BorderLayout()).apply {
+            add(controls.panel, BorderLayout.NORTH)
             add(consoleView.component, BorderLayout.CENTER)
             add(statusLabel, BorderLayout.SOUTH)
         }
@@ -198,11 +201,12 @@ object UapToolWindowContentBuilder {
         val logContent = contentFactory.createContent(logToolPanel, TAB_LOG_WATCHER, false)
         logContent.putUserData(SWITCH_TO_YMS_LOG_KEY) {
             if (activeTargetRef.getAndSet(LogWatchTarget.YMS_HOME) != LogWatchTarget.YMS_HOME) {
-                consoleView.clear()
+                controls.clear()
             }
             startWatcher(project, logWatcherService, statusLabel, LogWatchTarget.YMS_HOME)
         }
         toolWindow.contentManager.addContent(logContent)
+        Disposer.register(logContent, controls)
         Disposer.register(logContent, consoleView)
         Disposer.register(logContent, logWatcherService)
 
@@ -236,6 +240,8 @@ object UapToolWindowContentBuilder {
     }
 
     private fun detectInitialLogTarget(project: Project): LogWatchTarget {
+        val saved = com.tanner.ui.UiPrefs(project, "logs")["target"]
+        LogWatchTarget.entries.firstOrNull { it.name == saved }?.let { return it }
         val ncHome = UapProjectEnvironment.getInstance(project)?.uapHomePath.orEmpty()
         if (ncHome.isNotBlank()) {
             return LogWatchTarget.NC_HOME
@@ -263,6 +269,7 @@ object UapToolWindowContentBuilder {
         statusLabel: JBLabel,
         target: LogWatchTarget
     ) {
+        com.tanner.ui.UiPrefs(project, "logs")["target"] = target.name
         if (target == LogWatchTarget.YMS_HOME) {
             val ymsLogsDir = BipProjectSettings.getInstance(project).effectiveYmsHome(project).resolve("logs")
             statusLabel.toolTipText = ymsLogsDir.toString()

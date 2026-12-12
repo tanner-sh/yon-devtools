@@ -70,6 +70,8 @@ class LogWatcherService : Disposable {
             { flushPendingOutput() }, 100, 100, TimeUnit.MILLISECONDS
         )
 
+    internal var outputSink: ((String) -> Unit)? = null
+
     fun setConsoleView(consoleView: ConsoleView?) {
         this.consoleView = consoleView
     }
@@ -380,7 +382,7 @@ class LogWatcherService : Disposable {
                     }
                     val text = drainBufferedBatch(500, MAX_DRAIN_BATCH_CHARS)
                     if (text.isNotEmpty() && !disposed && !isPaused && consoleView === activeConsole) {
-                        activeConsole.print(text, ConsoleViewContentType.NORMAL_OUTPUT)
+                        outputSink?.invoke(text) ?: activeConsole.print(text, ConsoleViewContentType.NORMAL_OUTPUT)
                     }
                 } finally {
                     flushScheduled.set(false)
@@ -463,6 +465,7 @@ class LogWatcherService : Disposable {
             pendingChars = 0
             droppedLines = 0
         }
+        outputSink = null
         consoleView = null
     }
 

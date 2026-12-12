@@ -76,6 +76,7 @@ class YonDevToolsOverviewConfigurable(private val project: Project) : Searchable
             group("当前项目技术栈识别") {
                 row("项目名称：") {
                     label(project.name).bold()
+                    button("环境健康检查…") { EnvironmentCheckDialog(project).show() }
                     comment("自动识别类型：${stack.displayLabel}")
                 }
             }

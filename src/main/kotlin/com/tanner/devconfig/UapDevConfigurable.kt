@@ -36,6 +36,7 @@ class UapDevConfigurable(private val project: Project) : SearchableConfigurable 
     override fun apply() {
         skipInitialReset = false
         configPanel?.applyFromConfigurable()
+        project.getUserData(com.tanner.ui.EnvironmentWidget.KEY)?.refresh()
     }
 
     override fun reset() {

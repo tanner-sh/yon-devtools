@@ -107,6 +107,19 @@ public class UapNativeUiComponentsTest extends BasePlatformTestCase {
         }
     }
 
+    public void testEnvironmentWidgetAndProjectActions() {
+        var manager = com.intellij.openapi.actionSystem.ActionManager.getInstance();
+        assertNotNull(manager.getAction("dev.health"));
+        assertNotNull(manager.getAction("dev.sync.project"));
+        var widget = new EnvironmentWidgetFactory().createWidget(getProject());
+        try {
+            assertEquals("YonDevTools.Environment", widget.ID());
+            assertNotNull(widget.getComponent());
+        } finally {
+            widget.dispose();
+        }
+    }
+
     public void testUiChoicesAreScopedAndClearedWithBlankValues() {
         UiPrefs a = new UiPrefs(getProject(), "test.a");
         UiPrefs b = new UiPrefs(getProject(), "test.b");

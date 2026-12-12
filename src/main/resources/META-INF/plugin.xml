@@ -2,6 +2,8 @@
     <resource-bundle>messages.YonDevToolsBundle</resource-bundle>
 
     <actions>
+        <action id="dev.sync.project" class="com.tanner.ui.SyncProjectLibrariesAction" text="同步项目 UAP 类路径"/>
+        <action id="dev.health" class="com.tanner.ui.EnvironmentCheckAction" text="环境健康检查…"/>
         <action class="com.tanner.ui.OpenYonOverviewSettingsAction"
                 icon="/img/logo.svg"
                 id="dev.overview.settings"/>
@@ -220,6 +222,7 @@
             <reference id="dev.classic.group"/>
             <reference id="dev.bip.group"/>
             <separator/>
+            <reference id="dev.health"/>
             <reference id="dev.overview.settings"/>
         </group>
     </actions>
@@ -275,6 +278,7 @@
     ]]></description>
 
     <extensions defaultExtensionNs="com.intellij">
+        <statusBarWidgetFactory id="YonDevTools.Environment" implementation="com.tanner.ui.EnvironmentWidgetFactory"/>
         <projectConfigurable
                 id="com.tanner.yon.overview.configurable"
                 parentId="tools"

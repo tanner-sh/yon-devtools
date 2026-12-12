@@ -50,7 +50,7 @@ class YonToolsMenu : DefaultActionGroup(), DumbAware {
         val stack = YonProjectStackDetector.detectStack(project)
         val ids = when (stack) {
             YonProjectStackDetector.ProjectStack.UAP_CLASSIC -> listOf(
-                "dev.openuaphome", "dev.set.libraries", "dev.patcher.export", "dev.script.export",
+                "dev.openuaphome", "dev.sync.project", "dev.patcher.export", "dev.script.export",
                 "dev.datadictionary.export", "", "dev.actionsearch", "dev.langsearch", "dev.clearclientcache",
                 "", "dev.bip.group", "dev.config"
             )
@@ -61,7 +61,7 @@ class YonToolsMenu : DefaultActionGroup(), DumbAware {
             )
             else -> return super.getChildren(e)
         }
-        return (ids + "dev.overview.settings").mapNotNull {
+        return (ids + listOf("dev.health", "dev.overview.settings")).mapNotNull {
             if (it.isEmpty()) Separator.getInstance() else manager.getAction(it)
         }.toTypedArray()
     }

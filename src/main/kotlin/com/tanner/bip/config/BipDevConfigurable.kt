@@ -30,6 +30,7 @@ class BipDevConfigurable(private val project: Project) : SearchableConfigurable 
     @Throws(ConfigurationException::class)
     override fun apply() {
         panel?.apply()
+        project.getUserData(com.tanner.ui.EnvironmentWidget.KEY)?.refresh()
     }
 
     override fun reset() {
