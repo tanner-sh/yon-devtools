@@ -13,7 +13,6 @@ import com.intellij.openapi.ui.TextFieldWithBrowseButton
 import com.intellij.ui.DocumentAdapter
 import com.intellij.ui.JBColor
 import com.intellij.ui.OnePixelSplitter
-import com.intellij.ui.components.JBCheckBox
 import com.intellij.ui.components.JBLabel
 import com.intellij.ui.components.JBTabbedPane
 import com.intellij.ui.dsl.builder.Align
@@ -71,10 +70,7 @@ class UapDevConfigPanel(
     val setLibBtn = JButton("同步类路径")
     val activeWebAppCombo = ComboBox<String>().apply {
         isEditable = false
-        toolTipText = "选择本地调试与类路径作用域对应的 hotwebs 目标应用（避免多应用同名类冲突）"
-    }
-    val zeroMutationCheckBox = JBCheckBox("零侵入模式（不移动 Home 文件，推荐）", true).apply {
-        toolTipText = "开启后直接原位引用 hotwebs/WEB-INF 依赖，并在本地调试进程中内存注入父优先与资源去重，不修改或移动 NC Home 任何文件"
+        toolTipText = "选择本地调试与类路径作用域对应的 hotwebs 目标应用（零侵入原位加载，不修改 NC Home 文件）"
     }
     val tabbedPane = JBTabbedPane()
 
@@ -125,7 +121,6 @@ class UapDevConfigPanel(
     private data class HomeInspectionSnapshot(
         val homePath: String,
         val activeApp: String,
-        val zeroMutation: Boolean,
         val detectedVersion: String?,
         val initorInfo: UapHomeProfileDetector.ResourceInitorInfo?,
         val jarConflicts: UapHomeProfileDetector.JarConflictSummary?
@@ -186,7 +181,6 @@ class UapDevConfigPanel(
                 }
                 row("调试应用：") {
                     cell(activeWebAppCombo)
-                    cell(zeroMutationCheckBox)
                 }
                 row("") {
                     cell(homeStatusLabel)
@@ -226,12 +220,11 @@ class UapDevConfigPanel(
                 LibrariesUtil.setLibrariesWithProgress(
                     project = project,
                     homePath = homePath,
-                    zeroMutationMode = zeroMutationCheckBox.isSelected,
                     activeWebApp = selectedActiveWebApp()
                 )
                 isLibSynced = true
                 manualSyncedUnsavedChange = isClasspathSettingsChanged()
-                val modeDesc = if (zeroMutationCheckBox.isSelected) "（零侵入模式，未改动 Home 文件）" else "（兼容迁移模式）"
+                val modeDesc = "（零侵入模式，未改动 Home 文件）"
                 if (setLibBtn.isShowing) {
                     UapNotifications.showInlineBalloon(setLibBtn, "项目 UAP 类路径已同步完成$modeDesc", MessageType.INFO)
                 } else {
@@ -248,13 +241,6 @@ class UapDevConfigPanel(
         }
 
         activeWebAppCombo.addActionListener {
-            if (!suppressModifyTracking) {
-                isLibSynced = false
-                refreshStatusInspectionAsync()
-            }
-        }
-
-        zeroMutationCheckBox.addActionListener {
             if (!suppressModifyTracking) {
                 isLibSynced = false
                 refreshStatusInspectionAsync()
@@ -329,9 +315,8 @@ class UapDevConfigPanel(
         }
         val homePath = homeBrowseField.text.trim()
         val selectedApp = selectedActiveWebApp()
-        val zeroMutation = zeroMutationCheckBox.isSelected
         val inspection = lastInspection?.takeIf {
-            it.homePath == homePath && it.activeApp == selectedApp && it.zeroMutation == zeroMutation
+            it.homePath == homePath && it.activeApp == selectedApp
         }
         val detectedVersion = inspection?.detectedVersion
             ?: lastInspection?.takeIf { it.homePath == homePath }?.detectedVersion
@@ -342,7 +327,7 @@ class UapDevConfigPanel(
         var hasBlockingWarning = false
         if (profile != null && profile.containerKind != UapHomeProfileDetector.ContainerKind.UNKNOWN) {
             parts.add(profile.summaryText(selectedApp))
-            if (zeroMutation && profile.supportsZeroMutationHook) {
+            if (profile.supportsZeroMutationHook) {
                 val activeInfo = profile.resolveActiveWebApp(selectedApp)
                 if (activeInfo != null) {
                     if (!activeInfo.hasWebXml) {
@@ -424,7 +409,6 @@ class UapDevConfigPanel(
     private fun refreshHomeProfile(preserveSelection: Boolean) {
         val gen = homeInspectionVersion.incrementAndGet()
         val homePath = homeBrowseField.text.trim()
-        val zeroMutation = zeroMutationCheckBox.isSelected
         val savedApp = UapProjectEnvironment.getInstance(project)?.activeWebApp.orEmpty().trim()
         val previousChoice = if (preserveSelection) {
             selectedActiveWebApp().ifBlank { savedApp }
@@ -455,7 +439,7 @@ class UapDevConfigPanel(
             }
             var initorInfo: UapHomeProfileDetector.ResourceInitorInfo? = null
             var jarConflicts: UapHomeProfileDetector.JarConflictSummary? = null
-            if (profile != null && zeroMutation && profile.supportsZeroMutationHook) {
+            if (profile != null && profile.supportsZeroMutationHook) {
                 val activeInfo = profile.resolveActiveWebApp(targetApp)
                 if (activeInfo != null) {
                     if (disposed.get() || homeInspectionVersion.get() != gen) return@executeOnPooledThread
@@ -468,7 +452,6 @@ class UapDevConfigPanel(
             val snapshot = HomeInspectionSnapshot(
                 homePath = homePath,
                 activeApp = targetApp,
-                zeroMutation = zeroMutation,
                 detectedVersion = version,
                 initorInfo = initorInfo,
                 jarConflicts = jarConflicts
@@ -489,7 +472,6 @@ class UapDevConfigPanel(
         val homePath = homeBrowseField.text.trim()
         val profile = detectedProfile
         val selectedApp = selectedActiveWebApp()
-        val zeroMutation = zeroMutationCheckBox.isSelected
         val cachedVersion = lastInspection?.takeIf { it.homePath == homePath }?.detectedVersion
         renderHomeStatus(lastDataSourceMessage, lastDataSourceError)
         if (profile == null || homePath.isEmpty()) {
@@ -504,7 +486,7 @@ class UapDevConfigPanel(
             }
             var initorInfo: UapHomeProfileDetector.ResourceInitorInfo? = null
             var jarConflicts: UapHomeProfileDetector.JarConflictSummary? = null
-            if (zeroMutation && profile.supportsZeroMutationHook) {
+            if (profile.supportsZeroMutationHook) {
                 val activeInfo = profile.resolveActiveWebApp(selectedApp)
                 if (activeInfo != null) {
                     if (disposed.get() || homeInspectionVersion.get() != gen) return@executeOnPooledThread
@@ -517,7 +499,6 @@ class UapDevConfigPanel(
             val snapshot = HomeInspectionSnapshot(
                 homePath = homePath,
                 activeApp = selectedApp,
-                zeroMutation = zeroMutation,
                 detectedVersion = version,
                 initorInfo = initorInfo,
                 jarConflicts = jarConflicts
@@ -525,8 +506,7 @@ class UapDevConfigPanel(
             ApplicationManager.getApplication().invokeLater({
                 if (disposed.get() || homeInspectionVersion.get() != gen) return@invokeLater
                 if (homeBrowseField.text.trim() != homePath ||
-                    selectedActiveWebApp() != selectedApp ||
-                    zeroMutationCheckBox.isSelected != zeroMutation
+                    selectedActiveWebApp() != selectedApp
                 ) {
                     return@invokeLater
                 }
@@ -675,13 +655,8 @@ class UapDevConfigPanel(
         return currentApp != savedApp
     }
 
-    fun isZeroMutationModeChanged(): Boolean {
-        val savedMode = UapProjectEnvironment.getInstance(project)?.zeroMutationMode ?: true
-        return zeroMutationCheckBox.isSelected != savedMode
-    }
-
     private fun isClasspathSettingsChanged(): Boolean =
-        isHomePathChanged() || isActiveWebAppChanged() || isZeroMutationModeChanged()
+        isHomePathChanged() || isActiveWebAppChanged()
 
     fun isModified(): Boolean =
         isClasspathSettingsChanged() || modulesDirty || (!dataSourceComponent.isDataSourceLoading && dataSourceDirty)
@@ -693,7 +668,6 @@ class UapDevConfigPanel(
         try {
             val environment = UapProjectEnvironment.getInstance(project)
             homeBrowseField.text = environment?.uapHomePath.orEmpty()
-            zeroMutationCheckBox.isSelected = environment?.zeroMutationMode ?: true
             mustTablePanel.clearRows()
             selTablePanel.clearRows()
             dataSourceDirty = false
@@ -763,12 +737,10 @@ class UapDevConfigPanel(
         val prevHome = environment?.uapHomePath
         val prevVersion = environment?.uapVersion
         val prevActiveWebApp = environment?.activeWebApp
-        val prevZeroMutationMode = environment?.zeroMutationMode ?: true
         val prevSyncedHome = environment?.lastSyncedHomePath
         val prevSyncedApp = environment?.lastSyncedWebApp
         val prevSyncedMode = environment?.lastSyncedZeroMutationMode
         val selectedApp = selectedActiveWebApp()
-        val selectedZeroMutation = zeroMutationCheckBox.isSelected
         val detectedVersion = UapUtil.getUapVersion(homePath).orEmpty()
         val rollbackSyncedSnapshot = if (classpathChanged) {
             savedSyncedSnapshot ?: Triple(
@@ -793,14 +765,13 @@ class UapDevConfigPanel(
             environment.uapHomePath = homePath
             environment.uapVersion = detectedVersion
             environment.activeWebApp = selectedApp
-            environment.zeroMutationMode = selectedZeroMutation
+            environment.zeroMutationMode = true
         }
         try {
             syncClasspathAndRunConfigsIfHomeChanged(
                 classpathChanged = classpathChanged,
                 homeChanged = homeChanged,
                 homePath = homePath,
-                zeroMutationMode = selectedZeroMutation,
                 activeWebApp = selectedApp
             )
         } catch (t: Throwable) {
@@ -808,7 +779,7 @@ class UapDevConfigPanel(
                 environment.uapHomePath = prevHome.orEmpty()
                 environment.uapVersion = prevVersion.orEmpty()
                 environment.activeWebApp = prevActiveWebApp.orEmpty()
-                environment.zeroMutationMode = prevZeroMutationMode
+                environment.zeroMutationMode = true
                 environment.lastSyncedHomePath = rollbackSyncedSnapshot.first
                 environment.lastSyncedWebApp = rollbackSyncedSnapshot.second
                 environment.lastSyncedZeroMutationMode = rollbackSyncedSnapshot.third
@@ -875,7 +846,6 @@ class UapDevConfigPanel(
         classpathChanged: Boolean,
         homeChanged: Boolean,
         homePath: String,
-        zeroMutationMode: Boolean,
         activeWebApp: String
     ) {
         if (!classpathChanged) {
@@ -885,7 +855,7 @@ class UapDevConfigPanel(
             val prompt = if (homeChanged) {
                 "检测到 NC Home 已变更，是否立即重新扫描并更新项目 UAP 类路径？"
             } else {
-                "检测到调试 Web 应用或零侵入模式配置已变更，是否立即重新同步项目 UAP 类路径？"
+                "检测到调试 Web 应用配置已变更，是否立即重新同步项目 UAP 类路径？"
             }
             val syncLibs = MessageDialogBuilder.yesNo(
                 "同步项目类路径",
@@ -895,7 +865,6 @@ class UapDevConfigPanel(
                 LibrariesUtil.setLibrariesWithProgress(
                     project = project,
                     homePath = homePath,
-                    zeroMutationMode = zeroMutationMode,
                     activeWebApp = activeWebApp
                 )
                 isLibSynced = true
@@ -921,12 +890,10 @@ class UapDevConfigPanel(
         val prevHome = environment?.uapHomePath
         val prevVersion = environment?.uapVersion
         val prevActiveWebApp = environment?.activeWebApp
-        val prevZeroMutationMode = environment?.zeroMutationMode ?: true
         val prevSyncedHome = environment?.lastSyncedHomePath
         val prevSyncedApp = environment?.lastSyncedWebApp
         val prevSyncedMode = environment?.lastSyncedZeroMutationMode
         val selectedApp = selectedActiveWebApp()
-        val selectedZeroMutation = zeroMutationCheckBox.isSelected
         val detectedVersion = UapUtil.getUapVersion(homePath).orEmpty()
         val rollbackSyncedSnapshot = if (classpathChanged) {
             savedSyncedSnapshot ?: Triple(
@@ -951,7 +918,7 @@ class UapDevConfigPanel(
             environment.uapHomePath = homePath
             environment.uapVersion = detectedVersion
             environment.activeWebApp = selectedApp
-            environment.zeroMutationMode = selectedZeroMutation
+            environment.zeroMutationMode = true
         }
 
         try {
@@ -959,7 +926,6 @@ class UapDevConfigPanel(
                 classpathChanged = classpathChanged,
                 homeChanged = homeChanged,
                 homePath = homePath,
-                zeroMutationMode = selectedZeroMutation,
                 activeWebApp = selectedApp
             )
         } catch (t: Throwable) {
@@ -967,7 +933,7 @@ class UapDevConfigPanel(
                 environment.uapHomePath = prevHome.orEmpty()
                 environment.uapVersion = prevVersion.orEmpty()
                 environment.activeWebApp = prevActiveWebApp.orEmpty()
-                environment.zeroMutationMode = prevZeroMutationMode
+                environment.zeroMutationMode = true
                 environment.lastSyncedHomePath = rollbackSyncedSnapshot.first
                 environment.lastSyncedWebApp = rollbackSyncedSnapshot.second
                 environment.lastSyncedZeroMutationMode = rollbackSyncedSnapshot.third

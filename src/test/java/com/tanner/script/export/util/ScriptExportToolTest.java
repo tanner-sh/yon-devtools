@@ -41,20 +41,6 @@ public class ScriptExportToolTest {
     }
 
     @Test
-    public void selectsLightNodeConfigByNccVersion() {
-        assertEquals("lightNodeCode_ncc2005.yaml",
-                ScriptExportTool.selectLightNodeConfig("ncc2005"));
-        assertEquals("lightNodeCode_ncc2005.yaml",
-                ScriptExportTool.selectLightNodeConfig("ncc2111"));
-        assertEquals("lightNodeCode.yaml",
-                ScriptExportTool.selectLightNodeConfig("ncc1909"));
-        assertEquals("lightNodeCode.yaml",
-                ScriptExportTool.selectLightNodeConfig("nc65"));
-        assertEquals("lightNodeCode.yaml",
-                ScriptExportTool.selectLightNodeConfig(null));
-    }
-
-    @Test
     @SuppressWarnings("unchecked")
     public void deletesBillAndQueryTemplatesBeforeSystemplateAndProtectsSharedTemplatesOnDeleteOnly() throws Exception {
         java.util.List<java.util.Map<String, String>> items;

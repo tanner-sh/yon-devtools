@@ -124,10 +124,6 @@ class BipConfigPanel(private val project: Project) : Disposable {
         toolTipText = "清空从联调 Chrome 自动同步缓存的工作台会话 Cookie"
     }
 
-    private val importVsCodeBtn = JButton("从 .vscode 导入").apply {
-        toolTipText = "从项目 .vscode/settings.json 导入 YonCode 已配置的工作台地址与 AK/SK"
-        isVisible = BipProjectSettings.readVsCodeYdsConfig(project) != null
-    }
     private val testConnBtn = JButton("测试平台连接")
     private val statusLabel = JBLabel("所有凭证通过 IDEA PasswordSafe 存储，不污染系统环境变量或全局 Maven/npm 配置").apply {
         foreground = UIUtil.getContextHelpForeground()
@@ -162,7 +158,6 @@ class BipConfigPanel(private val project: Project) : Disposable {
                 }
                 row("环境编码 (env)：") {
                     cell(envCodeField).align(AlignX.FILL).resizableColumn()
-                    cell(importVsCodeBtn)
                     cell(testConnBtn)
                 }
                 row("AccessKey：") {
@@ -334,23 +329,6 @@ class BipConfigPanel(private val project: Project) : Disposable {
                 "已清空自动缓存的联调 Chrome 工作台会话 Cookie",
                 MessageType.INFO
             )
-        }
-        importVsCodeBtn.addActionListener {
-            val imported = BipProjectSettings.readVsCodeYdsConfig(project)
-            if (imported != null) {
-                if (imported.workbenchUrl.isNotBlank()) workbenchUrlField.text = imported.workbenchUrl
-                if (imported.ymsCloudUrl.isNotBlank()) ymsCloudUrlField.text = imported.ymsCloudUrl
-                if (imported.yprUrl.isNotBlank()) yprUrlField.text = imported.yprUrl
-                if (imported.envCode.isNotBlank()) envCodeField.text = imported.envCode
-                if (imported.accessKey.isNotBlank()) accessKeyField.text = imported.accessKey
-                if (imported.accessSecret.isNotBlank()) accessSecretField.text = imported.accessSecret
-                dirty = true
-                UapNotifications.showInlineBalloon(
-                    importVsCodeBtn,
-                    "已从 .vscode/settings.json 填入平台地址与 AK/SK，点击应用即可保存",
-                    MessageType.INFO
-                )
-            }
         }
     }
 
@@ -692,7 +670,6 @@ class BipConfigPanel(private val project: Project) : Disposable {
         suppressModifyTracking = true
         try {
             val settings = BipProjectSettings.getInstance(project)
-            settings.hydrateFromVsCodeIfMissing(project)
             val s = settings.state
             workbenchUrlField.text = s.workbenchUrl
             ymsCloudUrlField.text = s.ymsCloudUrl

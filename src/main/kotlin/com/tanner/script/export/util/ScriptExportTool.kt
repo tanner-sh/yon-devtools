@@ -4,7 +4,6 @@ import com.intellij.openapi.progress.ProgressIndicator
 import com.tanner.base.ClassLoaderUtil
 import com.tanner.base.DbUtil
 import com.tanner.base.SafeYamlCodec
-import com.tanner.base.UapUtil
 import java.io.File
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
@@ -286,8 +285,7 @@ class ScriptExportTool() {
         if (!scriptDirectory.exists()) {
             scriptDirectory.mkdirs()
         }
-        val version = UapUtil.getUapVersion(homePath)
-        val configList = readExportConfig(selectLightNodeConfig(version))
+        val configList = readExportConfig(LIGHT_NODE_CONFIG_FILE)
         val allLightNodeCodeByParent = getAllLightNodeCodeByParent(lightNodeCode)
         for (nodeCode in allLightNodeCodeByParent) {
             checkCanceled()
@@ -353,8 +351,8 @@ class ScriptExportTool() {
         private const val EXPORTMODE_DELETE_THEN_INSERT = 0
         private const val EXPORTMODE_INSERT = 1
         private const val EXPORTMODE_DELETE = 2
+        private const val LIGHT_NODE_CONFIG_FILE = "lightNodeCode_ncc2005.yaml"
         private val SQL_FILE_NAME_PATTERN = Regex("[\\p{L}\\p{N}._-]+")
-        private val NON_DIGIT_PATTERN = Regex("\\D")
 
         @JvmStatic
         fun resolveTemplateReuseGuard(tableName: String?): DbUtil.InsertNotExistsGuard? {
@@ -576,23 +574,6 @@ class ScriptExportTool() {
                 i++
             }
             return -1
-        }
-
-        @JvmStatic
-        fun selectLightNodeConfig(version: String?): String {
-            if (version != null && version.startsWith("ncc")) {
-                val digits = version.substring(3).replace(NON_DIGIT_PATTERN, "")
-                if (digits.length >= 4) {
-                    try {
-                        if (digits.substring(0, 4).toInt() >= 2005) {
-                            return "lightNodeCode_ncc2005.yaml"
-                        }
-                    } catch (ignored: NumberFormatException) {
-                        // Use the compatible generic configuration.
-                    }
-                }
-            }
-            return "lightNodeCode.yaml"
         }
 
         @JvmStatic

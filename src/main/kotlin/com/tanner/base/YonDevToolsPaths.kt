@@ -16,12 +16,8 @@ import kotlin.io.path.isDirectory
 object YonDevToolsPaths {
 
     const val PROJECT_STATE_STORAGE_FILE: String = "yon-devtools.xml"
-    const val LEGACY_UAP_STATE_FILE: String = "uapEnvSetting.xml"
-    const val LEGACY_BIP_STATE_FILE: String = "bipEnvSetting.xml"
 
     const val WORK_DIR_NAME: String = ".yon-devtools"
-    const val LEGACY_YONCODE_DIR_NAME: String = ".yoncode"
-    const val LEGACY_YONCODE_BIN_DIR_NAME: String = ".yoncode-bin"
 
     const val DEFAULT_YMS_HOME_DIR_NAME: String = "yms-home"
     const val DISKS_DIR_NAME: String = "disks"
@@ -37,7 +33,6 @@ object YonDevToolsPaths {
         ".idea",
         ".vscode",
         WORK_DIR_NAME,
-        LEGACY_YONCODE_DIR_NAME,
         "node_modules",
         "target",
         "build",
@@ -89,10 +84,6 @@ object YonDevToolsPaths {
     }
 
     @JvmStatic
-    fun legacyYoncodeSettingsPath(workspaceRoot: Path): Path =
-        workspaceRoot.resolve(LEGACY_YONCODE_DIR_NAME).resolve(SETTINGS_XML_NAME)
-
-    @JvmStatic
     fun projectBinShimDir(workspaceRoot: Path): Path =
         projectWorkDir(workspaceRoot).resolve("bin")
 
@@ -127,14 +118,6 @@ object YonDevToolsPaths {
         Files.createDirectories(dir)
         return dir
     }
-
-    @JvmStatic
-    fun legacyIdeaYmsLocalConfigDir(workspaceRoot: Path): Path =
-        workspaceRoot.resolve(".idea").resolve("yms-local-config")
-
-    @JvmStatic
-    fun vsCodeYmsLocalConfigDir(workspaceRoot: Path): Path =
-        workspaceRoot.resolve(".vscode").resolve("yms-local-config")
 
     @JvmStatic
     fun defaultYmsHomeDir(workspaceRoot: Path): Path =

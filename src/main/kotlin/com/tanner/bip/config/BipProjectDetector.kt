@@ -41,7 +41,6 @@ object BipProjectDetector {
         if (root.resolve("yonbuilder.json").isRegularFile() ||
             workDir.resolve("maven").isDirectory() ||
             workDir.resolve("yms").isDirectory() ||
-            root.resolve(YonDevToolsPaths.LEGACY_YONCODE_DIR_NAME).isDirectory() ||
             root.resolve(YonDevToolsPaths.DISKS_DIR_NAME).isDirectory() ||
             root.resolve(YonDevToolsPaths.DEFAULT_YMS_HOME_DIR_NAME).isDirectory()
         ) {

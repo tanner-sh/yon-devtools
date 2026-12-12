@@ -114,8 +114,8 @@ class BipScriptDownloadDialog(private val project: Project) : DialogWrapper(proj
         enginePkgCodeField.document.addDocumentListener(object : DocumentAdapter() {
             override fun textChanged(e: DocumentEvent) {
                 val currentOut = engineOutDirField.text.trim()
-                val legacyScripts = YonDevToolsPaths.defaultScriptsDir(workspaceRoot).toString()
-                if (currentOut.isEmpty() || currentOut == lastAutoEngineDir || currentOut == legacyScripts) {
+                val fallbackScripts = YonDevToolsPaths.defaultScriptsDir(workspaceRoot).toString()
+                if (currentOut.isEmpty() || currentOut == lastAutoEngineDir || currentOut == fallbackScripts) {
                     val nextAuto = EngineScriptDownloader.defaultEngineScriptModuleDir(
                         workspaceRoot,
                         enginePkgCodeField.text

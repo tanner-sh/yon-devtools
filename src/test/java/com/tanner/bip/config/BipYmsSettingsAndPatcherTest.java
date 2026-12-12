@@ -10,11 +10,6 @@ import com.intellij.testFramework.fixtures.BasePlatformTestCase;
 import com.tanner.bip.yms.YmsRunConfigGenerator;
 import com.tanner.bip.yms.YmsSecretProgramPatcher;
 
-import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
-import java.nio.file.Path;
-import java.nio.file.Paths;
-
 public class BipYmsSettingsAndPatcherTest extends BasePlatformTestCase {
 
     public void testManualYmsRunConfigKeepsExplicitCredentialsUntouched() {
@@ -48,43 +43,6 @@ public class BipYmsSettingsAndPatcherTest extends BasePlatformTestCase {
         } finally {
             BipCredentialStore.setAccessSecret(project, "project-default-ak", "");
             state.setAccessKey(prevAk);
-        }
-    }
-
-    public void testImportsVsCodeEnvForNewProjectWhilePreservingExplicitlySavedDev() throws Exception {
-        Project project = getProject();
-        String basePath = project.getBasePath();
-        assertNotNull(basePath);
-        Path vscodeDir = Files.createDirectories(Paths.get(basePath, ".vscode"));
-        Path settingsJson = vscodeDir.resolve("settings.json");
-        Files.writeString(
-                settingsJson,
-                """
-                {
-                  "yds.workbenchUrl": "https://wb-vs.yonyoucloud.com",
-                  "yds.env": "test",
-                  "yds.accessKey": "vs-ak"
-                }
-                """,
-                StandardCharsets.UTF_8
-        );
-        try {
-            // Fresh project state (envCodeExplicitlySet = false) MUST import yds.env = test
-            BipProjectSettings settings = new BipProjectSettings();
-            assertTrue(settings.hydrateFromVsCodeIfMissing(project));
-            assertEquals("https://wb-vs.yonyoucloud.com", settings.getState().getWorkbenchUrl());
-            assertEquals("test", settings.getState().getEnvCode());
-            assertTrue(settings.getState().getEnvCodeExplicitlySet());
-
-            // Explicitly saved `dev` (e.g. via BipConfigPanel.apply or loadState) must NOT be overwritten by yds.env=test
-            BipProjectSettings savedDev = new BipProjectSettings();
-            BipProjectSettings.State loadedState = new BipProjectSettings.State();
-            loadedState.setEnvCode("dev");
-            savedDev.loadState(loadedState);
-            savedDev.hydrateFromVsCodeIfMissing(project);
-            assertEquals("dev", savedDev.getState().getEnvCode());
-        } finally {
-            Files.deleteIfExists(settingsJson);
         }
     }
 

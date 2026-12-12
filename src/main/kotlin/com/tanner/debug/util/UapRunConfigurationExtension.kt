@@ -73,9 +73,6 @@ class UapRunConfigurationExtension : RunConfigurationExtension() {
         }
 
         val env = UapProjectEnvironment.getInstance(appConfig.project) ?: return
-        if (!env.zeroMutationMode) {
-            return
-        }
 
         val homePath = env.uapHomePath.trim()
         if (homePath.isEmpty()) {

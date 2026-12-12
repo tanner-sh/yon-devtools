@@ -435,7 +435,6 @@ object BipHttpClient {
 
     private fun requireAkSk(project: Project): Pair<String, String> {
         val settings = BipProjectSettings.getInstance(project)
-        settings.hydrateFromVsCodeIfMissing(project)
         val ak = settings.state.accessKey.trim()
         val sk = BipCredentialStore.getAccessSecret(project).trim()
         if (ak.isEmpty() || sk.isEmpty()) {

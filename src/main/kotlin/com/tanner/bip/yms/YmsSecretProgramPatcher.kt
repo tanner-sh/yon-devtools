@@ -45,7 +45,6 @@ class YmsSecretProgramPatcher : JavaProgramPatcher() {
             throw ProcessCanceledException()
         }
         val bipSettings = BipProjectSettings.getInstance(project)
-        bipSettings.hydrateFromVsCodeIfMissing(project)
         val ak = bipSettings.state.accessKey.trim()
         val sk = BipCredentialStore.getAccessSecret(project).trim()
         if (ak.isNotEmpty()) {

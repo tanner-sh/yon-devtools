@@ -46,7 +46,7 @@ class YonDevToolsOverviewConfigurable(private val project: Project) : Searchable
         YonProjectStackDetector.invalidateCache(project)
         val stack = YonProjectStackDetector.detectStack(project)
         val uapEnv = UapProjectEnvironment.getInstance(project)
-        val bipSettings = BipProjectSettings.getInstance(project).also { it.hydrateFromVsCodeIfMissing(project) }
+        val bipSettings = BipProjectSettings.getInstance(project)
 
         val ncHomeText = uapEnv?.uapHomePath?.takeIf { it.isNotBlank() }?.let { path ->
             val ver = uapEnv.uapVersion.takeIf { it.isNotBlank() }?.let { " ($it)" }.orEmpty()

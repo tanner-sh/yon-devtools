@@ -26,15 +26,7 @@ object BipCredentialStore {
         if (defaultSk.isNotEmpty() && (defaultUserAk.isEmpty() || defaultUserAk == "ak")) {
             return defaultSk
         }
-        val vsConfig = BipProjectSettings.readVsCodeYdsConfig(project) ?: return ""
-        if (vsConfig.accessSecret.isBlank()) {
-            return ""
-        }
-        if (vsConfig.accessKey.isNotBlank()) {
-            state.accessKey = vsConfig.accessKey
-        }
-        setAccessSecret(project, vsConfig.accessKey, vsConfig.accessSecret)
-        return vsConfig.accessSecret.trim()
+        return ""
     }
 
     /**
@@ -141,11 +133,6 @@ object BipCredentialStore {
             ((defaultUserAk.isEmpty() || defaultUserAk == "ak") && projectAk.isNotEmpty() && projectAk == cleanAk)
         if (defaultSk.isNotEmpty() && defaultBoundToRequestedAk) {
             return defaultSk
-        }
-        val vsConfig = BipProjectSettings.readVsCodeYdsConfig(project)
-        if (vsConfig != null && vsConfig.accessKey.trim() == cleanAk && vsConfig.accessSecret.isNotBlank()) {
-            setAccessSecretForKey(project, cleanAk, vsConfig.accessSecret)
-            return vsConfig.accessSecret.trim()
         }
         return ""
     }

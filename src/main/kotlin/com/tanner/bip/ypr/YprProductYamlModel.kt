@@ -10,8 +10,6 @@ import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.nio.file.LinkOption
 import java.nio.file.Path
-import java.nio.file.StandardCopyOption
-import java.util.Properties
 import javax.xml.parsers.DocumentBuilderFactory
 import javax.xml.transform.OutputKeys
 import javax.xml.transform.TransformerFactory
@@ -23,16 +21,12 @@ import kotlin.io.path.isRegularFile
 
 /**
  * Data model, SnakeYAML 2.x serializer/deserializer, V5/V6/R6 generation rules,
- * `setup/deploy/standard.xml` generator, and legacy `properties -> yaml` migrator for YonBIP Flagship YPR discs.
+ * and `setup/deploy/standard.xml` generator for YonBIP Flagship YPR discs (`product.yaml`).
  */
 object YprProductYamlModel {
 
     const val DISKS_ROOT_DIR_NAME: String = "disks"
     const val PRODUCT_YAML_FILE_NAME: String = "product.yaml"
-    const val LEGACY_PROPERTIES_FILE_NAME: String = "product.properties"
-    const val LEGACY_APP_PROPERTIES_FILE_NAME: String = "application.properties"
-    const val LEGACY_DISK_APP_PROPERTIES_REL: String = "disk/application.properties"
-    const val LEGACY_DISK_STANDARD_XML_REL: String = "disk/setup/deploy/standard.xml"
     const val STANDARD_DEPLOY_XML_REL: String = "setup/deploy/standard.xml"
     const val LOCAL_YMS_JSON_REL: String = "setup/yms.json"
 
@@ -447,155 +441,6 @@ object YprProductYamlModel {
         }
     }
 
-    @JvmStatic
-    fun migrateFromProperties(propertiesContent: String): YprProductConfig {
-        val props = Properties()
-        props.load(StringReader(propertiesContent))
-        return migrateFromProperties(props)
-    }
-
-    @JvmStatic
-    fun migrateFromProperties(props: Properties): YprProductConfig {
-        fun prop(vararg keys: String): String =
-            keys.firstNotNullOfOrNull { k -> props.getProperty(k)?.trim()?.takeIf { it.isNotEmpty() } }.orEmpty()
-
-        val code = prop("code", "productCode", "product.code")
-        // In disk/application.properties, `productLine=c` is the 1-char code and `productLineName=客开产品` is the display name!
-        val rawProductLine = prop("productLine")
-        val explicitLineCode = prop("productLineCode", "product.productLineCode").ifBlank {
-            rawProductLine.takeIf { it.lowercase() in setOf("c", "p", "i") }.orEmpty()
-        }
-        val linePreset = YprProductLinePreset.fromCode(explicitLineCode, fallbackFromDiscCode = code)
-
-        val majorVer = prop("majorVersion", "product.majorVersion")
-        val rawVer = prop("showVersion", "product.showVersion", "version")
-        val normalizedVer = when {
-            rawVer.isBlank() -> "${linePreset.code}.5.0.2507"
-            rawVer.startsWith("YonBIP2") || rawVer.count { it == '.' } >= 2 -> rawVer
-            majorVer.isNotBlank() -> "${linePreset.code}.$majorVer.$rawVer"
-            else -> "${linePreset.code}.$rawVer"
-        }
-
-        val hasSubDomainFormat = prop("subDomain", "subDomainName", "productLineName").isNotBlank()
-        val resolvedProductLineName = if (hasSubDomainFormat) {
-            prop("productLineName").ifBlank { linePreset.lineName }
-        } else {
-            prop("productLineName", "productLine", "product.productLine")
-                .takeIf { it.lowercase() !in setOf("c", "p", "i") }
-                ?: linePreset.lineName
-        }
-        val resolvedDomainCloud = if (hasSubDomainFormat) {
-            prop("domainCloud", "domain").ifBlank { linePreset.domainCloud }
-        } else {
-            prop("domainCloud", "product.domainCloud").ifBlank { linePreset.domainCloud }
-        }
-        val resolvedDomainCloudName = if (hasSubDomainFormat) {
-            prop("domainCloudName", "domainName").ifBlank { linePreset.domainCloudName }
-        } else {
-            prop("domainCloudName", "product.domainCloudName").ifBlank { linePreset.domainCloudName }
-        }
-        val resolvedDomain = if (hasSubDomainFormat) {
-            prop("subDomain").ifBlank { linePreset.domain }
-        } else {
-            prop("domain", "product.domain", "subDomain").ifBlank { linePreset.domain }
-        }
-        val resolvedDomainName = if (hasSubDomainFormat) {
-            prop("subDomainName").ifBlank { linePreset.domainName }
-        } else {
-            prop("domainName", "product.domainName", "subDomainName").ifBlank { linePreset.domainName }
-        }
-
-        val moduleCodes = prop("dependencies", "modules", "product.modules")
-            .split(',', ';')
-            .map { it.trim() }
-            .filter { it.isNotEmpty() }
-
-        val deps = moduleCodes.mapIndexed { idx, mod ->
-            YprDependencyItem(
-                code = mod,
-                name = prop("module.$mod.name").ifBlank { mod },
-                type = prop("module.$mod.type").ifBlank { "APPLICATION" },
-                productLine = linePreset.code,
-                productLineName = resolvedProductLineName,
-                domain = resolvedDomainCloud,
-                domainName = resolvedDomainCloudName,
-                subDomain = resolvedDomain,
-                subDomainName = resolvedDomainName,
-                orderBy = idx,
-                installFlag = true
-            )
-        }.toMutableList()
-
-        return YprProductConfig(
-            code = code,
-            name = prop("name", "productName", "product.name").ifBlank { code },
-            description = prop("description", "product.description"),
-            showVersion = normalizedVer,
-            productLineCode = linePreset.code,
-            productLine = resolvedProductLineName,
-            domainCloud = resolvedDomainCloud,
-            domainCloudName = resolvedDomainCloudName,
-            domain = resolvedDomain,
-            domainName = resolvedDomainName,
-            address = prop("address", "product.address").ifBlank { "/" },
-            needMultilang = isAfter2605(normalizedVer),
-            ymsConfig = YprYmsConfig(
-                ymsConsoleUrl = prop("ymsConfig.ymsConsoleUrl", "yms.console.url", "ymsConsoleUrl"),
-                ymsConsoleEnv = prop("ymsConfig.ymsConsoleEnv", "yms.console.env", "ymsConsoleEnv").ifBlank { "dev" },
-                ymsConsoleAccessKey = prop("ymsConfig.ymsConsoleAccessKey", "yms.console.accessKey", "ymsConsoleAccessKey"),
-                ymsConsoleAccessSecret = prop("ymsConfig.ymsConsoleAccessSecret", "yms.console.accessSecret", "ymsConsoleAccessSecret"),
-                ymsConsoleTenantId = prop("ymsConfig.ymsConsoleTenantId", "ymsConsoleTenantId")
-            ),
-            dependencies = deps
-        )
-    }
-
-    /**
-     * Renders `application.properties` compatible with `com.yonyou.iuap:iuap-ypr-ctl:1.0-SNAPSHOT`
-     * alongside `product.yaml` (`iuap-ypr-ctl-v2`), so both v1 and v2 YPR engines run seamlessly.
-     */
-    @JvmStatic
-    @JvmOverloads
-    fun toLegacyApplicationProperties(
-        config: YprProductConfig,
-        localYmsJsonPath: Path? = null,
-        includeSecrets: Boolean = false
-    ): String {
-        val lineCode = config.productLineCode.trim().ifEmpty { "c" }
-        val linePreset = YprProductLinePreset.fromCode(lineCode, config.code)
-        val (majorVer, milestoneVer, innerCode) = splitVersionAndInnerCode(config.showVersion, lineCode)
-
-        return buildString {
-            appendLine("# Auto-generated by Yon DevTools (synchronized with product.yaml)")
-            if (localYmsJsonPath != null) {
-                val normalizedPath = localYmsJsonPath.toAbsolutePath().toString().replace("\\", "\\\\")
-                appendLine("yms.config.path=$normalizedPath")
-                if (config.ymsConfig.ymsConsoleUrl.isNotBlank()) {
-                    appendLine("yms.console.url=${config.ymsConfig.ymsConsoleUrl.trim()}")
-                    appendLine("yms.console.accessKey=${config.ymsConfig.ymsConsoleAccessKey.trim()}")
-                    val secretVal = if (includeSecrets) config.ymsConfig.ymsConsoleAccessSecret.trim() else ""
-                    appendLine("yms.console.accessSecret=$secretVal")
-                }
-            }
-            // Keep yms.console.env for patch metadata while omitting yms.console.url when localYmsJsonPath is absent,
-            // preventing legacy v1 iuap-ypr-ctl from calling the deprecated V3 `/api/v2/ymsConfig/installer/generator/config` (HTTP 404 on V5/V6).
-            appendLine("yms.console.env=${config.ymsConfig.ymsConsoleEnv.ifBlank { "dev" }}")
-            appendLine("productLine=$lineCode")
-            appendLine("productLineName=${config.productLine.ifBlank { linePreset.lineName }}")
-            appendLine("domain=${config.domainCloud.ifBlank { linePreset.domainCloud.ifBlank { "udm-domain" } }}")
-            appendLine("domainName=${config.domainCloudName.ifBlank { linePreset.domainCloudName.ifBlank { "客开领域" } }}")
-            appendLine("subDomain=${config.domain.ifBlank { linePreset.domain.ifBlank { "udm" } }}")
-            appendLine("subDomainName=${config.domainName.ifBlank { linePreset.domainName.ifBlank { "客开产品" } }}")
-            appendLine("productCode=${config.code}")
-            appendLine("productName=${config.name.ifBlank { config.code }}")
-            appendLine("address=${config.address.ifBlank { "/" }}")
-            appendLine("majorVersion=$majorVer")
-            appendLine("version=$milestoneVer")
-            appendLine("innerCode=$innerCode")
-            appendLine("description=${config.description.ifBlank { config.name.ifBlank { config.code } }}")
-        }
-    }
-
     /**
      * Mirrors `com.yonyou.iuap.ypr.ctl.plugins.po.enums.YPRVersionEnum.getInnerCode(showVersion)` and
      * `YPRUtils.calculationMarjorVersionInnerCode` / `calculationVersionInnerCode`:
@@ -854,8 +699,7 @@ object YprProductYamlModel {
 
     /**
      * Loads an existing disc configuration if [discName] exists under `disks/`, or previews
-     * legacy root `disk/application.properties` / [defaultConfigSupplier] in memory WITHOUT
-     * creating any directories or files on disk.
+     * [defaultConfigSupplier] in memory WITHOUT creating any directories or files on disk.
      */
     @JvmStatic
     fun previewDiscConfig(
@@ -868,11 +712,6 @@ object YprProductYamlModel {
         if (discDir.isDirectory()) {
             return loadDiscConfig(discDir)
         }
-        val legacyRootDisk = workspaceRoot.resolve(LEGACY_DISK_APP_PROPERTIES_REL)
-        if (legacyRootDisk.isRegularFile()) {
-            val migrated = migrateFromProperties(Files.readString(legacyRootDisk, StandardCharsets.UTF_8))
-            return alignLegacyDiskPropertiesWithWorkspacePoms(migrated, workspaceRoot)
-        }
         return defaultConfigSupplier?.invoke() ?: createPresetDiscConfig(cleanName, workspaceRoot.fileName?.toString())
     }
 
@@ -881,8 +720,7 @@ object YprProductYamlModel {
     fun ensureDiscLayout(
         workspaceRoot: Path,
         discName: String,
-        defaultConfigSupplier: (() -> YprProductConfig)? = null,
-        secretPersister: ((String, String) -> Boolean)? = null
+        defaultConfigSupplier: (() -> YprProductConfig)? = null
     ): Path {
         val cleanName = discName.trim().ifEmpty { "default-disc" }
         val discDir = resolveSafeDiscDirectory(workspaceRoot, cleanName)
@@ -894,51 +732,9 @@ object YprProductYamlModel {
 
         val yamlPath = discDir.resolve(PRODUCT_YAML_FILE_NAME)
         if (!yamlPath.isRegularFile()) {
-            val legacyInDisc = discDir.resolve(LEGACY_PROPERTIES_FILE_NAME)
-            val appPropsInDisc = discDir.resolve(LEGACY_APP_PROPERTIES_FILE_NAME)
-            val legacyRootDisk = workspaceRoot.resolve(LEGACY_DISK_APP_PROPERTIES_REL)
-            var migratedSourcePropsFile: Path? = null
-            val initialConfig = when {
-                legacyInDisc.isRegularFile() -> {
-                    migratedSourcePropsFile = legacyInDisc
-                    migrateFromProperties(Files.readString(legacyInDisc, StandardCharsets.UTF_8))
-                }
-                appPropsInDisc.isRegularFile() -> {
-                    migratedSourcePropsFile = appPropsInDisc
-                    migrateFromProperties(Files.readString(appPropsInDisc, StandardCharsets.UTF_8))
-                }
-                legacyRootDisk.isRegularFile() -> {
-                    migratedSourcePropsFile = legacyRootDisk
-                    val migrated = migrateFromProperties(Files.readString(legacyRootDisk, StandardCharsets.UTF_8))
-                    alignLegacyDiskPropertiesWithWorkspacePoms(migrated, workspaceRoot)
-                }
-                else ->
-                    defaultConfigSupplier?.invoke() ?: createPresetDiscConfig(cleanName, workspaceRoot.fileName?.toString())
-            }
-            val migratedAk = initialConfig.ymsConfig.ymsConsoleAccessKey.trim()
-            val migratedSk = initialConfig.ymsConfig.ymsConsoleAccessSecret.trim()
-            var migratedAndPersisted = false
-            if (migratedSk.isNotEmpty() && secretPersister != null) {
-                if (secretPersister.invoke(migratedAk, migratedSk)) {
-                    migratedAndPersisted = true
-                    migratedSourcePropsFile?.let { scrubPlaintextSecretsInPropertiesFile(it) }
-                }
-            }
-            val preserveExistingAppPropsOnFailure =
-                migratedSk.isNotEmpty() && !migratedAndPersisted && migratedSourcePropsFile == appPropsInDisc
-            if (preserveExistingAppPropsOnFailure) {
-                Files.writeString(yamlPath, toYaml(initialConfig, includeSecrets = false), StandardCharsets.UTF_8)
-            } else {
-                saveDiscConfig(discDir, initialConfig)
-            }
-        }
-        if (secretPersister != null) {
-            migrateAndScrubAllPlaintextSecrets(discDir, secretPersister)
-        }
-        val legacyRootStdXml = workspaceRoot.resolve(LEGACY_DISK_STANDARD_XML_REL)
-        val targetStdXml = discDir.resolve(STANDARD_DEPLOY_XML_REL)
-        if (!targetStdXml.isRegularFile() && legacyRootStdXml.isRegularFile()) {
-            Files.copy(legacyRootStdXml, targetStdXml, StandardCopyOption.REPLACE_EXISTING)
+            val initialConfig = defaultConfigSupplier?.invoke()
+                ?: createPresetDiscConfig(cleanName, workspaceRoot.fileName?.toString())
+            saveDiscConfig(discDir, initialConfig)
         }
         val currentCfg = loadDiscConfig(discDir)
         val appCodes = currentCfg.dependencies.map { it.code }.ifEmpty { listOf(currentCfg.code.ifBlank { cleanName }) }
@@ -969,21 +765,6 @@ object YprProductYamlModel {
         return null
     }
 
-    private fun alignLegacyDiskPropertiesWithWorkspacePoms(
-        migrated: YprProductConfig,
-        workspaceRoot: Path
-    ): YprProductConfig {
-        // YonBuilder V5/V6 project scaffolds often ship a stale `disk/application.properties` template hardcoded
-        // to `majorVersion=V3` & `version=R6_2407`. Cross-check backend POMs so V5/V6 workspaces aren't mislabeled R6.
-        if (!migrated.showVersion.contains("R6_2407")) {
-            return migrated
-        }
-        val pomGeneration = detectWorkspacePlatformGenerationFromPoms(workspaceRoot) ?: return migrated
-        val linePreset = YprProductLinePreset.fromCode(migrated.productLineCode, fallbackFromDiscCode = migrated.code)
-        applyPresetToConfig(migrated, pomGeneration, linePreset)
-        return migrated
-    }
-
     @JvmStatic
     fun createPresetDiscConfig(discName: String, projectNameHint: String? = null): YprProductConfig {
         val line = YprProductLinePreset.fromCode(null, fallbackFromDiscCode = discName)
@@ -1009,14 +790,6 @@ object YprProductYamlModel {
         if (yamlPath.isRegularFile()) {
             return fromYaml(Files.readString(yamlPath, StandardCharsets.UTF_8))
         }
-        val legacyProps = discDir.resolve(LEGACY_PROPERTIES_FILE_NAME)
-        if (legacyProps.isRegularFile()) {
-            return migrateFromProperties(Files.readString(legacyProps, StandardCharsets.UTF_8))
-        }
-        val appProps = discDir.resolve(LEGACY_APP_PROPERTIES_FILE_NAME)
-        if (appProps.isRegularFile()) {
-            return migrateFromProperties(Files.readString(appProps, StandardCharsets.UTF_8))
-        }
         val fallbackName = discDir.fileName?.toString().orEmpty()
         return createPresetDiscConfig(fallbackName)
     }
@@ -1026,344 +799,12 @@ object YprProductYamlModel {
     fun saveDiscConfig(
         discDir: Path,
         config: YprProductConfig,
-        includeSecrets: Boolean = false,
-        secretPersister: ((String, String) -> Boolean)? = null
+        includeSecrets: Boolean = false
     ): Path {
         Files.createDirectories(discDir)
-        if (!includeSecrets && secretPersister != null) {
-            migrateAndScrubAllPlaintextSecrets(discDir, secretPersister)
-        }
         val yamlPath = discDir.resolve(PRODUCT_YAML_FILE_NAME)
-        val unmigratedYamlSecret = if (!includeSecrets && secretPersister != null && yamlPath.isRegularFile()) {
-            runCatching {
-                fromYaml(Files.readString(yamlPath, StandardCharsets.UTF_8)).ymsConfig.ymsConsoleAccessSecret.trim()
-            }.getOrNull().orEmpty()
-        } else {
-            ""
-        }
-        val yamlToRender = if (unmigratedYamlSecret.isNotEmpty()) {
-            val copy = config.deepCopy()
-            copy.ymsConfig.ymsConsoleAccessSecret = unmigratedYamlSecret
-            toYaml(copy, includeSecrets = true)
-        } else {
-            toYaml(config, includeSecrets = includeSecrets)
-        }
-        Files.writeString(yamlPath, yamlToRender, StandardCharsets.UTF_8)
-
-        val localYmsJson = discDir.resolve(LOCAL_YMS_JSON_REL).takeIf { it.isRegularFile() }
-        val appPropsPath = discDir.resolve(LEGACY_APP_PROPERTIES_FILE_NAME)
-        val unmigratedAppPropsCreds = if (!includeSecrets && appPropsPath.isRegularFile()) {
-            extractExistingPropertiesCredentialPair(appPropsPath)
-        } else {
-            null
-        }
-        val renderedProps = buildString {
-            append(toLegacyApplicationProperties(config, localYmsJson, includeSecrets = includeSecrets))
-            if (unmigratedAppPropsCreds != null && (localYmsJson == null || config.ymsConfig.ymsConsoleUrl.isBlank())) {
-                val (preservedAk, preservedSk) = unmigratedAppPropsCreds
-                val effectiveAk = config.ymsConfig.ymsConsoleAccessKey.trim().ifEmpty { preservedAk }
-                if (effectiveAk.isNotEmpty()) {
-                    appendLine("yms.console.accessKey=$effectiveAk")
-                }
-                appendLine("yms.console.accessSecret=$preservedSk")
-            }
-        }.let { rawProps ->
-            if (unmigratedAppPropsCreds != null && localYmsJson != null && config.ymsConfig.ymsConsoleUrl.isNotBlank()) {
-                rawProps.replace(
-                    "\nyms.console.accessSecret=\n",
-                    "\nyms.console.accessSecret=${unmigratedAppPropsCreds.second}\n"
-                )
-            } else {
-                rawProps
-            }
-        }
-        Files.writeString(appPropsPath, renderedProps, StandardCharsets.UTF_8)
+        Files.writeString(yamlPath, toYaml(config, includeSecrets = includeSecrets), StandardCharsets.UTF_8)
         return yamlPath
-    }
-
-    @JvmStatic
-    fun findAnyUnmigratedPlaintextSecret(discDir: Path, accessKeyHint: String = ""): String {
-        if (!discDir.isDirectory()) return ""
-        val hint = accessKeyHint.trim()
-        val yamlPath = discDir.resolve(PRODUCT_YAML_FILE_NAME)
-        if (yamlPath.isRegularFile()) {
-            val yamlCfg = runCatching { fromYaml(Files.readString(yamlPath, StandardCharsets.UTF_8)) }.getOrNull()
-            val yamlSk = yamlCfg?.ymsConfig?.ymsConsoleAccessSecret?.trim().orEmpty()
-            val yamlAk = yamlCfg?.ymsConfig?.ymsConsoleAccessKey?.trim().orEmpty()
-            if (yamlSk.isNotEmpty() && (hint.isEmpty() || yamlAk.isEmpty() || yamlAk == hint)) {
-                return yamlSk
-            }
-        }
-        for (fileName in listOf(LEGACY_PROPERTIES_FILE_NAME, LEGACY_APP_PROPERTIES_FILE_NAME)) {
-            val pair = extractExistingPropertiesCredentialPair(discDir.resolve(fileName)) ?: continue
-            if (hint.isEmpty() || pair.first.isEmpty() || pair.first == hint) {
-                return pair.second
-            }
-        }
-        return ""
-    }
-
-    private fun extractExistingPropertiesCredentialPair(propsPath: Path): Pair<String, String>? {
-        if (!propsPath.isRegularFile()) return null
-        val rawText = runCatching { Files.readString(propsPath, StandardCharsets.UTF_8) }.getOrNull() ?: return null
-        val props = Properties()
-        if (runCatching { props.load(StringReader(rawText)) }.isFailure) return null
-        val sk = SECRET_PROPERTY_KEYS
-            .firstNotNullOfOrNull { key -> props.getProperty(key)?.trim()?.takeIf { it.isNotEmpty() } }
-            ?: return null
-        val ak = ACCESS_KEY_PROPERTY_KEYS
-            .firstNotNullOfOrNull { key -> props.getProperty(key)?.trim()?.takeIf { it.isNotEmpty() } }
-            .orEmpty()
-        return ak to sk
-    }
-
-    private val SECRET_PROPERTY_KEYS = setOf(
-        "ymsConfig.ymsConsoleAccessSecret",
-        "yms.console.accessSecret",
-        "ymsConsoleAccessSecret"
-    )
-    private val ACCESS_KEY_PROPERTY_KEYS = listOf(
-        "ymsConfig.ymsConsoleAccessKey",
-        "yms.console.accessKey",
-        "ymsConsoleAccessKey"
-    )
-
-    /**
-     * Scans `product.yaml` (highest priority), `product.properties`, and `application.properties` (lowest priority)
-     * inside [discDir] (plus optional [legacyRootDiskProps] when provided).
-     *
-     * Priority rules:
-     * 1. When multiple files define secrets for the same `accessKey`, ONLY the highest-priority file's secret wins
-     *    (matching [loadDiscConfig] precedence: `product.yaml > product.properties > application.properties`), preventing
-     *    stale `.properties` secrets from overwriting a newer secret in `product.yaml`.
-     * 2. If `product.yaml` already exists with an empty secret (`''`) while a lower-priority `.properties` file still has
-     *    a residual secret, [authoritativeSecretPersister] receives `isAuthoritativeSource = false` so existing
-     *    `PasswordSafe` secrets are not clobbered by stale residual `.properties` values.
-     * 3. Every `.properties` scrub is re-parsed via [Properties.load] before and after writing (handling escaped keys like
-     *    `yms\.console\.accessSecret` and multi-line logical continuations) so success is only reported when zero secrets remain.
-     */
-    @JvmStatic
-    @JvmOverloads
-    fun migrateAndScrubAllPlaintextSecrets(
-        discDir: Path,
-        secretPersister: ((String, String) -> Boolean)? = null
-    ): List<Pair<String, String>> =
-        migrateAndScrubAllPlaintextSecretsWithSourcePriority(
-            discDir = discDir,
-            legacyRootDiskProps = null,
-            authoritativeSecretPersister = secretPersister?.let { fn -> { ak, sk, _ -> fn(ak, sk) } }
-        )
-
-    @JvmStatic
-    fun migrateAndScrubAllPlaintextSecretsWithSourcePriority(
-        discDir: Path,
-        legacyRootDiskProps: Path? = null,
-        authoritativeSecretPersister: ((accessKey: String, accessSecret: String, isAuthoritative: Boolean) -> Boolean)? = null
-    ): List<Pair<String, String>> {
-        if (!discDir.isDirectory() && (legacyRootDiskProps == null || !legacyRootDiskProps.isRegularFile())) {
-            return emptyList()
-        }
-
-        data class DiscoveredSecretEntry(
-            val sourcePath: Path,
-            val isYaml: Boolean,
-            val yamlConfig: YprProductConfig?,
-            val accessKey: String,
-            val secretsInFile: List<String>,
-            val isHighestExistingConfigSource: Boolean
-        )
-
-        val entries = ArrayList<DiscoveredSecretEntry>()
-        var fallbackAk = ""
-        var highestExistingSeen = false
-
-        val yamlPath = discDir.resolve(PRODUCT_YAML_FILE_NAME)
-        if (yamlPath.isRegularFile()) {
-            val yamlCfg = runCatching { fromYaml(Files.readString(yamlPath, StandardCharsets.UTF_8)) }.getOrNull()
-            if (yamlCfg != null) {
-                highestExistingSeen = true
-                fallbackAk = yamlCfg.ymsConfig.ymsConsoleAccessKey.trim()
-                val yamlSk = yamlCfg.ymsConfig.ymsConsoleAccessSecret.trim()
-                if (yamlSk.isNotEmpty()) {
-                    entries.add(
-                        DiscoveredSecretEntry(
-                            sourcePath = yamlPath,
-                            isYaml = true,
-                            yamlConfig = yamlCfg,
-                            accessKey = fallbackAk,
-                            secretsInFile = listOf(yamlSk),
-                            isHighestExistingConfigSource = true
-                        )
-                    )
-                }
-            }
-        }
-
-        // Order strictly matches loadDiscConfig precedence: product.properties > application.properties > disk/application.properties
-        val propCandidates = buildList<Path> {
-            if (discDir.isDirectory()) {
-                add(discDir.resolve(LEGACY_PROPERTIES_FILE_NAME))
-                add(discDir.resolve(LEGACY_APP_PROPERTIES_FILE_NAME))
-            }
-            if (legacyRootDiskProps != null) {
-                add(legacyRootDiskProps)
-            }
-        }
-
-        for (propsPath in propCandidates) {
-            if (!propsPath.isRegularFile()) continue
-            val rawText = runCatching { Files.readString(propsPath, StandardCharsets.UTF_8) }.getOrNull() ?: continue
-            val props = Properties()
-            if (runCatching { props.load(StringReader(rawText)) }.isFailure) continue
-
-            val isAuthoritative = !highestExistingSeen
-            highestExistingSeen = true
-
-            val propAk = ACCESS_KEY_PROPERTY_KEYS
-                .firstNotNullOfOrNull { key -> props.getProperty(key)?.trim()?.takeIf { it.isNotEmpty() } }
-                .orEmpty()
-                .ifEmpty { fallbackAk }
-            if (fallbackAk.isEmpty() && propAk.isNotEmpty()) {
-                fallbackAk = propAk
-            }
-
-            val foundSecrets = SECRET_PROPERTY_KEYS
-                .mapNotNull { key -> props.getProperty(key)?.trim()?.takeIf { it.isNotEmpty() } }
-                .distinct()
-            if (foundSecrets.isNotEmpty()) {
-                entries.add(
-                    DiscoveredSecretEntry(
-                        sourcePath = propsPath,
-                        isYaml = false,
-                        yamlConfig = null,
-                        accessKey = propAk,
-                        secretsInFile = foundSecrets,
-                        isHighestExistingConfigSource = isAuthoritative
-                    )
-                )
-            }
-        }
-
-        if (entries.isEmpty()) return emptyList()
-
-        // Resolve the single winning secret per accessKey strictly by highest-priority config source
-        val winningByAk = LinkedHashMap<String, Pair<String, Boolean>>()
-        for (entry in entries) {
-            if (entry.accessKey !in winningByAk) {
-                winningByAk[entry.accessKey] = entry.secretsInFile.first() to entry.isHighestExistingConfigSource
-            }
-        }
-
-        val persistedSuccessByAk = HashMap<String, Boolean>()
-        val migratedOut = ArrayList<Pair<String, String>>()
-        for ((ak, pair) in winningByAk) {
-            val (winningSk, isAuth) = pair
-            val ok = authoritativeSecretPersister?.invoke(ak, winningSk, isAuth) ?: true
-            persistedSuccessByAk[ak] = ok
-            if (ok) {
-                migratedOut.add(ak to winningSk)
-            }
-        }
-
-        // Scrub each file ONLY if its accessKey's winning secret was safely persisted!
-        for (entry in entries) {
-            if (persistedSuccessByAk[entry.accessKey] != true) continue
-            if (entry.isYaml && entry.yamlConfig != null) {
-                entry.yamlConfig.ymsConfig.ymsConsoleAccessSecret = ""
-                Files.writeString(entry.sourcePath, toYaml(entry.yamlConfig, includeSecrets = false), StandardCharsets.UTF_8)
-            } else {
-                scrubPlaintextSecretsInPropertiesFile(entry.sourcePath)
-            }
-        }
-
-        return migratedOut
-    }
-
-    @JvmStatic
-    fun extractAndScrubPlaintextSecret(discDir: Path): Pair<String, String>? =
-        migrateAndScrubAllPlaintextSecrets(discDir, null).firstOrNull()
-
-    @JvmStatic
-    fun scrubPlaintextSecretsInPropertiesFile(propsPath: Path): Boolean {
-        if (!propsPath.isRegularFile()) return true
-        val rawText = runCatching { Files.readString(propsPath, StandardCharsets.UTF_8) }.getOrNull() ?: return false
-        val candidateText = scrubSecretLinesFromPropertiesText(rawText)
-        if (!hasAnySecretInPropertiesText(candidateText)) {
-            Files.writeString(propsPath, candidateText, StandardCharsets.UTF_8)
-            val verifyOnDisk = runCatching { Files.readString(propsPath, StandardCharsets.UTF_8) }.getOrNull() ?: return false
-            return !hasAnySecretInPropertiesText(verifyOnDisk)
-        }
-        // Fallback for exotic Java Properties encodings (e.g. \u002e unicode-escaped key names): rewrite normalized Properties
-        val props = Properties()
-        if (runCatching { props.load(StringReader(rawText)) }.isFailure) return false
-        for (secretKey in SECRET_PROPERTY_KEYS) {
-            if (props.containsKey(secretKey)) {
-                props.setProperty(secretKey, "")
-            }
-        }
-        val writer = StringWriter()
-        props.store(writer, null)
-        val fallbackText = writer.toString()
-        if (hasAnySecretInPropertiesText(fallbackText)) return false
-        Files.writeString(propsPath, fallbackText, StandardCharsets.UTF_8)
-        val verifyOnDisk = runCatching { Files.readString(propsPath, StandardCharsets.UTF_8) }.getOrNull() ?: return false
-        return !hasAnySecretInPropertiesText(verifyOnDisk)
-    }
-
-    internal fun hasAnySecretInPropertiesText(rawText: String): Boolean {
-        val props = Properties()
-        if (runCatching { props.load(StringReader(rawText)) }.isFailure) return true
-        return SECRET_PROPERTY_KEYS.any { key -> !props.getProperty(key)?.trim().isNullOrEmpty() }
-    }
-
-    /**
-     * Groups physical lines into logical Java `.properties` lines (respecting trailing unescaped `\` continuations on
-     * BOTH keys and values), parses each logical line with [Properties.load] to decode any escaped key characters
-     * (such as `yms\.console\.accessSecret` or `\u002e`), and replaces any entry in [SECRET_PROPERTY_KEYS] with `<key>=`.
-     */
-    internal fun scrubSecretLinesFromPropertiesText(rawText: String): String {
-        val lineBreak = if (rawText.contains("\r\n")) "\r\n" else "\n"
-        val lines = rawText.split(Regex("\r?\n"))
-        val scrubbed = ArrayList<String>(lines.size)
-        var idx = 0
-        while (idx < lines.size) {
-            val firstLine = lines[idx]
-            val trimmedFirst = firstLine.trimStart()
-            if (trimmedFirst.isEmpty() || trimmedFirst.startsWith("#") || trimmedFirst.startsWith("!")) {
-                scrubbed.add(firstLine)
-                idx++
-                continue
-            }
-            var endIdx = idx
-            while (endIdx < lines.size - 1 && isUnescapedTrailingBackslash(lines[endIdx])) {
-                endIdx++
-            }
-            val logicalBlock = lines.subList(idx, endIdx + 1).joinToString("\n")
-            val singleProps = Properties()
-            val matchedSecretKey = if (runCatching { singleProps.load(StringReader(logicalBlock)) }.isSuccess) {
-                singleProps.stringPropertyNames().firstOrNull { it in SECRET_PROPERTY_KEYS }
-            } else {
-                null
-            }
-            if (matchedSecretKey != null) {
-                val indent = firstLine.substring(0, firstLine.length - trimmedFirst.length)
-                scrubbed.add("$indent$matchedSecretKey=")
-            } else {
-                for (k in idx..endIdx) {
-                    scrubbed.add(lines[k])
-                }
-            }
-            idx = endIdx + 1
-        }
-        return scrubbed.joinToString(lineBreak)
-    }
-
-    private fun isUnescapedTrailingBackslash(line: String): Boolean {
-        var count = 0
-        for (i in line.length - 1 downTo 0) {
-            if (line[i] == '\\') count++ else break
-        }
-        return count % 2 == 1
     }
 
     @JvmStatic

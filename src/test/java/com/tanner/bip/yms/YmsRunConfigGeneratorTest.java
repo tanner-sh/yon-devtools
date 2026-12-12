@@ -45,7 +45,7 @@ public class YmsRunConfigGeneratorTest {
         Assert.assertEquals(ShortenCommandLine.ARGS_FILE, YmsRunConfigGenerator.resolveShortenCommandLine(17));
         Assert.assertEquals(ShortenCommandLine.CLASSPATH_FILE, YmsRunConfigGenerator.resolveShortenCommandLine(8));
         Assert.assertTrue(vm.contains("-Dserver.port=62871"));
-        Assert.assertTrue(vm.contains("-Duse_local_conf=true"));
+        Assert.assertFalse(vm.contains("-Duse_local_conf=true"));
         Assert.assertTrue(vm.contains("-Drdbga=bW9kQSwvbW9kQUAxOTIuMTY4LjEuMjA6NjI4NzE="));
         Assert.assertTrue(vm.contains("--add-opens java.base/java.lang=ALL-UNNAMED"));
 
@@ -59,13 +59,6 @@ public class YmsRunConfigGeneratorTest {
         );
         Assert.assertEquals("modA,modB", env.get("YMS_ENABLE_MODULE"));
         Assert.assertEquals("modA,modB", env.get("yms_enable_module"));
-    }
-
-    @Test
-    public void detectsLegacyLocalConfThresholdCorrectly() {
-        Assert.assertTrue(YmsRunConfigGenerator.requiresLegacyLocalConfFlag("8.2.99-RELEASE"));
-        Assert.assertFalse(YmsRunConfigGenerator.requiresLegacyLocalConfFlag("8.2.100-RELEASE"));
-        Assert.assertFalse(YmsRunConfigGenerator.requiresLegacyLocalConfFlag("25.7.0-RELEASE"));
     }
 
     @Test

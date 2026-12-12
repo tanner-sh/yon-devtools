@@ -67,7 +67,6 @@ object YmsConfigSyncService {
         forceRefreshCacerts: Boolean = false
     ): SyncSummary {
         val settings = BipProjectSettings.getInstance(project)
-        settings.hydrateFromVsCodeIfMissing(project)
         val state = settings.state
         val ymsCloudOrigin = settings.effectiveYmsCloudOrigin(project)
         if (ymsCloudOrigin.isBlank()) {
@@ -176,10 +175,8 @@ object YmsConfigSyncService {
                 writeTextAtomically(stagingConfigDir.resolve(CONSOLE_CONFIG_SCOPE_FILE), currentScope)
             }
 
-            // 3. Merge project-local overrides (.vscode/yms-local-config -> legacy .idea/yms-local-config -> .yon-devtools/yms/local-config)
+            // 3. Merge project-local overrides (.yon-devtools/yms/local-config)
             YonDevToolsPaths.projectRoot(project)?.let { root ->
-                mergeLocalOverrideDirectory(YonDevToolsPaths.vsCodeYmsLocalConfigDir(root), stagingConfigDir)
-                mergeLocalOverrideDirectory(YonDevToolsPaths.legacyIdeaYmsLocalConfigDir(root), stagingConfigDir)
                 mergeLocalOverrideDirectory(YonDevToolsPaths.projectYmsLocalConfigDir(root), stagingConfigDir)
             }
 
@@ -793,18 +790,6 @@ object YmsConfigSyncService {
         val root = YonDevToolsPaths.projectRoot(project) ?: throw IllegalStateException("未找到项目根目录")
         val targetDir = YonDevToolsPaths.ensureProjectYmsLocalConfigDir(root)
         val target = targetDir.resolve("yms_middleware.json")
-        val legacyIdeaTarget = YonDevToolsPaths.legacyIdeaYmsLocalConfigDir(root).resolve("yms_middleware.json")
-        if (!target.isRegularFile() && legacyIdeaTarget.isRegularFile()) {
-            Files.copy(legacyIdeaTarget, target)
-            runCatching {
-                Files.deleteIfExists(legacyIdeaTarget)
-                val legacyDir = legacyIdeaTarget.parent
-                if (legacyDir != null && legacyDir.isDirectory()) {
-                    val empty = Files.list(legacyDir).use { !it.findAny().isPresent }
-                    if (empty) Files.deleteIfExists(legacyDir)
-                }
-            }
-        }
         if (!target.isRegularFile()) {
             val detectedApp = runCatching {
                 YmsWorkspaceScanner.scan(root).microservices.firstOrNull()?.moduleName

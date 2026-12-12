@@ -18,7 +18,6 @@ public class YamlResourceSafetyTest {
     public void existingExportResourcesRemainStringMaps() {
         for (String resource : List.of(
                 "/config/heavyNodeCode.yaml",
-                "/config/lightNodeCode.yaml",
                 "/config/lightNodeCode_ncc2005.yaml",
                 "/config/mdName.yaml",
                 "/config/mdModule.yaml")) {

@@ -96,22 +96,10 @@ public class YprProductYamlModelTest {
     }
 
     @Test
-    public void initializesStandardXmlAndMigratesLegacyProperties() throws Exception {
+    public void initializesDiscLayoutAndStandardXml() throws Exception {
         Path ws = tempFolder.newFolder("demo_bipv5").toPath();
-        Path legacyDisc = Files.createDirectories(ws.resolve("disks/legacy-disc"));
-        Files.writeString(
-                legacyDisc.resolve("product.properties"),
-                """
-                product.code=c-legacy-bip-disc
-                product.name=旧版迁移盘
-                showVersion=c.5.0.2507
-                ymsConsoleUrl=https://yms.example.com
-                modules=mod-be-a, mod-fe-b
-                """,
-                StandardCharsets.UTF_8
-        );
 
-        Path discDir = YprProductYamlModel.ensureDiscLayout(ws, "legacy-disc", null);
+        Path discDir = YprProductYamlModel.ensureDiscLayout(ws, "c-demo-disc", null);
         assertTrue(Files.isDirectory(discDir.resolve("package")));
         assertTrue(Files.isDirectory(discDir.resolve("scripts")));
         assertTrue(Files.isDirectory(discDir.resolve("products")));
@@ -120,12 +108,13 @@ public class YprProductYamlModelTest {
 
         Path standardXml = discDir.resolve("setup/deploy/standard.xml");
         assertTrue(Files.isRegularFile(standardXml));
-        String xmlBefore = Files.readString(standardXml, StandardCharsets.UTF_8);
-        assertTrue(xmlBefore.contains("<module name=\"mod-be-a\""));
+        String xmlInitial = Files.readString(standardXml, StandardCharsets.UTF_8);
+        assertTrue(xmlInitial.contains("<module name=\"c-demo-disc\""));
 
         // Incremental append preserves existing modules and adds new module
         YprProductYamlModel.ensureStandardDeploymentXml(discDir, List.of("mod-be-a", "mod-be-new"));
         String xmlAfter = Files.readString(standardXml, StandardCharsets.UTF_8);
+        assertTrue(xmlAfter.contains("c-demo-disc"));
         assertTrue(xmlAfter.contains("mod-be-a"));
         assertTrue(xmlAfter.contains("mod-be-new"));
 
@@ -134,73 +123,6 @@ public class YprProductYamlModelTest {
                 YprProductYamlModel.createPresetDiscConfig("c-demo", ws.getFileName().toString());
         assertEquals("c.5.0.2507", guessed.getShowVersion());
         assertFalse(guessed.getNeedMultilang());
-    }
-
-    @Test
-    public void migratesLegacyDiskApplicationPropertiesAndRendersV1CompatibleProperties() throws Exception {
-        Path ws = tempFolder.newFolder("legacy_disk_ws").toPath();
-        Files.createDirectories(ws.resolve("disk/setup/deploy"));
-        Files.writeString(
-                ws.resolve("disk/application.properties"),
-                """
-                yms.console.url=http://192.0.2.10/confcenter/
-                yms.console.env=dev
-                yms.console.accessKey=ak-demo
-                yms.console.accessSecret=sk-demo
-                productLine=c
-                productLineName=客开产品
-                domain=udm-domain
-                domainName=客开领域
-                subDomain=udm
-                subDomainName=客开产品
-                productName=i-fi-demo
-                productCode=i-fi-demo
-                address=/
-                majorVersion=V3
-                version=R6_2407
-                innerCode=0403062407
-                description=测试盘
-                """,
-                StandardCharsets.UTF_8
-        );
-        Files.writeString(
-                ws.resolve("disk/setup/deploy/standard.xml"),
-                """
-                <?xml version="1.0" encoding="UTF-8"?>
-                <deployments>
-                  <deployment name="i-fi-demo" description="i-fi-demo">
-                    <baseImage>java:jdk21-alpine</baseImage>
-                    <cmd>/app/bin/server run</cmd>
-                    <modules><module name="i-fi-demo" description="i-fi-demo"/></modules>
-                  </deployment>
-                </deployments>
-                """,
-                StandardCharsets.UTF_8
-        );
-
-        Path discDir = YprProductYamlModel.ensureDiscLayout(ws, "i-fi-demo", null);
-        YprProductYamlModel.YprProductConfig cfg = YprProductYamlModel.loadDiscConfig(discDir);
-        assertEquals("i-fi-demo", cfg.getCode());
-        assertEquals("c.V3.R6_2407", cfg.getShowVersion());
-        assertEquals("c", cfg.getProductLineCode());
-        assertEquals("客开产品", cfg.getProductLine());
-        assertEquals("udm-domain", cfg.getDomainCloud());
-        assertEquals("udm", cfg.getDomain());
-        assertNull(YprProductYamlModel.validateVersionAndProductLine(cfg.getShowVersion(), cfg.getProductLineCode()));
-
-        // Verify disk/setup/deploy/standard.xml was copied with jdk21-alpine preserved
-        String stdXml = Files.readString(discDir.resolve("setup/deploy/standard.xml"), StandardCharsets.UTF_8);
-        assertTrue(stdXml.contains("java:jdk21-alpine"));
-
-        // Verify dual application.properties generation with yms.config.path when setup/yms.json exists
-        Path ymsJson = discDir.resolve("setup/yms.json");
-        Files.writeString(ymsJson, "{}", StandardCharsets.UTF_8);
-        YprProductYamlModel.saveDiscConfig(discDir, cfg);
-        String renderedProps = Files.readString(discDir.resolve("application.properties"), StandardCharsets.UTF_8);
-        assertTrue(renderedProps.contains("yms.config.path="));
-        assertTrue(renderedProps.contains("majorVersion=V3"));
-        assertTrue(renderedProps.contains("version=R6_2407"));
-        assertTrue(renderedProps.contains("innerCode=0403062407"));
     }
 
     @Test
@@ -294,7 +216,7 @@ public class YprProductYamlModelTest {
         assertFalse("Unchecked workspace module must be persisted with installFlag=false", feDep.getInstallFlag());
         assertTrue("External non-workspace dependency must retain its installFlag", extDep.getInstallFlag());
 
-        // 2. V5 project with stale scaffold `disk/application.properties` (V3 / R6_2407) auto-aligns to V5 (c.5.0.2507)
+        // 2. V5 project detects V5_2507 from workspace POM and initializes product.yaml with c.5.0.2507
         Path v5Ws = tempFolder.newFolder("qsjk_bipv5_scaffold").toPath();
         Files.createDirectories(v5Ws.resolve("i-fi-fi-qsjk-be"));
         Files.writeString(
@@ -313,20 +235,6 @@ public class YprProductYamlModelTest {
                 """,
                 StandardCharsets.UTF_8
         );
-        Files.createDirectories(v5Ws.resolve("disk"));
-        Files.writeString(
-                v5Ws.resolve("disk/application.properties"),
-                """
-                productLine=c
-                productLineName=客开产品
-                productCode=i-fi-fi-qsjk
-                productName=i-fi-fi-qsjk
-                majorVersion=V3
-                version=R6_2407
-                innerCode=0403062407
-                """,
-                StandardCharsets.UTF_8
-        );
 
         assertEquals(
                 YprProductYamlModel.YprPlatformGeneration.V5_2507,
@@ -337,10 +245,10 @@ public class YprProductYamlModelTest {
         assertFalse(preview.getNeedMultilang());
 
         Path materialized = YprProductYamlModel.ensureDiscLayout(v5Ws, "qsjk_bipv5", null);
-        String renderedProps = Files.readString(materialized.resolve("application.properties"), StandardCharsets.UTF_8);
-        assertTrue(renderedProps.contains("majorVersion=5"));
-        assertTrue(renderedProps.contains("version=0.2507"));
-        assertTrue(renderedProps.contains("innerCode=10405002507"));
+        assertTrue(Files.isRegularFile(materialized.resolve("product.yaml")));
+        assertFalse("Pure v2 disc layout should not write legacy application.properties",
+                Files.exists(materialized.resolve("application.properties")));
+        assertEquals("c.5.0.2507", YprProductYamlModel.loadDiscConfig(materialized).getShowVersion());
     }
 
     @Test
@@ -382,116 +290,12 @@ public class YprProductYamlModelTest {
         YprProductYamlModel.saveDiscConfig(discDir, parsed);
 
         String savedYaml = Files.readString(discDir.resolve("product.yaml"), StandardCharsets.UTF_8);
-        String savedProps = Files.readString(discDir.resolve("application.properties"), StandardCharsets.UTF_8);
         assertFalse("product.yaml on disk must not contain plaintext AccessSecret", savedYaml.contains("top-secret-sk-value"));
-        assertFalse("application.properties on disk must not contain plaintext AccessSecret", savedProps.contains("top-secret-sk-value"));
+        assertFalse("Pure v2 saveDiscConfig must not emit legacy application.properties", Files.exists(discDir.resolve("application.properties")));
         assertTrue(savedYaml.contains("customRootFlag: keep-me"));
         assertTrue(savedYaml.contains("owner: team-fi"));
         assertTrue(savedYaml.contains("customYmsTimeout: 90"));
         assertTrue(savedYaml.contains("customDepTag: core-service"));
-
-        // Legacy plaintext secret scrubbing extracts (ak, sk) and rewrites file without secret
-        Files.writeString(discDir.resolve("product.yaml"), yamlWithExtensionsAndSecret, StandardCharsets.UTF_8);
-        kotlin.Pair<String, String> scrubbed = YprProductYamlModel.extractAndScrubPlaintextSecret(discDir);
-        assertNotNull(scrubbed);
-        assertEquals("ak-live", scrubbed.getFirst());
-        assertEquals("top-secret-sk-value", scrubbed.getSecond());
-        assertFalse(Files.readString(discDir.resolve("product.yaml"), StandardCharsets.UTF_8).contains("top-secret-sk-value"));
-        assertNull("Second scrub returns null once secret is cleared", YprProductYamlModel.extractAndScrubPlaintextSecret(discDir));
-
-        // Co-existing application.properties and product.properties with residual plaintext secrets are ALSO scrubbed
-        // (even when product.yaml already has an empty secret!), and ONLY after secretPersister succeeds!
-        Files.writeString(
-                discDir.resolve("application.properties"),
-                "# comment preserved\nyms.console.accessKey=ak-app-props\nyms.console.accessSecret=sk-in-app-props\nproductCode=c-ext-demo\n",
-                StandardCharsets.UTF_8
-        );
-        Files.writeString(
-                discDir.resolve("product.properties"),
-                "ymsConsoleAccessKey=ak-legacy-props\nymsConsoleAccessSecret=sk-in-legacy-props\n",
-                StandardCharsets.UTF_8
-        );
-
-        // If PasswordSafe persister fails (`false`), files MUST keep their secret rather than losing credentials
-        List<kotlin.Pair<String, String>> failedAttempt = YprProductYamlModel.migrateAndScrubAllPlaintextSecrets(
-                discDir,
-                (ak, sk) -> false
-        );
-        assertTrue(failedAttempt.isEmpty());
-        assertTrue(Files.readString(discDir.resolve("application.properties"), StandardCharsets.UTF_8).contains("sk-in-app-props"));
-        assertTrue(Files.readString(discDir.resolve("product.properties"), StandardCharsets.UTF_8).contains("sk-in-legacy-props"));
-
-        // When persister succeeds (`true`), both co-existing .properties files are scrubbed cleanly
-        List<kotlin.Pair<String, String>> migratedPairs = YprProductYamlModel.migrateAndScrubAllPlaintextSecrets(
-                discDir,
-                (ak, sk) -> true
-        );
-        assertEquals(2, migratedPairs.size());
-        assertTrue(migratedPairs.contains(new kotlin.Pair<>("ak-app-props", "sk-in-app-props")));
-        assertTrue(migratedPairs.contains(new kotlin.Pair<>("ak-legacy-props", "sk-in-legacy-props")));
-        String scrubbedAppProps = Files.readString(discDir.resolve("application.properties"), StandardCharsets.UTF_8);
-        String scrubbedLegacyProps = Files.readString(discDir.resolve("product.properties"), StandardCharsets.UTF_8);
-        assertFalse(scrubbedAppProps.contains("sk-in-app-props"));
-        assertTrue(scrubbedAppProps.contains("# comment preserved"));
-        assertTrue(scrubbedAppProps.contains("productCode=c-ext-demo"));
-        assertFalse(scrubbedLegacyProps.contains("sk-in-legacy-props"));
-
-        // Priority conflict: when product.yaml and legacy .properties both have secrets for the SAME AK,
-        // product.yaml's current secret MUST win (never overwritten by stale .properties!), and escaped/multiline keys are scrubbed!
-        Path conflictDisc = tempFolder.newFolder("disc-priority-conflict").toPath();
-        Files.writeString(
-                conflictDisc.resolve("product.yaml"),
-                """
-                code: c-prio
-                name: 优先级测试
-                showVersion: c.6.0.2605
-                ymsConfig:
-                  ymsConsoleUrl: https://yms.example.com
-                  ymsConsoleAccessKey: ak-shared
-                  ymsConsoleAccessSecret: sk-newest-from-yaml
-                """,
-                StandardCharsets.UTF_8
-        );
-        Files.writeString(
-                conflictDisc.resolve("application.properties"),
-                "yms\\.console\\.accessKey = ak-shared\nyms\\.console\\.accessSecret = sk-stale-escaped-key\n",
-                StandardCharsets.UTF_8
-        );
-        Files.writeString(
-                conflictDisc.resolve("product.properties"),
-                "ymsConsoleAccessKey=ak-shared\nymsConfig.\\\n  ymsConsoleAccessSecret=sk-stale-multiline-key\n",
-                StandardCharsets.UTF_8
-        );
-
-        java.util.Map<String, String> persistedMap = new java.util.LinkedHashMap<>();
-        YprProductYamlModel.migrateAndScrubAllPlaintextSecrets(conflictDisc, (ak, sk) -> {
-            persistedMap.put(ak, sk);
-            return true;
-        });
-        assertEquals("product.yaml secret must not be overwritten by stale .properties!", "sk-newest-from-yaml", persistedMap.get("ak-shared"));
-        java.util.Properties checkAppProps = new java.util.Properties();
-        checkAppProps.load(Files.newBufferedReader(conflictDisc.resolve("application.properties"), StandardCharsets.UTF_8));
-        assertEquals("", checkAppProps.getProperty("yms.console.accessSecret", ""));
-        java.util.Properties checkProdProps = new java.util.Properties();
-        checkProdProps.load(Files.newBufferedReader(conflictDisc.resolve("product.properties"), StandardCharsets.UTF_8));
-        assertEquals("", checkProdProps.getProperty("ymsConfig.ymsConsoleAccessSecret", ""));
-
-        // First-time disc creation from legacy root disk/application.properties migrates secret and scrubs root file
-        Path rootMigrateWs = tempFolder.newFolder("ws-first-root-migrate").toPath();
-        Files.createDirectories(rootMigrateWs.resolve("disk"));
-        Files.writeString(
-                rootMigrateWs.resolve("disk/application.properties"),
-                "productCode=c-root-mig\nshowVersion=c.5.0.2507\nyms.console.accessKey=ak-root-only\nyms.console.accessSecret=sk-root-only\n",
-                StandardCharsets.UTF_8
-        );
-        java.util.Map<String, String> rootPersisted = new java.util.LinkedHashMap<>();
-        Path newDiscFromRoot = YprProductYamlModel.ensureDiscLayout(rootMigrateWs, "c-root-mig", null, (ak, sk) -> {
-            rootPersisted.put(ak, sk);
-            return true;
-        });
-        assertEquals("sk-root-only", rootPersisted.get("ak-root-only"));
-        assertFalse(Files.readString(newDiscFromRoot.resolve("product.yaml"), StandardCharsets.UTF_8).contains("sk-root-only"));
-        assertFalse(Files.readString(rootMigrateWs.resolve("disk/application.properties"), StandardCharsets.UTF_8).contains("sk-root-only"));
 
         // Disc name traversal ("..", ".", "../escape") MUST be rejected and never write product.yaml outside disks/
         assertEquals("", YprProductYamlModel.sanitizeDiscName(".."));
@@ -512,47 +316,6 @@ public class YprProductYamlModelTest {
         );
         assertFalse("product.yaml must never be created in workspace root via '..' disc name",
                 Files.exists(traversalWs.resolve("product.yaml")));
-
-        // When legacy secret exists ONLY in disks/<disc>/application.properties (no product.yaml yet)
-        // and PasswordSafe persistence fails (`false`), ensureDiscLayout MUST NOT overwrite application.properties and lose the secret!
-        Path failedMigWs = tempFolder.newFolder("ws-failed-app-props-mig").toPath();
-        Path preExistingDisc = Files.createDirectories(failedMigWs.resolve("disks/c-only-app-props"));
-        Files.writeString(
-                preExistingDisc.resolve("application.properties"),
-                "productCode=c-only-app-props\nshowVersion=c.5.0.2507\nyms.console.accessKey=ak-precious\nyms.console.accessSecret=sk-precious-only-copy\n",
-                StandardCharsets.UTF_8
-        );
-        YprProductYamlModel.ensureDiscLayout(failedMigWs, "c-only-app-props", null, (ak, sk) -> false);
-        assertTrue(Files.isRegularFile(preExistingDisc.resolve("product.yaml")));
-        assertFalse("product.yaml still omits plaintext secret",
-                Files.readString(preExistingDisc.resolve("product.yaml"), StandardCharsets.UTF_8).contains("sk-precious-only-copy"));
-        assertTrue(
-                "Original application.properties MUST retain its secret when PasswordSafe store fails!",
-                Files.readString(preExistingDisc.resolve("application.properties"), StandardCharsets.UTF_8).contains("sk-precious-only-copy")
-        );
-
-        // Subsequent "Save Config" / "Open YAML" while PasswordSafe STILL fails MUST ALSO preserve the unmigrated secret!
-        YprProductYamlModel.YprProductConfig editedCfg = YprProductYamlModel.loadDiscConfig(preExistingDisc);
-        editedCfg.setDescription("updated-after-failed-migration");
-        YprProductYamlModel.saveDiscConfig(preExistingDisc, editedCfg, false, (ak, sk) -> false);
-        assertTrue(
-                "Saving config after failed migration must NOT wipe unmigrated secret in application.properties!",
-                Files.readString(preExistingDisc.resolve("application.properties"), StandardCharsets.UTF_8).contains("sk-precious-only-copy")
-        );
-        assertEquals("sk-precious-only-copy",
-                YprProductYamlModel.findAnyUnmigratedPlaintextSecret(preExistingDisc, "ak-precious"));
-
-        // Once PasswordSafe succeeds, saving config migrates the secret and scrubs application.properties cleanly
-        java.util.Map<String, String> recoveredStore = new java.util.LinkedHashMap<>();
-        YprProductYamlModel.saveDiscConfig(preExistingDisc, editedCfg, false, (ak, sk) -> {
-            recoveredStore.put(ak, sk);
-            return true;
-        });
-        assertEquals("sk-precious-only-copy", recoveredStore.get("ak-precious"));
-        assertFalse(
-                "Once PasswordSafe succeeds, application.properties is scrubbed cleanly",
-                Files.readString(preExistingDisc.resolve("application.properties"), StandardCharsets.UTF_8).contains("sk-precious-only-copy")
-        );
 
         // Symlink inside disks/ pointing outside disks/ MUST be excluded from listDiscNames and rejected by resolveSafeDiscDirectory
         Path symlinkWs = tempFolder.newFolder("ws-symlink-disc").toPath();

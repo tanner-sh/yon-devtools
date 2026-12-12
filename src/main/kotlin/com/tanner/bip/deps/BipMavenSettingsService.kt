@@ -78,11 +78,9 @@ object BipMavenSettingsService {
         val root = Paths.get(basePath)
         val managedSettings = YonDevToolsPaths.projectMavenSettingsPath(root)
         val rootSettings = root.resolve(SETTINGS_FILE_NAME)
-        val legacyYoncodeSettings = YonDevToolsPaths.legacyYoncodeSettingsPath(root)
         return when {
             managedSettings.isRegularFile() -> managedSettings
             rootSettings.isRegularFile() -> rootSettings
-            legacyYoncodeSettings.isRegularFile() -> legacyYoncodeSettings
             else -> managedSettings
         }
     }
@@ -131,12 +129,10 @@ object BipMavenSettingsService {
         val root = Paths.get(basePath)
         val rootSettings = root.resolve(SETTINGS_FILE_NAME)
         val managedSettings = YonDevToolsPaths.projectMavenSettingsPath(root)
-        val legacyYoncodeSettings = YonDevToolsPaths.legacyYoncodeSettingsPath(root)
 
         val normRoot = root.toAbsolutePath().normalize()
         val normRootSettings = rootSettings.toAbsolutePath().normalize()
         val normManagedSettings = managedSettings.toAbsolutePath().normalize()
-        val normLegacyYoncode = legacyYoncodeSettings.toAbsolutePath().normalize()
 
         val chosenPath = if (!overwriteExisting) {
             val currentlyBound = BipIdeaMavenBridge.getProjectUserSettingsFile(project)
@@ -146,12 +142,6 @@ object BipMavenSettingsService {
                 currentlyBound != null && currentlyBound.startsWith(normRoot) -> {
                     when (currentlyBound) {
                         normManagedSettings -> ensureManagedSettingsXml(project, overwrite = false)
-                        normLegacyYoncode -> {
-                            val migrated = migrateLegacySettingsXml(root, normLegacyYoncode, normManagedSettings)
-                            val creds = BipCredentialStore.getMavenRepoCredentials(project)
-                            syncCredentialsInManagedSettingsXml(migrated, creds?.first, creds?.second)
-                            migrated
-                        }
                         normRootSettings -> prepareUsableRootSettingsXml(normRootSettings, normManagedSettings).effectiveSettingsPath
                         else -> {
                             // User-maintained project settings (e.g. config/team-settings.xml) MUST NEVER be modified in-place;
@@ -163,12 +153,6 @@ object BipMavenSettingsService {
                 normManagedSettings.isRegularFile() -> ensureManagedSettingsXml(project, overwrite = false)
                 normRootSettings.isRegularFile() ->
                     prepareUsableRootSettingsXml(normRootSettings, normManagedSettings).effectiveSettingsPath
-                normLegacyYoncode.isRegularFile() -> {
-                    val migrated = migrateLegacySettingsXml(root, normLegacyYoncode, normManagedSettings)
-                    val creds = BipCredentialStore.getMavenRepoCredentials(project)
-                    syncCredentialsInManagedSettingsXml(migrated, creds?.first, creds?.second)
-                    migrated
-                }
                 else -> ensureManagedSettingsXml(project, overwrite = false)
             }
         } else {
@@ -177,20 +161,6 @@ object BipMavenSettingsService {
 
         BipIdeaMavenBridge.bindProjectSettingsAndSync(project, chosenPath, downloadSources = true)
         return chosenPath
-    }
-
-    private fun migrateLegacySettingsXml(
-        workspaceRoot: Path,
-        legacySettings: Path,
-        managedSettings: Path
-    ): Path {
-        YonDevToolsPaths.ensureProjectMavenSettingsParent(workspaceRoot)
-        if (!managedSettings.isRegularFile() && legacySettings.isRegularFile()) {
-            val raw = Files.readString(legacySettings, StandardCharsets.UTF_8)
-            writeSettingsAtomically(managedSettings, raw)
-        }
-        upgradeExistingSettingsInPlace(managedSettings)
-        return managedSettings
     }
 
     @JvmStatic
@@ -205,18 +175,13 @@ object BipMavenSettingsService {
         val basePath = project.basePath
         if (!basePath.isNullOrBlank()) {
             val root = Paths.get(basePath)
-            val candidates = listOf(
-                root.resolve(SETTINGS_FILE_NAME),
-                YonDevToolsPaths.legacyYoncodeSettingsPath(root)
-            )
-            for (candidate in candidates) {
-                if (candidate.isRegularFile()) {
-                    val extracted = extractRepoDomainFromSettingsXml(
-                        runCatching { Files.readString(candidate, StandardCharsets.UTF_8) }.getOrNull()
-                    )
-                    if (!extracted.isNullOrBlank()) {
-                        return normalizeRepoDomain(extracted)
-                    }
+            val rootSettings = root.resolve(SETTINGS_FILE_NAME)
+            if (rootSettings.isRegularFile()) {
+                val extracted = extractRepoDomainFromSettingsXml(
+                    runCatching { Files.readString(rootSettings, StandardCharsets.UTF_8) }.getOrNull()
+                )
+                if (!extracted.isNullOrBlank()) {
+                    return normalizeRepoDomain(extracted)
                 }
             }
         }
@@ -485,13 +450,6 @@ object BipMavenSettingsService {
         val root = Paths.get(basePath)
         val targetPath = YonDevToolsPaths.ensureProjectMavenSettingsParent(root)
         if (overwrite || !targetPath.exists()) {
-            val legacyPath = YonDevToolsPaths.legacyYoncodeSettingsPath(root)
-            if (!overwrite && legacyPath.isRegularFile()) {
-                val migrated = migrateLegacySettingsXml(root, legacyPath, targetPath)
-                val creds = BipCredentialStore.getMavenRepoCredentials(project)
-                syncCredentialsInManagedSettingsXml(migrated, creds?.first, creds?.second)
-                return migrated
-            }
             val effectiveDomain = resolveRecommendedMavenRepoDomain(project)
             val creds = BipCredentialStore.getMavenRepoCredentials(project)
             val xml = renderSettingsXml(

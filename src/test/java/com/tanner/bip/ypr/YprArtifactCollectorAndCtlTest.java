@@ -162,42 +162,6 @@ public class YprArtifactCollectorAndCtlTest {
         assertTrue(appPatchArgs.contains("--ypr-path"));
         assertTrue(appPatchArgs.contains(yprRepo.toString()));
         assertTrue(appPatchArgs.contains("--product-code"));
-
-        // Verify legacy v1 (com.yonyou.iuap:iuap-ypr-ctl:1.0-SNAPSHOT) Spring Shell CLI args & mvn shim
-        Path v1JarPath = YprCtlMavenResolver.computeLocalRepoJarPath(m2, "1.0-SNAPSHOT", YprCtlMavenResolver.ARTIFACT_ID_V1);
-        assertEquals(
-                Paths.get("/Users/demo/.m2/repository/com/yonyou/iuap/iuap-ypr-ctl/1.0-SNAPSHOT/iuap-ypr-ctl-1.0-SNAPSHOT.jar"),
-                v1JarPath
-        );
-        List<String> v1ProductArgs = YprCtlMavenResolver.buildCliArguments(new YprCtlMavenResolver.YprCtlRequest(
-                YprCtlMavenResolver.YprBuildMode.PRODUCT_DISC,
-                discDir,
-                settingsXml,
-                List.of(),
-                "",
-                "",
-                null,
-                "",
-                "",
-                "EMERGENCY",
-                "c.5.0.2507"
-        ), true);
-        assertEquals(List.of("product"), v1ProductArgs);
-
-        List<String> v1PatchArgs = YprCtlMavenResolver.buildCliArguments(new YprCtlMavenResolver.YprCtlRequest(
-                YprCtlMavenResolver.YprBuildMode.QP_PATCH,
-                discDir,
-                settingsXml,
-                List.of("mod-be"),
-                "c-demo_c.5.0.2507_20261210180000.tar.gz",
-                "",
-                null,
-                "",
-                "",
-                "EMERGENCY",
-                "c.5.0.2507"
-        ), true);
-        assertEquals(List.of("patch", "--baseline-product-serialNum", "20261210180000"), v1PatchArgs);
     }
 
     @Test
@@ -378,8 +342,7 @@ public class YprArtifactCollectorAndCtlTest {
                 BusinessException.class,
                 () -> YprArtifactCollector.stageSqlScriptModules(
                         List.of(new BipSqlModuleScanner.SqlScriptModule("../../victim-file-dir", "bad", maliciousSqlDir)),
-                        sourceDisc,
-                        false
+                        sourceDisc
                 )
         );
         assertTrue("Directory outside package/ must remain untouched", Files.isRegularFile(victimMarker));
@@ -433,7 +396,6 @@ public class YprArtifactCollectorAndCtlTest {
                             maliciousSqlDir,
                             stagingDisc,
                             ws,
-                            false,
                             Set.of("mod-be")
                     )
             );
@@ -450,7 +412,6 @@ public class YprArtifactCollectorAndCtlTest {
                     unselectedSqlDir,
                     stagingDisc,
                     ws,
-                    false,
                     Set.of()
             );
             assertEquals(0, skippedUnselectedSql);
@@ -536,7 +497,7 @@ public class YprArtifactCollectorAndCtlTest {
         assertTrue(Files.isRegularFile(stagingDisc.resolve("setup/yms.json")));
 
         // Backend DB script staging without workspace DBDescribe.xml MUST NOT delete existing staged db scripts
-        YprArtifactCollector.stageBackendModulePackageDbScripts(ms, stagingDisc, true);
+        YprArtifactCollector.stageBackendModulePackageDbScripts(ms, stagingDisc);
         assertTrue("Existing package/<mod>/db/DBDescribe.xml must not be wiped when workspace has no DBDescribe.xml",
                 Files.isRegularFile(stagingDisc.resolve("package/i-fi-demo/db/DBDescribe.xml")));
 
@@ -682,12 +643,12 @@ public class YprArtifactCollectorAndCtlTest {
         Path patchStaging = YprArtifactCollector.createIsolatedStagingDisc(
                 ws, sourceDisc, v6Cfg, "sk", "26080101", List.of("i-fi-demo")
         );
-        Path expectedCtlV1App = patchStaging.resolve(
-                "output/Product/c-prod_c.6.0.2605_26080101/Application/i-fi-demo/e35b7bf8/26080101/i-fi-demo_1.0.0_26080101/resources/marker.txt"
+        Path expectedBaselineApp = patchStaging.resolve(
+                "output/Product/c-prod_c.6.0.2605_26080101/Application/i-fi-demo/1.0.0/26080101/i-fi-demo_1.0.0_26080101/resources/marker.txt"
         );
-        assertTrue("QP_PATCH staging must expose baseline at Application/<mod>/e35b7bf8/**/resources required by iuap-ypr-ctl CtlPatchHandler",
-                Files.isRegularFile(expectedCtlV1App));
-        assertEquals("baseline-v1-bytes", Files.readString(expectedCtlV1App, StandardCharsets.UTF_8));
+        assertTrue("QP_PATCH staging must expose baseline at Application/<mod>/<declaredVersion>/**/resources",
+                Files.isRegularFile(expectedBaselineApp));
+        assertEquals("baseline-v1-bytes", Files.readString(expectedBaselineApp, StandardCharsets.UTF_8));
         assertTrue("QP_PATCH staging output/ must not carry pre-existing .tar.gz archives into snapshotOutputArchives",
                 YprCtlMavenResolver.snapshotOutputArchives(patchStaging.resolve("output")).getFiles().isEmpty());
 
@@ -1030,9 +991,8 @@ public class YprArtifactCollectorAndCtlTest {
     }
 
     @Test
-    public void resolvesRequestedKernelVersionBeforeOlderCachedVersionAndReportsFallbackClearly() throws Exception {
+    public void resolvesRequestedV2KernelVersionFromCacheOrDownloadAndFailsFastWhenOffline() throws Exception {
         Path localRepo = tempFolder.newFolder("m2-kernel-test").toPath();
-        Path v1Cached = YprCtlMavenResolver.computeLocalRepoJarPath(localRepo, "1.0-SNAPSHOT", YprCtlMavenResolver.ARTIFACT_ID_V1);
         Path v2Target = YprCtlMavenResolver.computeLocalRepoJarPath(localRepo, "2.0.0-RELEASE", YprCtlMavenResolver.ARTIFACT_ID_V2);
 
         // 1. Empty cache -> downloads requested v2
@@ -1050,43 +1010,23 @@ public class YprArtifactCollectorAndCtlTest {
         assertEquals(v2Target, resolvedEmpty);
         assertEquals(List.of("com.yonyou.iuap:iuap-ypr-ctl-v2:2.0.0-RELEASE"), attempted);
 
-        // 2. Both v1 and v2 cached -> returns requested v2 immediately without downloading
-        Files.createDirectories(v1Cached.getParent());
-        Files.writeString(v1Cached, "v1-jar", StandardCharsets.UTF_8);
+        // 2. Cached requested v2 -> returns immediately without downloading
         attempted.clear();
-        Path resolvedBoth = YprCtlMavenResolver.resolveYprCtlJarFromRepo(localRepo, "2.0.0-RELEASE", (cand, expected) -> {
+        Path resolvedCached = YprCtlMavenResolver.resolveYprCtlJarFromRepo(localRepo, "2.0.0-RELEASE", (cand, expected) -> {
             attempted.add(cand.getCoordinates());
             return new kotlin.Pair<>(false, "should not be called");
         });
-        assertEquals(v2Target, resolvedBoth);
+        assertEquals(v2Target, resolvedCached);
         assertTrue(attempted.isEmpty());
 
-        // 3. Only v1 cached, requesting v2 -> tries downloading v2 FIRST rather than silently returning v1!
-        Files.deleteIfExists(v2Target);
-        attempted.clear();
-        Path resolvedDownloadedV2 = YprCtlMavenResolver.resolveYprCtlJarFromRepo(localRepo, "2.0.0-RELEASE", (cand, expected) -> {
-            attempted.add(cand.getCoordinates());
-            try {
-                Files.createDirectories(expected.getParent());
-                Files.writeString(expected, "v2-fresh", StandardCharsets.UTF_8);
-                return new kotlin.Pair<>(true, "ok");
-            } catch (Exception e) {
-                return new kotlin.Pair<>(false, e.getMessage());
-            }
-        });
-        assertEquals(v2Target, resolvedDownloadedV2);
-        assertEquals(List.of("com.yonyou.iuap:iuap-ypr-ctl-v2:2.0.0-RELEASE"), attempted);
-
-        // 4. Offline: only v1 cached and v2 download fails -> throws clear BusinessException reporting v1 fallback option!
+        // 3. Offline when requested v2 is absent and download fails -> throws clear BusinessException
         Files.deleteIfExists(v2Target);
         try {
             YprCtlMavenResolver.resolveYprCtlJarFromRepo(localRepo, "2.0.0-RELEASE", (cand, expected) ->
                     new kotlin.Pair<>(false, "offline network error"));
-            fail("Must not silently downgrade to cached v1 when v2 was requested and failed");
+            fail("Must throw BusinessException when requested v2 kernel cannot be downloaded");
         } catch (BusinessException expected) {
             assertTrue(expected.getMessage().contains("iuap-ypr-ctl-v2:2.0.0-RELEASE"));
-            assertTrue("Must clearly report available local v1 fallback: " + expected.getMessage(),
-                    expected.getMessage().contains("1.0-SNAPSHOT"));
         }
     }
 }

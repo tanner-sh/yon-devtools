@@ -79,10 +79,6 @@ object EngineScriptDownloader {
         return YonDevToolsPaths.defaultScriptsDir(workspaceRoot)
     }
 
-    /**
-     * Resolves the initial output directory for Tab 1 (YonBuilder Engine Scripts), automatically upgrading
-     * legacy `<workspace>/scripts` saved paths to official YonCode's `<workspace>/<pkgCode>-scripts`.
-     */
     @JvmStatic
     fun resolveInitialEngineOutputDir(
         workspaceRoot: Path,
@@ -94,13 +90,7 @@ object EngineScriptDownloader {
         if (trimmedSaved.isEmpty()) {
             return officialDefault
         }
-        val parsedSaved = runCatching { Paths.get(trimmedSaved).toAbsolutePath().normalize() }.getOrNull()
-            ?: return officialDefault
-        val legacyGenericScripts = YonDevToolsPaths.defaultScriptsDir(workspaceRoot).toAbsolutePath().normalize()
-        if (!detectedPkgCode.isNullOrBlank() && parsedSaved == legacyGenericScripts) {
-            return officialDefault
-        }
-        return Paths.get(trimmedSaved)
+        return runCatching { Paths.get(trimmedSaved) }.getOrDefault(officialDefault)
     }
 
     /**
@@ -169,7 +159,6 @@ object EngineScriptDownloader {
         cleanExistingTarget: Boolean = false
     ): Int {
         val settings = BipProjectSettings.getInstance(project)
-        settings.hydrateFromVsCodeIfMissing(project)
         val origin = settings.effectiveWorkbenchOrigin(project)
         if (origin.isBlank()) {
             throw BusinessException("请先在「Tools -> Yon DevTools -> YonBIP 旗舰版」中配置旗舰版工作台地址")

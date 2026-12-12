@@ -132,10 +132,14 @@ public class EngineScriptDownloaderTest {
                 StandardCharsets.UTF_8
         );
 
-        // Legacy saved `<ws>/scripts` auto-upgrades to official `<ws>/i-fi-fi-qsjk-scripts`
+        // Blank saved dir defaults to `<ws>/i-fi-fi-qsjk-scripts`; explicit saved dir is preserved as-is
         assertEquals(
                 ws.resolve("i-fi-fi-qsjk-scripts"),
-                EngineScriptDownloader.resolveInitialEngineOutputDir(ws, "i-fi-fi-qsjk", ws.resolve("scripts").toString())
+                EngineScriptDownloader.resolveInitialEngineOutputDir(ws, "i-fi-fi-qsjk", "")
+        );
+        assertEquals(
+                ws.resolve("custom-scripts"),
+                EngineScriptDownloader.resolveInitialEngineOutputDir(ws, "i-fi-fi-qsjk", ws.resolve("custom-scripts").toString())
         );
 
         // Real-world `db.zip` structure from `/iuap-apcom-migration/project/git_upload/yds/download`

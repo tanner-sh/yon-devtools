@@ -109,9 +109,6 @@ object YmsRunConfigGenerator {
         lines.add("-Dinotify_enable=false")
         lines.add("-Dapp.metainfo.start_mode=static")
         lines.add("-Dyms.bootstrap.enableNewConfig=true")
-        if (requiresLegacyLocalConfFlag(params.ymsVersion)) {
-            lines.add("-Duse_local_conf=true")
-        }
         if (params.encryptedRdbga.isNotBlank()) {
             lines.add("-Drdbga=${params.encryptedRdbga}")
         }
@@ -137,14 +134,6 @@ object YmsRunConfigGenerator {
             envs[BOUND_SCOPE_ENV_KEY] = YmsConfigSyncService.computeIpNodeMappingScope(params.ymsCloudOrigin, activeEnv)
         }
         return envs
-    }
-
-    @JvmStatic
-    fun requiresLegacyLocalConfFlag(ymsVersion: String?): Boolean {
-        val v = ymsVersion?.trim().orEmpty()
-        if (!v.startsWith("8.2.")) return false
-        val patchPart = v.substringBefore("-").split(".").getOrNull(2)?.toIntOrNull() ?: return false
-        return patchPart < 100
     }
 
     @JvmStatic
@@ -313,7 +302,6 @@ object YmsRunConfigGenerator {
         val project = appConfig.project
         if (project.isDisposed) return
         val bipSettings = BipProjectSettings.getInstance(project)
-        bipSettings.hydrateFromVsCodeIfMissing(project)
         val currentOrigin = bipSettings.effectiveYmsCloudOrigin(project)
         val currentEnvCode = bipSettings.state.envCode.ifBlank { "dev" }
         val workDirStr = appConfig.workingDirectory?.trim().orEmpty()
@@ -447,7 +435,6 @@ object YmsRunConfigGenerator {
                 var targetImlPath = YonDevToolsPaths.ensureProjectYmsBootstrapImlPath(workspaceRoot, chosenName)
                     .toAbsolutePath()
                     .normalize()
-                var legacyImlPath = ymsHome.resolve(".idea-$chosenName.iml").toAbsolutePath().normalize()
                 var mod = moduleManager.findModuleByName(chosenName)
 
                 if (mod != null && !isPluginOwnedLauncherModule(mod)) {
@@ -462,7 +449,6 @@ object YmsRunConfigGenerator {
                         targetImlPath = YonDevToolsPaths.ensureProjectYmsBootstrapImlPath(workspaceRoot, chosenName)
                             .toAbsolutePath()
                             .normalize()
-                        legacyImlPath = ymsHome.resolve(".idea-$chosenName.iml").toAbsolutePath().normalize()
                         val candidate = moduleManager.findModuleByName(chosenName)
                         if (candidate == null || isPluginOwnedLauncherModule(candidate)) {
                             mod = candidate
@@ -472,7 +458,7 @@ object YmsRunConfigGenerator {
                     }
                 }
 
-                if (mod != null && (legacyImlPath.isRegularFile() || !targetImlPath.isRegularFile())) {
+                if (mod != null && !targetImlPath.isRegularFile()) {
                     val modifiable = moduleManager.getModifiableModel()
                     modifiable.disposeModule(mod!!)
                     modifiable.commit()
@@ -483,7 +469,6 @@ object YmsRunConfigGenerator {
                     mod = modifiable.newModule(targetImlPath.toString(), "JAVA_MODULE")
                     modifiable.commit()
                 }
-                runCatching { Files.deleteIfExists(legacyImlPath) }
                 val finalMod = mod!!
                 val rootModel = ModuleRootManager.getInstance(finalMod).modifiableModel
                 rootModel.inheritSdk()

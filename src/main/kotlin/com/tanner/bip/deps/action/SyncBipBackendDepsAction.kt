@@ -41,10 +41,9 @@ class SyncBipBackendDepsAction : AbstractAnAction(), DumbAware {
         val rootDir = Paths.get(basePath)
         val rootSettings = rootDir.resolve(BipMavenSettingsService.SETTINGS_FILE_NAME)
         val managedSettings = YonDevToolsPaths.projectMavenSettingsPath(rootDir)
-        val legacySettings = YonDevToolsPaths.legacyYoncodeSettingsPath(rootDir)
         val recommendedDomain = BipMavenSettingsService.resolveRecommendedMavenRepoDomain(project)
 
-        val choice = promptSettingsChoice(project, rootSettings, managedSettings, legacySettings, recommendedDomain)
+        val choice = promptSettingsChoice(project, rootSettings, managedSettings, recommendedDomain)
         if (choice == SettingsChoice.CANCEL) {
             return
         }
@@ -77,9 +76,7 @@ class SyncBipBackendDepsAction : AbstractAnAction(), DumbAware {
                             txt.contains("SETTINGS/1.0.0") && txt.contains("<blocked>")
                         }.getOrDefault(false)
                         val path = BipMavenSettingsService.ensureManagedSettingsXml(project, overwrite = false)
-                        if (!existedBefore && legacySettings.isRegularFile()) {
-                            adjustmentNotes.add("已从 .yoncode/settings.xml 迁移并升级至 Maven 1.2.0 Schema")
-                        } else if (hadLegacy100Before) {
+                        if (hadLegacy100Before) {
                             adjustmentNotes.add("已自动升级 settings.xml Schema 至 1.2.0（消除编辑器 <blocked> 标红）")
                         }
                         path
@@ -185,7 +182,6 @@ class SyncBipBackendDepsAction : AbstractAnAction(), DumbAware {
         project: com.intellij.openapi.project.Project,
         rootSettings: Path,
         managedSettings: Path,
-        legacySettings: Path,
         recommendedDomain: String
     ): SettingsChoice {
         val relLabel = BipMavenSettingsService.RELATIVE_SETTINGS_PATH
@@ -207,20 +203,14 @@ class SyncBipBackendDepsAction : AbstractAnAction(), DumbAware {
             }
         }
 
-        val existingCandidate = when {
-            managedSettings.isRegularFile() -> managedSettings
-            legacySettings.isRegularFile() -> legacySettings
-            else -> null
-        }
-        if (existingCandidate != null) {
+        if (managedSettings.isRegularFile()) {
             val existingDomain = BipMavenSettingsService.extractRepoDomainFromSettingsXml(
-                runCatching { Files.readString(existingCandidate, StandardCharsets.UTF_8) }.getOrNull()
+                runCatching { Files.readString(managedSettings, StandardCharsets.UTF_8) }.getOrNull()
             )
-            val candidateLabel = if (existingCandidate == legacySettings) ".yoncode/settings.xml（将迁移至 $relLabel）" else relLabel
             val msg = if (!existingDomain.isNullOrBlank() && existingDomain != recommendedDomain) {
-                "检测到当前 $candidateLabel 中的私服为 $existingDomain，与当前环境推导的私服 $recommendedDomain 不一致，建议重新生成后再拉取依赖："
+                "检测到当前 $relLabel 中的私服为 $existingDomain，与当前环境推导的私服 $recommendedDomain 不一致，建议重新生成后再拉取依赖："
             } else {
-                "检测到项目已存在 $candidateLabel ($recommendedDomain)，是否重新生成后再拉取依赖？"
+                "检测到项目已存在 $relLabel ($recommendedDomain)，是否重新生成后再拉取依赖？"
             }
             val regenerate = MessageDialogBuilder.yesNo("同步旗舰版后端 Maven 依赖", msg)
                 .yesText("重新生成并拉取")

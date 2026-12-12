@@ -158,13 +158,6 @@ public class BipMavenSettingsServiceTest {
         List<Path> discovered = BipMavenSettingsService.discoverRootPomFiles(ws, 4);
         Assert.assertEquals(1, discovered.size());
         Assert.assertEquals(beRoot.resolve("pom.xml"), discovered.get(0));
-
-        BipProjectSettings.VsCodeYdsConfig vs = BipProjectSettings.parseVsCodeYdsJson(
-                "{\"yds.workbenchUrl\":\"http://192.0.2.10\",\"yds.accessKey\":\"ak1\",\"yds.env\":\"dev\"}"
-        );
-        Assert.assertNotNull(vs);
-        Assert.assertEquals("http://192.0.2.10", vs.getWorkbenchUrl());
-        Assert.assertEquals("ak1", vs.getAccessKey());
     }
 
     @Test

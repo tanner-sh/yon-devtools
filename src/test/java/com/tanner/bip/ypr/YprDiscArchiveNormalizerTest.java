@@ -11,8 +11,6 @@ import java.nio.file.Path;
 import java.nio.file.attribute.PosixFilePermission;
 import java.util.List;
 import java.util.Set;
-import java.util.zip.ZipEntry;
-import java.util.zip.ZipInputStream;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
@@ -23,42 +21,6 @@ public class YprDiscArchiveNormalizerTest {
 
     @Rule
     public TemporaryFolder tempFolder = new TemporaryFolder();
-
-    @Test
-    public void stagesV1SqlModuleAsZipWithoutPlainModuleXmlAndDirectDbRoot() throws Exception {
-        Path ws = tempFolder.newFolder("ws-sql-v1").toPath();
-        Path sqlModDir = Files.createDirectories(ws.resolve("i-fi-fi-qsjk-scripts"));
-        Files.writeString(
-                sqlModDir.resolve("module.xml"),
-                "<?xml version=\"1.0\" encoding=\"UTF-8\"?><module name=\"i-fi-fi-qsjk-scripts\" description=\"清算脚本\"><service_type>sql</service_type></module>",
-                StandardCharsets.UTF_8
-        );
-        Files.createDirectories(sqlModDir.resolve("scripts/db/patch/rdb/V5_R0_2507"));
-        Files.writeString(sqlModDir.resolve("scripts/db/DBDescribe.xml"), "<service/>", StandardCharsets.UTF_8);
-        Files.writeString(sqlModDir.resolve("scripts/db/patch/rdb/V5_R0_2507/001.sql"), "SELECT 1;", StandardCharsets.UTF_8);
-
-        List<BipSqlModuleScanner.SqlScriptModule> mods = BipSqlModuleScanner.scanWorkspace(ws);
-        assertEquals(1, mods.size());
-
-        Path discDir = Files.createDirectories(ws.resolve("disks/qsjk_bipv5"));
-        YprArtifactCollector.stageSqlScriptModules(mods, discDir, true);
-
-        Path pkgModDir = discDir.resolve("package/i-fi-fi-qsjk-scripts");
-        assertFalse("v1 SQL staging must not leave bare module.xml that triggers ZipException",
-                Files.exists(pkgModDir.resolve("module.xml")));
-        Path sqlZip = pkgModDir.resolve("i-fi-fi-qsjk-scripts.zip");
-        assertTrue(Files.isRegularFile(sqlZip));
-        try (ZipInputStream zis = new ZipInputStream(Files.newInputStream(sqlZip), StandardCharsets.UTF_8)) {
-            ZipEntry entry = zis.getNextEntry();
-            assertNotNull(entry);
-            assertEquals("module.xml", entry.getName());
-            String xml = new String(zis.readAllBytes(), StandardCharsets.UTF_8);
-            assertTrue(xml.contains("<service_type>sql</service_type>"));
-        }
-        assertTrue("v1 DBDescribe.xml must be directly at package/<mod>/db/DBDescribe.xml",
-                Files.isRegularFile(pkgModDir.resolve("db/DBDescribe.xml")));
-        assertTrue(Files.isRegularFile(pkgModDir.resolve("db/patch/rdb/V5_R0_2507/001.sql")));
-    }
 
     @Test
     public void buildsYprGenerateYmsJsonRequestAndExtractsTreeVoDataArray() {

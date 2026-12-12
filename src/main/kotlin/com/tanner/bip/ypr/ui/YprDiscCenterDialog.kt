@@ -480,12 +480,7 @@ class YprDiscCenterDialog(private val project: Project) : DialogWrapper(project,
             runtimeSecret = BipCredentialStore.getAccessSecretForKey(
                 project,
                 runtimeConfigSnapshot.ymsConfig.ymsConsoleAccessKey
-            ).trim().ifEmpty {
-                YprProductYamlModel.findAnyUnmigratedPlaintextSecret(
-                    discDir,
-                    runtimeConfigSnapshot.ymsConfig.ymsConsoleAccessKey
-                )
-            }
+            ).trim()
             super.doOKAction()
         } catch (t: Throwable) {
             cleanupBuildWorkspace()
@@ -499,7 +494,6 @@ class YprDiscCenterDialog(private val project: Project) : DialogWrapper(project,
                 try {
                     val settingsXml = BipMavenSettingsService.ensureAndBindProjectMavenSettings(project, overwriteExisting = false)
                     val yprCtlJar = YprCtlMavenResolver.resolveYprCtlJar(project, indicator)
-                    val isLegacyV1 = YprCtlMavenResolver.isLegacyV1YprCtlJar(yprCtlJar)
                     val kernelSummary = YprCtlMavenResolver.describeResolvedKernel(yprCtlJar)
                     indicator.text = "已选用制盘内核：$kernelSummary"
                     com.intellij.openapi.diagnostic.Logger.getInstance(YprDiscCenterDialog::class.java)
@@ -537,22 +531,20 @@ class YprDiscCenterDialog(private val project: Project) : DialogWrapper(project,
                             workspaceRoot = workspaceRoot,
                             indicator = indicator,
                             scriptSourceDirectory = scriptSourceDir,
-                            sqlModules = sqlList,
-                            legacyV1Jar = isLegacyV1
+                            sqlModules = sqlList
                         )
                     } else {
                         if (sqlList.isNotEmpty()) {
-                            YprArtifactCollector.stageSqlScriptModules(sqlList, stagingDiscDir, isLegacyV1)
+                            YprArtifactCollector.stageSqlScriptModules(sqlList, stagingDiscDir)
                         }
                         beList.forEach { ms ->
-                            YprArtifactCollector.stageBackendModulePackageDbScripts(ms, stagingDiscDir, isLegacyV1)
+                            YprArtifactCollector.stageBackendModulePackageDbScripts(ms, stagingDiscDir)
                         }
                         if (scriptSourceDir != null) {
                             YprArtifactCollector.syncExternalScriptSourceToDisc(
                                 scriptSourceDir,
                                 stagingDiscDir,
                                 workspaceRoot,
-                                isLegacyV1,
                                 allowedSqlCodes
                             )
                         }
@@ -716,8 +708,7 @@ class YprDiscCenterDialog(private val project: Project) : DialogWrapper(project,
         YprProductYamlModel.ensureDiscLayout(
             workspaceRoot = workspaceRoot,
             discName = safeName,
-            defaultConfigSupplier = { createDefaultProductConfig(safeName) },
-            secretPersister = { legacyAk, legacySk -> persistMigratedDiscSecret(legacyAk, legacySk, isAuthoritative = true) }
+            defaultConfigSupplier = { createDefaultProductConfig(safeName) }
         )
 
         val all = YprProductYamlModel.listDiscNames(workspaceRoot)
@@ -741,24 +732,12 @@ class YprDiscCenterDialog(private val project: Project) : DialogWrapper(project,
         return YprProductYamlModel.ensureDiscLayout(
             workspaceRoot = workspaceRoot,
             discName = name,
-            defaultConfigSupplier = { createDefaultProductConfig(name) },
-            secretPersister = { legacyAk, legacySk -> persistMigratedDiscSecret(legacyAk, legacySk, isAuthoritative = true) }
+            defaultConfigSupplier = { createDefaultProductConfig(name) }
         )
-    }
-
-    private fun persistMigratedDiscSecret(legacyAk: String, legacySk: String, isAuthoritative: Boolean): Boolean {
-        val projectDefaultAk = BipProjectSettings.getInstance(project).state.accessKey.trim()
-        val effectiveAk = legacyAk.trim().ifBlank { projectDefaultAk }
-        if (!isAuthoritative && BipCredentialStore.getAccessSecretForKey(project, effectiveAk).isNotBlank()) {
-            // Non-authoritative residual .properties secret (when product.yaml already exists cleanly) must not overwrite an existing stored secret!
-            return true
-        }
-        return BipCredentialStore.setAccessSecretForKey(project, effectiveAk, legacySk)
     }
 
     private fun createDefaultProductConfig(discName: String): YprProductYamlModel.YprProductConfig {
         val bipSettings = BipProjectSettings.getInstance(project)
-        bipSettings.hydrateFromVsCodeIfMissing(project)
         val state = bipSettings.state
         val cfg = YprProductYamlModel.createPresetDiscConfig(discName, project.name)
         cfg.ymsConfig = YprProductYamlModel.YprYmsConfig(
@@ -774,21 +753,6 @@ class YprDiscCenterDialog(private val project: Project) : DialogWrapper(project,
     private fun loadSelectedDiscIntoForm() {
         val discName = selectedDiscName()
         if (discName.isEmpty()) return
-        val candidateDiscDir = selectedDiscPath()
-        if (candidateDiscDir != null) {
-            val rootLegacyProps = if (!candidateDiscDir.isDirectory()) {
-                workspaceRoot.resolve(YprProductYamlModel.LEGACY_DISK_APP_PROPERTIES_REL)
-                    .takeIf { it.isRegularFile() }
-            } else {
-                null
-            }
-            YprProductYamlModel.migrateAndScrubAllPlaintextSecretsWithSourcePriority(
-                discDir = candidateDiscDir,
-                legacyRootDiskProps = rootLegacyProps
-            ) { legacyAk, legacySk, isAuthoritative ->
-                persistMigratedDiscSecret(legacyAk, legacySk, isAuthoritative)
-            }
-        }
         val cfg = try {
             YprProductYamlModel.previewDiscConfig(workspaceRoot, discName) {
                 createDefaultProductConfig(discName)
@@ -878,8 +842,7 @@ class YprDiscCenterDialog(private val project: Project) : DialogWrapper(project,
         return YprProductYamlModel.saveDiscConfig(
             discDir = discDir,
             config = loadedConfig,
-            includeSecrets = false,
-            secretPersister = { legacyAk, legacySk -> persistMigratedDiscSecret(legacyAk, legacySk, isAuthoritative = true) }
+            includeSecrets = false
         )
     }
 
