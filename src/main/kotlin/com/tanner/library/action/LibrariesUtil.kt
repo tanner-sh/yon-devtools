@@ -163,6 +163,22 @@ object LibrariesUtil {
         }
         ProgressManager.checkCanceled()
         applyLibraries(project, ncLibraries, libraryPaths)
+        recordSuccessfulLibrarySync(project, homeFile.toPath(), zeroMutationMode, activeWebApp)
+    }
+
+    private fun recordSuccessfulLibrarySync(
+        project: Project?,
+        homeDir: Path,
+        zeroMutationMode: Boolean,
+        activeWebApp: String?
+    ) {
+        val env = UapProjectEnvironment.getInstance(project) ?: return
+        val normHome = homeDir.toAbsolutePath().normalize()
+        val profile = UapHomeProfileDetector.detect(normHome)
+        val resolvedApp = profile.resolveActiveWebAppName(activeWebApp)
+        env.lastSyncedHomePath = normHome.toString()
+        env.lastSyncedWebApp = resolvedApp
+        env.lastSyncedZeroMutationMode = zeroMutationMode.toString()
     }
 
     /**
@@ -345,6 +361,31 @@ object LibrariesUtil {
                 }
             }
             roots
+        })
+    }
+
+    @JvmStatic
+    fun collectProjectUapLibraryRootsByName(project: Project?): Map<String, List<Path>> {
+        if (project == null || project.isDisposed) return emptyMap()
+        val ncNames = ClassPathConstantUtil.getNCLibrary()
+        return ApplicationManager.getApplication().runReadAction(Computable {
+            if (project.isDisposed) return@Computable emptyMap()
+            val table = LibraryTablesRegistrar.getInstance().getLibraryTable(project)
+            val result = LinkedHashMap<String, List<Path>>()
+            for (name in ncNames) {
+                val lib = table.getLibraryByName(name) ?: continue
+                val roots = ArrayList<Path>()
+                for (url in lib.getUrls(OrderRootType.CLASSES)) {
+                    val localPath = VirtualFileManager.extractPath(url).substringBefore("!/")
+                    if (localPath.isNotBlank()) {
+                        runCatching { Path.of(localPath).toAbsolutePath().normalize() }
+                            .getOrNull()
+                            ?.let { roots.add(it) }
+                    }
+                }
+                result[name] = roots
+            }
+            result
         })
     }
 

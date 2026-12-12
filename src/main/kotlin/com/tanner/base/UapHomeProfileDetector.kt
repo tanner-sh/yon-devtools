@@ -1,7 +1,10 @@
 package com.tanner.base
 
+import java.io.ByteArrayInputStream
+import java.io.DataInputStream
 import java.nio.file.Files
 import java.nio.file.Path
+import java.security.MessageDigest
 import java.util.zip.ZipFile
 
 /**
@@ -13,6 +16,7 @@ object UapHomeProfileDetector {
     private const val CONFIG_FILE_LOADER_ENTRY = "org/apache/tomcat/util/file/ConfigFileLoader.class"
     private const val PARALLEL_LOADER_ENTRY = "org/apache/catalina/loader/ParallelWebappClassLoader.class"
     private const val FBIP_BOOT_APP_CLASS = "WEB-INF/classes/nccloud/FBIPApplication.class"
+    private const val RESOURCE_INITOR_CLASS_REL = "nccloud/framework/core/config/ResourceInitor.class"
 
     private val KNOWN_PRIMARY_APPS = setOf("nccloud", "fbip", "ncchr")
 
@@ -41,6 +45,19 @@ object UapHomeProfileDetector {
         val extendFileCount: Int,
         val isPrimaryCandidate: Boolean
     )
+
+    data class ResourceInitorInfo(
+        val targetAppName: String,
+        val sourceLocation: String
+    )
+
+    data class JarConflictSummary(
+        val sameNameJarCount: Int,
+        val differingJarCount: Int,
+        val sampleNames: List<String>
+    ) {
+        fun hasConflicts(): Boolean = differingJarCount > 0
+    }
 
     data class UapHomeProfile(
         val homeDir: Path,
@@ -98,8 +115,27 @@ object UapHomeProfileDetector {
             return resolveActiveWebApp(configuredApp)?.webInfDir?.resolve("classes")
         }
 
+        fun detectResourceInitorTarget(configuredApp: String? = null): ResourceInitorInfo? {
+            if (isSpringBootLayout() || containerKind == ContainerKind.CLASSIC_TOMCAT7) {
+                return null
+            }
+            val activeName = resolveActiveWebAppName(configuredApp).ifEmpty { null }
+            return detectResourceInitorTargetApp(homeDir, activeName)
+        }
+
+        fun detectJarConflicts(configuredApp: String? = null): JarConflictSummary {
+            if (isSpringBootLayout() || containerKind == ContainerKind.CLASSIC_TOMCAT7) {
+                return JarConflictSummary(0, 0, emptyList())
+            }
+            val activeName = resolveActiveWebAppName(configuredApp)
+            if (activeName.isEmpty()) {
+                return JarConflictSummary(0, 0, emptyList())
+            }
+            return detectWebInfExternalJarConflicts(homeDir, activeName)
+        }
+
         fun summaryText(configuredApp: String? = null): String {
-            val parts = ArrayList<String>(4)
+            val parts = ArrayList<String>(5)
             parts.add(containerKind.displayName)
             if (isSpringBootLayout()) {
                 parts.add("入口: nccloud.FBIPApplication")
@@ -107,6 +143,9 @@ object UapHomeProfileDetector {
                 val active = resolveActiveWebApp(configuredApp)
                 if (active != null) {
                     parts.add("应用: ${active.name}")
+                    if (!active.hasWebXml) {
+                        parts.add("缺少 WEB-INF/web.xml")
+                    }
                 }
                 if (migrationState != MigrationState.NOT_APPLICABLE) {
                     parts.add(migrationState.displayName)
@@ -184,6 +223,335 @@ object UapHomeProfileDetector {
         )
     }
 
+    /**
+     * Reads the effective `nccloud.framework.core.config.ResourceInitor.class` bytes in exact runtime
+     * classloader precedence order (strictly read-only, never loads or executes target bytecode) and
+     * extracts the hardcoded `hotwebs/<app>/WEB-INF` directory name scanned by `getJarFiles()` / `loadExtendFiles()`.
+     */
+    @JvmStatic
+    fun detectResourceInitorTargetApp(homeDir: Path, activeWebApp: String?): ResourceInitorInfo? {
+        val normHome = homeDir.toAbsolutePath().normalize()
+        val classBytesWithSource = findEffectiveResourceInitorBytes(normHome, activeWebApp) ?: return null
+        val parsedApp = parseResourceInitorHotwebName(classBytesWithSource.first) ?: return null
+        return ResourceInitorInfo(targetAppName = parsedApp, sourceLocation = classBytesWithSource.second)
+    }
+
+    /**
+     * Strictly read-only comparison of JARs sharing the same filename between
+     * `hotwebs/<activeWebApp>/WEB-INF/lib` and `external/lib`.
+     */
+    @JvmStatic
+    fun detectWebInfExternalJarConflicts(homeDir: Path, activeWebApp: String): JarConflictSummary {
+        val normHome = homeDir.toAbsolutePath().normalize()
+        val webLibDir = normHome.resolve("hotwebs").resolve(activeWebApp).resolve("WEB-INF").resolve("lib")
+        val extLibDir = normHome.resolve("external").resolve("lib")
+        if (!Files.isDirectory(webLibDir) || !Files.isDirectory(extLibDir)) {
+            return JarConflictSummary(0, 0, emptyList())
+        }
+        val webJars = listRegularJarsByName(webLibDir)
+        if (webJars.isEmpty()) {
+            return JarConflictSummary(0, 0, emptyList())
+        }
+        val extJars = listRegularJarsByName(extLibDir)
+        if (extJars.isEmpty()) {
+            return JarConflictSummary(0, 0, emptyList())
+        }
+
+        var sameName = 0
+        var differing = 0
+        val samples = ArrayList<String>(5)
+        for ((name, webPath) in webJars) {
+            val extPath = extJars[name] ?: continue
+            sameName++
+            val isDifferent = try {
+                Files.size(webPath) != Files.size(extPath) ||
+                    !sha256Equals(webPath, extPath)
+            } catch (_: Exception) {
+                true
+            }
+            if (isDifferent) {
+                differing++
+                if (samples.size < 5) {
+                    samples.add(name)
+                }
+            }
+        }
+        return JarConflictSummary(sameName, differing, samples)
+    }
+
+    private fun findEffectiveResourceInitorBytes(normHome: Path, activeWebApp: String?): Pair<ByteArray, String>? {
+        val app = activeWebApp?.trim().orEmpty()
+        // 1. hotwebs/<activeApp>/WEB-INF/classes
+        if (app.isNotEmpty()) {
+            val appClass = normHome.resolve("hotwebs").resolve(app)
+                .resolve("WEB-INF").resolve("classes").resolve(RESOURCE_INITOR_CLASS_REL)
+            if (Files.isRegularFile(appClass)) {
+                runCatching { Files.readAllBytes(appClass) }.getOrNull()
+                    ?.let { return it to "hotwebs/$app/WEB-INF/classes" }
+            }
+        }
+        // 2. external/classes (e.g., fbip_v81_home official ResourceInitor.class override)
+        val extClass = normHome.resolve("external").resolve("classes").resolve(RESOURCE_INITOR_CLASS_REL)
+        if (Files.isRegularFile(extClass)) {
+            runCatching { Files.readAllBytes(extClass) }.getOrNull()
+                ?.let { return it to "external/classes" }
+        }
+        // 3. hotwebs/<activeApp>/WEB-INF/lib/*.jar
+        if (app.isNotEmpty()) {
+            val appLibDir = normHome.resolve("hotwebs").resolve(app).resolve("WEB-INF").resolve("lib")
+            findClassEntryInJarDir(appLibDir, RESOURCE_INITOR_CLASS_REL)?.let { (bytes, jarName) ->
+                return bytes to "hotwebs/$app/WEB-INF/lib/$jarName"
+            }
+        }
+        // 4. external/lib/*.jar
+        val extLibDir = normHome.resolve("external").resolve("lib")
+        findClassEntryInJarDir(extLibDir, RESOURCE_INITOR_CLASS_REL)?.let { (bytes, jarName) ->
+            return bytes to "external/lib/$jarName"
+        }
+        return null
+    }
+
+    private fun findClassEntryInJarDir(dir: Path, entryName: String): Pair<ByteArray, String>? {
+        if (!Files.isDirectory(dir)) {
+            return null
+        }
+        val jars = try {
+            Files.list(dir).use { stream ->
+                stream.filter { Files.isRegularFile(it) && it.fileName.toString().endsWith(".jar") }
+                    .sorted(compareBy<Path> {
+                        val n = it.fileName.toString().lowercase()
+                        when {
+                            n.startsWith("pubplatform_baselevel") -> 0
+                            n.contains("platform") -> 1
+                            else -> 2
+                        }
+                    }.thenBy { it.fileName.toString() })
+                    .toList()
+            }
+        } catch (_: Exception) {
+            return null
+        }
+        for (jar in jars) {
+            try {
+                ZipFile(jar.toFile()).use { zip ->
+                    val entry = zip.getEntry(entryName) ?: return@use
+                    zip.getInputStream(entry).use { input ->
+                        return input.readBytes() to jar.fileName.toString()
+                    }
+                }
+            } catch (_: Exception) {
+            }
+        }
+        return null
+    }
+
+    /**
+     * Parses a Java classfile's constant pool and `getJarFiles` / `loadExtendFiles` / `getUploadwhitelistFile`
+     * method `Code` bytecodes to extract the exact string literal pushed between `"hotwebs"` and `"WEB-INF"`.
+     */
+    @JvmStatic
+    fun parseResourceInitorHotwebName(classBytes: ByteArray): String? {
+        return try {
+            val dis = DataInputStream(ByteArrayInputStream(classBytes))
+            val magic = dis.readInt()
+            if (magic != 0xCAFEBABE.toInt()) return null
+            dis.readUnsignedShort() // minor
+            dis.readUnsignedShort() // major
+            val cpCount = dis.readUnsignedShort()
+            val utf8Pool = arrayOfNulls<String>(cpCount)
+            val stringRefPool = IntArray(cpCount) { -1 }
+
+            var idx = 1
+            while (idx < cpCount) {
+                when (val tag = dis.readUnsignedByte()) {
+                    1 -> utf8Pool[idx] = dis.readUTF() // CONSTANT_Utf8
+                    3, 4 -> dis.skipBytes(4) // Integer, Float
+                    5, 6 -> { // Long, Double occupy 2 slots
+                        dis.skipBytes(8)
+                        idx++
+                    }
+                    7 -> dis.skipBytes(2) // Class
+                    8 -> stringRefPool[idx] = dis.readUnsignedShort() // String -> utf8 index
+                    9, 10, 11, 12, 17, 18 -> dis.skipBytes(4) // Fieldref, Methodref, InterfaceMethodref, NameAndType, Dynamic, InvokeDynamic
+                    15 -> dis.skipBytes(3) // MethodHandle
+                    16, 19, 20 -> dis.skipBytes(2) // MethodType, Module, Package
+                    else -> return null
+                }
+                idx++
+            }
+
+            fun resolveString(cpIdx: Int): String? {
+                if (cpIdx <= 0 || cpIdx >= cpCount) return null
+                val utfIdx = stringRefPool[cpIdx]
+                return if (utfIdx in 1 until cpCount) utf8Pool[utfIdx] else null
+            }
+
+            dis.skipBytes(6) // access_flags, this_class, super_class
+            val interfacesCount = dis.readUnsignedShort()
+            dis.skipBytes(interfacesCount * 2)
+
+            // Skip fields
+            val fieldsCount = dis.readUnsignedShort()
+            repeat(fieldsCount) {
+                dis.skipBytes(6) // access, name, descriptor
+                val attrCount = dis.readUnsignedShort()
+                repeat(attrCount) {
+                    dis.skipBytes(2)
+                    val attrLen = dis.readInt()
+                    dis.skipBytes(attrLen)
+                }
+            }
+
+            // Inspect methods: getJarFiles, loadExtendFiles, getUploadwhitelistFile
+            val targetMethods = setOf("getJarFiles", "loadExtendFiles", "getUploadwhitelistFile")
+            val methodsCount = dis.readUnsignedShort()
+            repeat(methodsCount) {
+                dis.skipBytes(2) // access_flags
+                val nameIdx = dis.readUnsignedShort()
+                dis.skipBytes(2) // descriptor_index
+                val methodName = if (nameIdx in 1 until cpCount) utf8Pool[nameIdx] else null
+                val attrCount = dis.readUnsignedShort()
+                repeat(attrCount) {
+                    val attrNameIdx = dis.readUnsignedShort()
+                    val attrLen = dis.readInt()
+                    val attrName = if (attrNameIdx in 1 until cpCount) utf8Pool[attrNameIdx] else null
+                    if (methodName in targetMethods && attrName == "Code" && attrLen >= 8) {
+                        val attrBytes = ByteArray(attrLen)
+                        dis.readFully(attrBytes)
+                        extractHotwebAppFromCodeAttribute(attrBytes, ::resolveString)?.let { return it }
+                    } else {
+                        dis.skipBytes(attrLen)
+                    }
+                }
+            }
+            null
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun extractHotwebAppFromCodeAttribute(
+        codeAttrBytes: ByteArray,
+        resolveString: (Int) -> String?
+    ): String? {
+        val dis = DataInputStream(ByteArrayInputStream(codeAttrBytes))
+        dis.skipBytes(4) // max_stack, max_locals
+        val codeLen = dis.readInt()
+        if (codeLen <= 0 || codeLen > codeAttrBytes.size - 8) return null
+        val code = ByteArray(codeLen)
+        dis.readFully(code)
+
+        // Collect all string constants pushed by ldc (0x12) and ldc_w (0x13) in bytecode order
+        val pushedStrings = ArrayList<String>()
+        var pc = 0
+        while (pc < code.size) {
+            val op = code[pc].toInt() and 0xFF
+            when (op) {
+                0x12 -> { // ldc u1
+                    if (pc + 1 < code.size) {
+                        val cpIdx = code[pc + 1].toInt() and 0xFF
+                        resolveString(cpIdx)?.let { pushedStrings.add(it) }
+                    }
+                    pc += 2
+                }
+                0x13 -> { // ldc_w u2
+                    if (pc + 2 < code.size) {
+                        val cpIdx = ((code[pc + 1].toInt() and 0xFF) shl 8) or (code[pc + 2].toInt() and 0xFF)
+                        resolveString(cpIdx)?.let { pushedStrings.add(it) }
+                    }
+                    pc += 3
+                }
+                else -> pc += instructionLength(code, pc, op)
+            }
+        }
+
+        // Look for the exact sequence: "hotwebs", <appName>, "WEB-INF"
+        for (i in 0 until pushedStrings.size - 2) {
+            if (pushedStrings[i] == "hotwebs" && pushedStrings[i + 2] == "WEB-INF") {
+                val candidate = pushedStrings[i + 1].trim()
+                if (candidate.isNotEmpty() && candidate != "WEB-INF") {
+                    return candidate
+                }
+            }
+        }
+        return null
+    }
+
+    private fun instructionLength(code: ByteArray, pc: Int, op: Int): Int {
+        return when (op) {
+            // 1-byte operand
+            0x10, 0x15, 0x16, 0x17, 0x18, 0x19, 0x36, 0x37, 0x38, 0x39, 0x3A, 0xA9, 0xBC -> 2
+            // 2-byte operand
+            0x11, 0x14, 0x84, 0x99, 0x9A, 0x9B, 0x9C, 0x9D, 0x9E, 0x9F, 0xA0, 0xA1, 0xA2, 0xA3,
+            0xA4, 0xA5, 0xA6, 0xA7, 0xA8, 0xB2, 0xB3, 0xB4, 0xB5, 0xB6, 0xB7, 0xB8, 0xBB, 0xBD,
+            0xC0, 0xC1, 0xC6, 0xC7 -> 3
+            // 3-byte operand (multianewarray)
+            0xC5 -> 4
+            // 4-byte operand (invokeinterface, invokedynamic, goto_w, jsr_w)
+            0xB9, 0xBA, 0xC8, 0xC9 -> 5
+            // wide
+            0xC4 -> if (pc + 1 < code.size && (code[pc + 1].toInt() and 0xFF) == 0x84) 6 else 4
+            // tableswitch
+            0xAA -> {
+                val aligned = (pc + 4) and 3.inv()
+                if (aligned + 12 > code.size) return code.size - pc
+                val low = readIntBE(code, aligned + 4)
+                val high = readIntBE(code, aligned + 8)
+                val count = (high - low + 1).coerceAtLeast(0)
+                (aligned + 12 + count * 4) - pc
+            }
+            // lookupswitch
+            0xAB -> {
+                val aligned = (pc + 4) and 3.inv()
+                if (aligned + 8 > code.size) return code.size - pc
+                val npairs = readIntBE(code, aligned + 4).coerceAtLeast(0)
+                (aligned + 8 + npairs * 8) - pc
+            }
+            else -> 1
+        }
+    }
+
+    private fun readIntBE(bytes: ByteArray, offset: Int): Int {
+        return ((bytes[offset].toInt() and 0xFF) shl 24) or
+            ((bytes[offset + 1].toInt() and 0xFF) shl 16) or
+            ((bytes[offset + 2].toInt() and 0xFF) shl 8) or
+            (bytes[offset + 3].toInt() and 0xFF)
+    }
+
+    private fun listRegularJarsByName(dir: Path): Map<String, Path> {
+        val result = LinkedHashMap<String, Path>()
+        try {
+            Files.list(dir).use { stream ->
+                stream.filter { Files.isRegularFile(it) }
+                    .filter {
+                        val n = it.fileName.toString()
+                        n.endsWith(".jar") && !n.contains("_src")
+                    }
+                    .sorted()
+                    .forEach { result[it.fileName.toString()] = it }
+            }
+        } catch (_: Exception) {
+        }
+        return result
+    }
+
+    private fun sha256Equals(a: Path, b: Path): Boolean {
+        return sha256(a).contentEquals(sha256(b))
+    }
+
+    private fun sha256(file: Path): ByteArray {
+        val md = MessageDigest.getInstance("SHA-256")
+        Files.newInputStream(file).use { input ->
+            val buf = ByteArray(8192)
+            while (true) {
+                val n = input.read(buf)
+                if (n < 0) break
+                md.update(buf, 0, n)
+            }
+        }
+        return md.digest()
+    }
+
     private fun detectSpringBootRoot(normHome: Path): Path? {
         if (Files.isRegularFile(normHome.resolve(FBIP_BOOT_APP_CLASS))) {
             return normHome
@@ -207,7 +575,6 @@ object UapHomeProfileDetector {
         if (Files.isRegularFile(tcsrcJar) && hasModernTomcatEntries(tcsrcJar)) {
             return ContainerKind.CLASSIC_TOMCAT85
         }
-        // Check any other jar in middleware/ in case a custom build renamed tc-tomcat-embed-core.jar
         try {
             Files.list(middlewareDir).use { stream ->
                 val jars = stream.filter { Files.isRegularFile(it) && it.fileName.toString().endsWith(".jar") }
@@ -264,7 +631,14 @@ object UapHomeProfileDetector {
                     val libJarCount = countJars(webInf.resolve("lib"))
                     val classesCount = countRegularFilesShallowOrAny(webInf.resolve("classes"))
                     val extendCount = countRegularFilesShallowOrAny(webInf.resolve("extend"))
-                    val isPrimary = isPrimaryCandidate(name, webXml, hasWebXml, libJarCount, extendCount)
+                    val isPrimary = isPrimaryCandidate(
+                        name = name,
+                        webXml = webXml,
+                        hasWebXml = hasWebXml,
+                        libJarCount = libJarCount,
+                        classesFileCount = classesCount,
+                        extendCount = extendCount
+                    )
                     result.add(
                         WebAppInfo(
                             name = name,
@@ -289,13 +663,15 @@ object UapHomeProfileDetector {
         webXml: Path,
         hasWebXml: Boolean,
         libJarCount: Int,
+        classesFileCount: Int,
         extendCount: Int
     ): Boolean {
         val lower = name.lowercase()
+        val hasAnyContent = hasWebXml || libJarCount > 0 || classesFileCount > 0 || extendCount > 0
         if (lower in KNOWN_PRIMARY_APPS || lower.startsWith("nccloud") || lower.startsWith("fbip")) {
-            return hasWebXml || libJarCount > 0 || extendCount > 0
+            return hasAnyContent
         }
-        if (hasWebXml && (libJarCount > 0 || extendCount > 0)) {
+        if (hasWebXml && (libJarCount > 0 || classesFileCount > 0 || extendCount > 0)) {
             val snippet = readPrefix(webXml, 4096)
             if (snippet.contains("nccloud.")) {
                 return true
@@ -312,21 +688,19 @@ object UapHomeProfileDetector {
         if (primaryApps.isEmpty()) {
             return ""
         }
-        // Prefer exact "fbip" when fbip exists without nccloud (e.g. fbip_v81_home)
+        // Prefer the app that the effective ResourceInitor actually scans if present among primary apps
+        val initorTarget = detectResourceInitorTargetApp(normHome, null)?.targetAppName
+        if (!initorTarget.isNullOrBlank() && primaryApps.any { it.name == initorTarget }) {
+            return initorTarget
+        }
         val hasFbip = primaryApps.any { it.name == "fbip" }
         val hasNccloud = primaryApps.any { it.name == "nccloud" }
         if (hasFbip && !hasNccloud) {
             return "fbip"
         }
         if (hasNccloud) {
-            // Check if external/classes overrides ResourceInitor to point to fbip
-            val overrideInitor = normHome.resolve("external/classes/nccloud/framework/core/config/ResourceInitor.class")
-            if (hasFbip && Files.isRegularFile(overrideInitor)) {
-                return "fbip"
-            }
             return "nccloud"
         }
-        // Prefer an app that actually has web.xml or artifacts
         return primaryApps.firstOrNull { it.hasWebXml }?.name
             ?: primaryApps.firstOrNull()?.name
             ?: allApps.firstOrNull()?.name.orEmpty()

@@ -16,10 +16,24 @@ final class Tomcat85HookInstaller {
     private Tomcat85HookInstaller() {
     }
 
-    static boolean install(File homeDir) {
+    /**
+     * Installs {@link DelegatingContextConfigSource} into Tomcat's {@link ConfigFileLoader}.
+     *
+     * @throws IllegalStateException if {@link ConfigFileLoader} was already initialized with a
+     *                               different {@link ConfigurationSource} and cannot be hooked safely.
+     */
+    static void installOrFail(File homeDir) {
         ConfigurationSource delegate = new CatalinaBaseConfigurationSource(homeDir, null);
         DelegatingContextConfigSource wrapped = new DelegatingContextConfigSource(delegate);
         ConfigFileLoader.setSource(wrapped);
-        return ConfigFileLoader.getSource() == wrapped;
+        ConfigurationSource active = ConfigFileLoader.getSource();
+        if (!(active instanceof DelegatingContextConfigSource)) {
+            String activeDesc = active != null ? active.getClass().getName() : "null";
+            throw new IllegalStateException(
+                    "[YonDevTools] Failed to install zero-mutation Tomcat ConfigFileLoader hook: "
+                            + "ConfigFileLoader was already initialized with " + activeDesc
+                            + ". Aborting launch to avoid silently falling back to default child-first classloading."
+            );
+        }
     }
 }

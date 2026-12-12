@@ -1,5 +1,6 @@
 package com.tanner.uap.runtime;
 
+import org.apache.catalina.LifecycleException;
 import org.apache.catalina.loader.ParallelWebappClassLoader;
 
 import java.io.IOException;
@@ -54,6 +55,11 @@ public class DedupParallelWebappClassLoader extends ParallelWebappClassLoader {
     public DedupParallelWebappClassLoader copyWithoutTransformers() {
         DedupParallelWebappClassLoader result = new DedupParallelWebappClassLoader(getParent());
         super.copyStateWithoutTransformers(result);
+        try {
+            result.start();
+        } catch (LifecycleException e) {
+            throw new IllegalStateException(e);
+        }
         return result;
     }
 }

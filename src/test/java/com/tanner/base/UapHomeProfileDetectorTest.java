@@ -4,6 +4,8 @@ import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
 
+import java.io.ByteArrayOutputStream;
+import java.io.DataOutputStream;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
@@ -114,6 +116,157 @@ public class UapHomeProfileDetectorTest {
         UapHomeProfileDetector.UapHomeProfile innerProfile = UapHomeProfileDetector.detect(inner);
         assertEquals(UapHomeProfileDetector.ContainerKind.FBIP_SPRING_BOOT, innerProfile.getContainerKind());
         assertEquals(inner.toAbsolutePath().normalize(), innerProfile.getEffectiveAppRoot());
+    }
+
+    @Test
+    public void detectsClassesOnlyWebAppAsPrimaryCandidateR5() throws Exception {
+        Path home = tempFolder.newFolder("classes-only-home").toPath();
+        writeJar(home.resolve("middleware/tcsrc.jar"),
+                "org/apache/tomcat/util/file/ConfigFileLoader.class",
+                "org/apache/catalina/loader/ParallelWebappClassLoader.class");
+        Files.createDirectories(home.resolve("hotwebs/nccloud/WEB-INF/classes/demo"));
+        Files.write(home.resolve("hotwebs/nccloud/WEB-INF/classes/demo/Patch.class"), new byte[]{1, 2, 3});
+
+        UapHomeProfileDetector.UapHomeProfile profile = UapHomeProfileDetector.detect(home);
+        assertEquals("nccloud", profile.getDefaultActiveWebApp());
+        assertEquals(1, profile.getPrimaryWebApps().size());
+        assertFalse(profile.getPrimaryWebApps().get(0).getHasWebXml());
+        assertTrue(profile.getPrimaryWebApps().get(0).getClassesFileCount() > 0);
+    }
+
+    @Test
+    public void parsesResourceInitorTargetAppWithClassPrecedenceR2() throws Exception {
+        Path home = tempFolder.newFolder("initor-home").toPath();
+        writeJar(home.resolve("middleware/tcsrc.jar"),
+                "org/apache/tomcat/util/file/ConfigFileLoader.class",
+                "org/apache/catalina/loader/ParallelWebappClassLoader.class");
+        writeText(home.resolve("hotwebs/nccloud/WEB-INF/web.xml"), "<web-app>nccloud.framework</web-app>");
+        writeText(home.resolve("hotwebs/fbip/WEB-INF/web.xml"), "<web-app>nccloud.framework</web-app>");
+
+        byte[] nccloudInitorBytes = compileSyntheticResourceInitor("nccloud");
+        writeJarWithBytes(
+                home.resolve("external/lib/pubplatform_baseLevel-1.jar"),
+                "nccloud/framework/core/config/ResourceInitor.class",
+                nccloudInitorBytes
+        );
+
+        UapHomeProfileDetector.ResourceInitorInfo fromJar =
+                UapHomeProfileDetector.detectResourceInitorTargetApp(home, "nccloud");
+        assertNotNull(fromJar);
+        assertEquals("nccloud", fromJar.getTargetAppName());
+        assertTrue(fromJar.getSourceLocation().contains("pubplatform_baseLevel-1.jar"));
+
+        // Adding external/classes/nccloud/framework/core/config/ResourceInitor.class overrides the JAR (like fbip_v81_home)
+        byte[] fbipInitorBytes = compileSyntheticResourceInitor("fbip");
+        Path overrideClass = home.resolve("external/classes/nccloud/framework/core/config/ResourceInitor.class");
+        Files.createDirectories(overrideClass.getParent());
+        Files.write(overrideClass, fbipInitorBytes);
+
+        UapHomeProfileDetector.ResourceInitorInfo fromExtClasses =
+                UapHomeProfileDetector.detectResourceInitorTargetApp(home, "fbip");
+        assertNotNull(fromExtClasses);
+        assertEquals("fbip", fromExtClasses.getTargetAppName());
+        assertEquals("external/classes", fromExtClasses.getSourceLocation());
+    }
+
+    @Test
+    public void detectsSameNameDifferingJarsBetweenWebInfAndExternal() throws Exception {
+        Path home = tempFolder.newFolder("mixed-jars-home").toPath();
+        writeJarWithBytes(home.resolve("hotwebs/nccloud1/WEB-INF/lib/same.jar"), "a.class", new byte[]{1, 2});
+        writeJarWithBytes(home.resolve("external/lib/same.jar"), "a.class", new byte[]{1, 2});
+        writeJarWithBytes(home.resolve("hotwebs/nccloud1/WEB-INF/lib/diff.jar"), "b.class", new byte[]{1, 2, 3});
+        writeJarWithBytes(home.resolve("external/lib/diff.jar"), "b.class", new byte[]{9, 8, 7, 6});
+        writeJarWithBytes(home.resolve("hotwebs/nccloud1/WEB-INF/lib/webonly.jar"), "c.class", new byte[]{5});
+
+        UapHomeProfileDetector.JarConflictSummary summary =
+                UapHomeProfileDetector.detectWebInfExternalJarConflicts(home, "nccloud1");
+        assertEquals(2, summary.getSameNameJarCount());
+        assertEquals(1, summary.getDifferingJarCount());
+        assertTrue(summary.hasConflicts());
+        assertEquals(1, summary.getSampleNames().size());
+        assertEquals("diff.jar", summary.getSampleNames().get(0));
+    }
+
+    private byte[] compileSyntheticResourceInitor(String appName) throws IOException {
+        ByteArrayOutputStream baos = new ByteArrayOutputStream();
+        DataOutputStream dos = new DataOutputStream(baos);
+        dos.writeInt(0xCAFEBABE);
+        dos.writeShort(0);  // minor
+        dos.writeShort(52); // Java 8 major
+        // Constant pool (1..14)
+        dos.writeShort(15);
+        // #1 Utf8 this class name
+        dos.writeByte(1); dos.writeUTF("nccloud/framework/core/config/ResourceInitor");
+        // #2 Class -> #1
+        dos.writeByte(7); dos.writeShort(1);
+        // #3 Utf8 super class name
+        dos.writeByte(1); dos.writeUTF("java/lang/Object");
+        // #4 Class -> #3
+        dos.writeByte(7); dos.writeShort(3);
+        // #5 Utf8 method name
+        dos.writeByte(1); dos.writeUTF("getJarFiles");
+        // #6 Utf8 method descriptor
+        dos.writeByte(1); dos.writeUTF("()[Ljava/io/File;");
+        // #7 Utf8 "Code"
+        dos.writeByte(1); dos.writeUTF("Code");
+        // #8 Utf8 "hotwebs"
+        dos.writeByte(1); dos.writeUTF("hotwebs");
+        // #9 String -> #8
+        dos.writeByte(8); dos.writeShort(8);
+        // #10 Utf8 appName
+        dos.writeByte(1); dos.writeUTF(appName);
+        // #11 String -> #10
+        dos.writeByte(8); dos.writeShort(10);
+        // #12 Utf8 "WEB-INF"
+        dos.writeByte(1); dos.writeUTF("WEB-INF");
+        // #13 String -> #12
+        dos.writeByte(8); dos.writeShort(12);
+        // #14 Utf8 "nccloud" (decoy string like logger name)
+        dos.writeByte(1); dos.writeUTF("nccloud");
+
+        dos.writeShort(0x0021); // public super
+        dos.writeShort(2);      // this_class
+        dos.writeShort(4);      // super_class
+        dos.writeShort(0);      // interfaces
+        dos.writeShort(0);      // fields
+        dos.writeShort(1);      // 1 method: getJarFiles
+        dos.writeShort(0x0002); // private
+        dos.writeShort(5);      // name "getJarFiles"
+        dos.writeShort(6);      // descriptor
+        dos.writeShort(1);      // 1 attribute: Code
+        dos.writeShort(7);      // "Code"
+        byte[] bytecode = new byte[]{
+                0x12, 9,    // ldc "hotwebs"
+                0x57,       // pop
+                0x12, 11,   // ldc appName
+                0x57,       // pop
+                0x12, 13,   // ldc "WEB-INF"
+                0x57,       // pop
+                0x01,       // aconst_null
+                (byte) 0xB0 // areturn
+        };
+        dos.writeInt(2 + 2 + 4 + bytecode.length + 2 + 2);
+        dos.writeShort(2); // max_stack
+        dos.writeShort(1); // max_locals
+        dos.writeInt(bytecode.length);
+        dos.write(bytecode);
+        dos.writeShort(0); // exception_table_length
+        dos.writeShort(0); // attributes_count
+        dos.writeShort(0); // class attributes_count
+        dos.flush();
+        return baos.toByteArray();
+    }
+
+    private static void writeJarWithBytes(Path jarPath, String entryName, byte[] data) throws IOException {
+        Files.createDirectories(jarPath.getParent());
+        try (OutputStream fos = Files.newOutputStream(jarPath);
+             JarOutputStream jos = new JarOutputStream(fos)) {
+            JarEntry entry = new JarEntry(entryName);
+            entry.setTime(0L);
+            jos.putNextEntry(entry);
+            jos.write(data);
+            jos.closeEntry();
+        }
     }
 
     private static void writeText(Path path, String content) throws IOException {

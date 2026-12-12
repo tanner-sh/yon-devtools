@@ -11,6 +11,8 @@ import java.util.Set;
  *
  * <p>Installs the in-memory Tomcat {@code ConfigFileLoader} hook (for Tomcat 8.5 / 9)
  * before delegating directly to {@code ufmiddle.start.tomcat.StartDirectServer.main(args)}.
+ * If hook installation fails on a modern container where delegation was explicitly requested,
+ * launch aborts immediately (fail-fast) rather than silently falling back to child-first loading.
  * On legacy Tomcat 7 containers (such as NC 6.5) where {@code ConfigFileLoader} does not exist,
  * degrades cleanly and delegates straight to the target main class.</p>
  */
@@ -24,7 +26,7 @@ public final class UapDebugBootstrapMain {
     }
 
     public static void main(String[] args) throws Throwable {
-        installHooksIfSupported();
+        installHooksOrFail();
         String targetMain = System.getProperty(
                 UapRuntimeConstants.PROP_TARGET_MAIN,
                 UapRuntimeConstants.DEFAULT_TARGET_MAIN
@@ -35,7 +37,7 @@ public final class UapDebugBootstrapMain {
         invokeTargetMain(targetMain.trim(), args);
     }
 
-    static boolean installHooksIfSupported() {
+    static boolean installHooksOrFail() {
         Set<String> delegateApps = UapRuntimeConstants.parseAppList(
                 System.getProperty(UapRuntimeConstants.PROP_DELEGATE_APPS)
         );
@@ -48,14 +50,10 @@ public final class UapDebugBootstrapMain {
             return false;
         }
         File homeDir = resolveHomeDir();
-        boolean installed = Tomcat85HookInstaller.install(homeDir);
-        if (installed) {
-            System.out.println("[YonDevTools] Zero-mutation UAP debug hook active for apps="
-                    + delegateApps + ", home=" + homeDir.getAbsolutePath());
-        } else {
-            System.out.println("[YonDevTools] Warning: ConfigFileLoader source was already initialized before bootstrap.");
-        }
-        return installed;
+        Tomcat85HookInstaller.installOrFail(homeDir);
+        System.out.println("[YonDevTools] Zero-mutation UAP debug hook active for apps="
+                + delegateApps + ", home=" + homeDir.getAbsolutePath());
+        return true;
     }
 
     static boolean hasModernTomcatApis() {

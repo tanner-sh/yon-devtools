@@ -64,6 +64,20 @@ class UapProjectEnvironment : PersistentStateComponent<Element> {
     var activeWebApp: String = ""
         get() = blankToEmpty(field)
 
+    /**
+     * Snapshot of the Home / WebApp / mode that most recently completed project library sync successfully.
+     * Used by pre-launch consistency checks to block launches when the user switched apps/Home and chose
+     * "sync later".
+     */
+    var lastSyncedHomePath: String = ""
+        get() = blankToEmpty(field)
+
+    var lastSyncedWebApp: String = ""
+        get() = blankToEmpty(field)
+
+    var lastSyncedZeroMutationMode: String = ""
+        get() = blankToEmpty(field)
+
     @Volatile
     private var stateLoaded = false
     private val legacyMigrationChecked = AtomicBoolean(false)
@@ -83,6 +97,9 @@ class UapProjectEnvironment : PersistentStateComponent<Element> {
         element.setAttribute(ATTR_DEVELOPER, developer)
         element.setAttribute(ATTR_ZERO_MUTATION_MODE, zeroMutationMode.toString())
         element.setAttribute(ATTR_ACTIVE_WEB_APP, activeWebApp)
+        element.setAttribute(ATTR_LAST_SYNCED_HOME_PATH, lastSyncedHomePath)
+        element.setAttribute(ATTR_LAST_SYNCED_WEB_APP, lastSyncedWebApp)
+        element.setAttribute(ATTR_LAST_SYNCED_ZERO_MUTATION_MODE, lastSyncedZeroMutationMode)
         return element
     }
 
@@ -112,6 +129,9 @@ class UapProjectEnvironment : PersistentStateComponent<Element> {
             zeroMutationAttr.toBoolean()
         }
         this.activeWebApp = attrOrEmpty(element, ATTR_ACTIVE_WEB_APP)
+        this.lastSyncedHomePath = attrOrEmpty(element, ATTR_LAST_SYNCED_HOME_PATH)
+        this.lastSyncedWebApp = attrOrEmpty(element, ATTR_LAST_SYNCED_WEB_APP)
+        this.lastSyncedZeroMutationMode = attrOrEmpty(element, ATTR_LAST_SYNCED_ZERO_MUTATION_MODE)
     }
 
     private fun migrateLegacyStorageIfNeeded(project: Project) {
@@ -185,6 +205,9 @@ class UapProjectEnvironment : PersistentStateComponent<Element> {
         private const val ATTR_DEVELOPER = "developer"
         private const val ATTR_ZERO_MUTATION_MODE = "zeroMutationMode"
         private const val ATTR_ACTIVE_WEB_APP = "activeWebApp"
+        private const val ATTR_LAST_SYNCED_HOME_PATH = "lastSyncedHomePath"
+        private const val ATTR_LAST_SYNCED_WEB_APP = "lastSyncedWebApp"
+        private const val ATTR_LAST_SYNCED_ZERO_MUTATION_MODE = "lastSyncedZeroMutationMode"
 
         @JvmStatic
         fun getInstance(project: Project?): UapProjectEnvironment? {

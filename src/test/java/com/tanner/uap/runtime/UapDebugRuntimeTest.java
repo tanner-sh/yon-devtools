@@ -4,8 +4,10 @@ import com.tanner.debug.util.UapDebugRuntimeLocator;
 import org.apache.catalina.Context;
 import org.apache.catalina.Lifecycle;
 import org.apache.catalina.LifecycleEvent;
+import org.apache.catalina.LifecycleException;
 import org.apache.catalina.Loader;
 import org.apache.catalina.loader.WebappLoader;
+import org.apache.tomcat.util.file.ConfigFileLoader;
 import org.apache.tomcat.util.file.ConfigurationSource;
 import org.junit.Rule;
 import org.junit.Test;
@@ -13,8 +15,10 @@ import org.junit.rules.TemporaryFolder;
 
 import java.io.ByteArrayInputStream;
 import java.io.DataInputStream;
+import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
+import java.lang.reflect.Field;
 import java.net.URI;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
@@ -34,6 +38,7 @@ import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
+import static org.junit.Assert.fail;
 
 public class UapDebugRuntimeTest {
 
@@ -144,6 +149,56 @@ public class UapDebugRuntimeTest {
         // Non-target /fs context stays strictly untouched (default child-first)
         assertFalse(fsCtx.delegate);
         assertNull(fsCtx.loader);
+
+        // R3: AFTER_START_EVENT verifies loader.delegate==true and DedupParallelWebappClassLoader
+        wl.setClassLoader(new DedupParallelWebappClassLoader(getClass().getClassLoader()));
+        listener.lifecycleEvent(new LifecycleEvent(nccloudCtx, Lifecycle.AFTER_START_EVENT, null));
+
+        // If something silently reverted classloader or delegate, AFTER_START_EVENT fails fast
+        wl.setClassLoader(getClass().getClassLoader());
+        try {
+            listener.lifecycleEvent(new LifecycleEvent(nccloudCtx, Lifecycle.AFTER_START_EVENT, null));
+            fail("Expected IllegalStateException when active classloader is not DedupParallelWebappClassLoader");
+        } catch (IllegalStateException expected) {
+            assertTrue(expected.getMessage().contains("DedupParallelWebappClassLoader"));
+        }
+    }
+
+    @Test
+    public void bootstrapFailsFastWhenConfigFileLoaderWasPreInitialized() throws Exception {
+        Field sourceField = ConfigFileLoader.class.getDeclaredField("source");
+        sourceField.setAccessible(true);
+        Object previous = sourceField.get(null);
+        try {
+            sourceField.set(null, ConfigurationSource.DEFAULT);
+            try {
+                Tomcat85HookInstaller.installOrFail(new File("."));
+                fail("Expected IllegalStateException when ConfigFileLoader is already initialized");
+            } catch (IllegalStateException expected) {
+                assertTrue(expected.getMessage().contains("ConfigFileLoader was already initialized"));
+            }
+        } finally {
+            sourceField.set(null, previous);
+        }
+    }
+
+    @Test
+    public void copyWithoutTransformersReturnsStartedDedupLoaderThatCanReadAndStop() throws Exception {
+        DedupParallelWebappClassLoader original = new DedupParallelWebappClassLoader(getClass().getClassLoader());
+        original.start();
+        DedupParallelWebappClassLoader copy = original.copyWithoutTransformers();
+        try {
+            assertTrue("Cloned loader must already be started (R4)", copy.isStubStarted());
+            // Must not throw IllegalStateException on getResources
+            Enumeration<URL> resources = copy.getResources("META-INF/MANIFEST.MF");
+            assertNotNull(resources);
+        } finally {
+            copy.stop();
+            copy.destroy();
+            original.stop();
+            original.destroy();
+        }
+        assertFalse(copy.isStubStarted());
     }
 
     @Test
@@ -215,6 +270,18 @@ public class UapDebugRuntimeTest {
         @Override
         public ClassLoader getParentClassLoader() {
             return FakeContext.class.getClassLoader();
+        }
+
+        @Override
+        public void start() throws LifecycleException {
+        }
+
+        @Override
+        public void stop() throws LifecycleException {
+        }
+
+        @Override
+        public void destroy() throws LifecycleException {
         }
     }
 }

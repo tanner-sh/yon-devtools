@@ -1,5 +1,7 @@
 package org.apache.catalina.loader;
 
+import org.apache.catalina.LifecycleException;
+
 public class ParallelWebappClassLoader extends WebappClassLoaderBase {
 
     public ParallelWebappClassLoader() {
@@ -14,6 +16,11 @@ public class ParallelWebappClassLoader extends WebappClassLoaderBase {
     public ParallelWebappClassLoader copyWithoutTransformers() {
         ParallelWebappClassLoader result = new ParallelWebappClassLoader(getParent());
         super.copyStateWithoutTransformers(result);
+        try {
+            result.start();
+        } catch (LifecycleException e) {
+            throw new IllegalStateException(e);
+        }
         return result;
     }
 }

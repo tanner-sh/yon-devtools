@@ -6,6 +6,7 @@ public class WebappLoader implements Loader {
     private boolean delegate;
     private String loaderClass = ParallelWebappClassLoader.class.getName();
     private ClassLoader parentClassLoader;
+    private ClassLoader classLoader;
 
     public WebappLoader() {
         this(null);
@@ -13,6 +14,15 @@ public class WebappLoader implements Loader {
 
     public WebappLoader(ClassLoader parent) {
         this.parentClassLoader = parent;
+    }
+
+    @Override
+    public ClassLoader getClassLoader() {
+        return classLoader;
+    }
+
+    public void setClassLoader(ClassLoader classLoader) {
+        this.classLoader = classLoader;
     }
 
     @Override
