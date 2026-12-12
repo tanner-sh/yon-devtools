@@ -425,4 +425,70 @@ public class UapNativeUiComponentsTest extends BasePlatformTestCase {
             dsComponent.dispose();
         }
     }
+
+    public void testOpenHomeButtonInConfigPanelAndClassicMenuLayout() throws Exception {
+        UapProjectEnvironment env = UapProjectEnvironment.getInstance(getProject());
+        assertNotNull(env);
+        String prevHome = env.getUapHomePath();
+        Path tempHome = Files.createTempDirectory("uap-open-home-btn-");
+        Path regularFile = Files.createTempFile("uap-open-home-file-", ".txt");
+        UapDevConfigPanel panel = null;
+        try {
+            env.setUapHomePath("");
+            panel = new UapDevConfigPanel(getProject(), true);
+            java.util.List<java.io.File> openedDirs = new java.util.ArrayList<>();
+            panel.setDirectoryOpenerForTest(openedDirs::add);
+
+            assertFalse("Open NC Home button must be disabled when path is blank", panel.getOpenHomeBtn().isEnabled());
+
+            // Non-existent path enables button, clicking must not open directory
+            panel.getHomeBrowseField().setText(tempHome.resolve("does-not-exist").toString());
+            assertTrue(panel.getOpenHomeBtn().isEnabled());
+            panel.getOpenHomeBtn().doClick();
+            assertTrue("Non-existent path must not invoke directory opener", openedDirs.isEmpty());
+
+            // Regular file must not open directory
+            panel.getHomeBrowseField().setText(regularFile.toString());
+            panel.getOpenHomeBtn().doClick();
+            assertTrue("Regular file must not invoke directory opener", openedDirs.isEmpty());
+
+            // Valid directory opens exactly that directory
+            panel.getHomeBrowseField().setText(tempHome.toString());
+            panel.getOpenHomeBtn().doClick();
+            assertEquals(1, openedDirs.size());
+            assertEquals(tempHome.toFile(), openedDirs.get(0));
+
+            // Clearing text disables button again
+            panel.getHomeBrowseField().setText("   ");
+            assertFalse(panel.getOpenHomeBtn().isEnabled());
+
+            // Classic menu keeps Open NC Home & Clear Client Cache, delegates SysConfig to panel while keeping action registered
+            com.intellij.openapi.actionSystem.ActionManager actionManager =
+                    com.intellij.openapi.actionSystem.ActionManager.getInstance();
+            assertNotNull("dev.runsysconfig must remain registered for Search Everywhere",
+                    actionManager.getAction("dev.runsysconfig"));
+            com.intellij.openapi.actionSystem.DefaultActionGroup classicGroup =
+                    (com.intellij.openapi.actionSystem.DefaultActionGroup) actionManager.getAction("dev.classic.group");
+            assertNotNull(classicGroup);
+            java.util.Set<String> childIds = new java.util.HashSet<>();
+            for (com.intellij.openapi.actionSystem.AnAction child : classicGroup.getChildActionsOrStubs()) {
+                String id = actionManager.getId(child);
+                if (id != null) {
+                    childIds.add(id);
+                }
+            }
+            assertTrue(childIds.contains("dev.config"));
+            assertTrue(childIds.contains("dev.openuaphome"));
+            assertTrue(childIds.contains("dev.clearclientcache"));
+            assertFalse("dev.runsysconfig should not duplicate the panel button in dev.classic.group",
+                    childIds.contains("dev.runsysconfig"));
+        } finally {
+            if (panel != null) {
+                Disposer.dispose(panel);
+            }
+            env.setUapHomePath(prevHome);
+            Files.deleteIfExists(regularFile);
+            Files.deleteIfExists(tempHome);
+        }
+    }
 }

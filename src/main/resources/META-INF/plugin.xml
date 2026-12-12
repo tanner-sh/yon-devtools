@@ -194,7 +194,6 @@
                popup="true">
             <reference id="dev.config"/>
             <reference id="dev.openuaphome"/>
-            <reference id="dev.runsysconfig"/>
             <reference id="dev.clearclientcache"/>
             <separator/>
             <reference id="dev.script.export"/>

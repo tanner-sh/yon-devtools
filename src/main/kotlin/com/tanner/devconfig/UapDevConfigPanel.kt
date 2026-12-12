@@ -1,6 +1,7 @@
 package com.tanner.devconfig
 
 import com.intellij.icons.AllIcons
+import com.intellij.ide.actions.RevealFileAction
 import com.intellij.openapi.Disposable
 import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.application.ModalityState
@@ -67,6 +68,13 @@ class UapDevConfigPanel(
         font = JBUI.Fonts.smallFont()
     }
 
+    val openHomeBtn = JButton(AllIcons.Actions.MenuOpen).apply {
+        toolTipText = "在系统文件管理器中打开当前 NC Home 目录"
+        accessibleContext.accessibleName = "打开 NC Home 目录"
+        isFocusable = false
+        margin = JBUI.insets(2, 6)
+        isEnabled = false
+    }
     val setLibBtn = JButton("同步类路径")
     val activeWebAppCombo = ComboBox<String>().apply {
         isEditable = false
@@ -117,6 +125,7 @@ class UapDevConfigPanel(
 
     val component: JPanel
     var isLibSynced: Boolean = false
+    private var directoryOpener: (File) -> Unit = { dir -> RevealFileAction.openDirectory(dir) }
 
     private data class HomeInspectionSnapshot(
         val homePath: String,
@@ -178,6 +187,7 @@ class UapDevConfigPanel(
             group("NC Home 环境") {
                 row("主目录：") {
                     cell(homeBrowseField).align(AlignX.FILL).resizableColumn()
+                    cell(openHomeBtn)
                     cell(setLibBtn)
                 }
                 row("调试应用：") {
@@ -204,6 +214,10 @@ class UapDevConfigPanel(
             if (tabbedPane.selectedIndex == 1) {
                 loadModulesAsync(force = false)
             }
+        }
+
+        openHomeBtn.addActionListener {
+            openCurrentHomeDirectory()
         }
 
         setLibBtn.addActionListener {
@@ -251,6 +265,7 @@ class UapDevConfigPanel(
 
         homeBrowseField.textField.document.addDocumentListener(object : DocumentAdapter() {
             override fun textChanged(event: DocumentEvent) {
+                updateOpenHomeButtonState()
                 dataSourceComponent.cancelPendingLoad()
                 invalidateModules()
                 isLibSynced = false
@@ -276,6 +291,38 @@ class UapDevConfigPanel(
 
         mustTablePanel.addCheckStateListener { _, _ -> markModulesDirtyIfInteractive() }
         selTablePanel.addCheckStateListener { _, _ -> markModulesDirtyIfInteractive() }
+    }
+
+    private fun updateOpenHomeButtonState() {
+        openHomeBtn.isEnabled = homeBrowseField.text.trim().isNotEmpty()
+    }
+
+    fun setDirectoryOpenerForTest(opener: java.util.function.Consumer<File>) {
+        directoryOpener = { dir -> opener.accept(dir) }
+    }
+
+    private fun openCurrentHomeDirectory() {
+        val homePath = homeBrowseField.text.trim()
+        if (homePath.isEmpty()) {
+            val msg = "请先选择 NC Home 目录"
+            if (openHomeBtn.isShowing) {
+                UapNotifications.showInlineBalloon(openHomeBtn, msg, MessageType.WARNING)
+            } else {
+                UapNotifications.notifyMissingNcHome(project, msg)
+            }
+            return
+        }
+        val homeDir = File(homePath)
+        if (!homeDir.isDirectory) {
+            val msg = "当前配置的 NC Home 目录不存在：$homePath"
+            if (openHomeBtn.isShowing) {
+                UapNotifications.showInlineBalloon(openHomeBtn, msg, MessageType.ERROR)
+            } else {
+                UapNotifications.notifyMissingNcHome(project, msg)
+            }
+            return
+        }
+        directoryOpener(homeDir)
     }
 
     private fun markDataSourceDirtyIfInteractive() {
@@ -710,6 +757,7 @@ class UapDevConfigPanel(
         try {
             val environment = UapProjectEnvironment.getInstance(project)
             homeBrowseField.text = environment?.uapHomePath.orEmpty()
+            updateOpenHomeButtonState()
             mustTablePanel.clearRows()
             selTablePanel.clearRows()
             dataSourceDirty = false
