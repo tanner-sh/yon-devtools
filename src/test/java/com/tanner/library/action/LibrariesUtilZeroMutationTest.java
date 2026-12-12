@@ -116,6 +116,49 @@ public class LibrariesUtilZeroMutationTest {
         assertEquals(1, paths.get(ClassPathConstantUtil.PATH_NAME_RESOURCES).size());
     }
 
+    @Test
+    public void resolvesRecursiveJarDirectoriesInLinearTimeWithoutFalsePrefixMatches() {
+        String flatDir = "file:///opt/nchome/modules/a/lib";
+        String recursiveDir = "file:///opt/nchome/modules/b/lib";
+        String deepRecursiveDir = "file:///opt/nchome/modules/c/lib/";
+        String siblingDir = "file:///opt/nchome/modules/a/lib2";
+
+        List<String> jarDirs = List.of(flatDir, recursiveDir, deepRecursiveDir, siblingDir);
+        List<String> expandedFiles = List.of(
+                "jar:///opt/nchome/modules/a/lib/direct.jar!/",
+                "jar:///opt/nchome/modules/a/lib2/sub/nested.jar!/",
+                "jar:///opt/nchome/modules/b/lib/nested/inner.jar!/",
+                "jar:///opt/nchome/modules/c/lib/l1/l2/deep.jar!/"
+        );
+
+        java.util.Set<String> recursive = LibrariesUtil.resolveRecursiveJarDirUrls$yon_devtools(jarDirs, expandedFiles);
+        assertFalse("Flat direct JAR must not mark jar-directory as recursive", recursive.contains(flatDir));
+        assertTrue("Nested JAR in sibling /lib2 must mark /lib2, not /lib", recursive.contains(siblingDir));
+        assertTrue(recursive.contains(recursiveDir));
+        assertTrue(recursive.contains(deepRecursiveDir));
+
+        // Large NCC-scale benchmark: 1,200 jar directories x 6,000 expanded JARs must run in linear time (< 500ms)
+        List<String> manyDirs = new java.util.ArrayList<>(1200);
+        List<String> manyFiles = new java.util.ArrayList<>(6000);
+        for (int i = 0; i < 1200; i++) {
+            String dir = "file:///opt/ncc2005_home/modules/mod_" + i + "/lib";
+            manyDirs.add(dir);
+            for (int j = 0; j < 5; j++) {
+                if (i == 999 && j == 4) {
+                    manyFiles.add("jar:///opt/ncc2005_home/modules/mod_" + i + "/lib/sub/deep_" + j + ".jar!/");
+                } else {
+                    manyFiles.add("jar:///opt/ncc2005_home/modules/mod_" + i + "/lib/pkg_" + j + ".jar!/");
+                }
+            }
+        }
+        long startNs = System.nanoTime();
+        java.util.Set<String> largeRecursive = LibrariesUtil.resolveRecursiveJarDirUrls$yon_devtools(manyDirs, manyFiles);
+        long elapsedMs = (System.nanoTime() - startNs) / 1_000_000L;
+
+        assertEquals(java.util.Set.of("file:///opt/ncc2005_home/modules/mod_999/lib"), largeRecursive);
+        assertTrue("Expected linear-time resolution (< 500ms) for 1200x6000 roots, took " + elapsedMs + "ms", elapsedMs < 500L);
+    }
+
     private static Map<String, String> snapshotTree(Path root) throws Exception {
         Map<String, String> result = new TreeMap<>();
         try (Stream<Path> walk = Files.walk(root)) {

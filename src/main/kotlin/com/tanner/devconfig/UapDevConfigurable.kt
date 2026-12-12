@@ -17,6 +17,7 @@ class UapDevConfigurable(private val project: Project) : SearchableConfigurable 
     }
 
     private var configPanel: UapDevConfigPanel? = null
+    private var skipInitialReset: Boolean = false
 
     override fun getId(): String = CONFIGURABLE_ID
 
@@ -25,6 +26,7 @@ class UapDevConfigurable(private val project: Project) : SearchableConfigurable 
     override fun createComponent(): JComponent {
         val panel = UapDevConfigPanel(project, embeddedInSettings = true)
         configPanel = panel
+        skipInitialReset = true
         return panel.component
     }
 
@@ -32,14 +34,20 @@ class UapDevConfigurable(private val project: Project) : SearchableConfigurable 
 
     @Throws(ConfigurationException::class)
     override fun apply() {
+        skipInitialReset = false
         configPanel?.applyFromConfigurable()
     }
 
     override fun reset() {
+        if (skipInitialReset) {
+            skipInitialReset = false
+            return
+        }
         configPanel?.reset()
     }
 
     override fun disposeUIResources() {
+        skipInitialReset = false
         configPanel?.let { Disposer.dispose(it) }
         configPanel = null
     }

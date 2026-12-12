@@ -716,12 +716,10 @@ class UapDevConfigPanel(
             modulesDirty = false
             isLibSynced = false
             manualSyncedUnsavedChange = false
-            savedLibrarySnapshot = LibrariesUtil.snapshotProjectLibraries(project)
-            savedSyncedSnapshot = Triple(
-                environment?.lastSyncedHomePath.orEmpty(),
-                environment?.lastSyncedWebApp.orEmpty(),
-                environment?.lastSyncedZeroMutationMode.orEmpty()
-            )
+            // Snapshot lazily right before any library mutation (setLibBtn / persistHomeBinding)
+            // so simply opening or resetting UAP Settings never blocks EDT.
+            savedLibrarySnapshot = null
+            savedSyncedSnapshot = null
         } finally {
             suppressModifyTracking = false
         }
@@ -839,12 +837,8 @@ class UapDevConfigPanel(
         }
         if (classpathChanged) {
             manualSyncedUnsavedChange = false
-            savedLibrarySnapshot = LibrariesUtil.snapshotProjectLibraries(project)
-            savedSyncedSnapshot = Triple(
-                environment?.lastSyncedHomePath.orEmpty(),
-                environment?.lastSyncedWebApp.orEmpty(),
-                environment?.lastSyncedZeroMutationMode.orEmpty()
-            )
+            savedLibrarySnapshot = null
+            savedSyncedSnapshot = null
         }
         if (alsoSaveModules && isModulesInitialized) {
             TableModelUtil.saveModuleConfig(project, mustTablePanel.model, selTablePanel.model)

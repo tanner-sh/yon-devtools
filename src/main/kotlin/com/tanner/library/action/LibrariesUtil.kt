@@ -9,7 +9,6 @@ import com.intellij.openapi.roots.libraries.Library
 import com.intellij.openapi.roots.libraries.LibraryTablesRegistrar
 import com.intellij.openapi.util.Computable
 import com.intellij.openapi.util.text.StringUtil
-import com.intellij.openapi.vfs.VfsUtilCore
 import com.intellij.openapi.vfs.VirtualFileManager
 import com.tanner.base.BusinessException
 import com.tanner.base.ClassPathConstantUtil
@@ -34,16 +33,88 @@ object LibrariesUtil {
         val existingNames: Set<String>
     )
 
-    private fun isJarDirectoryRecursive(lib: Library, dirUrl: String, rootType: OrderRootType): Boolean {
-        if (!lib.isJarDirectory(dirUrl, rootType)) return false
-        val dirVf = VirtualFileManager.getInstance().findFileByUrl(dirUrl) ?: return false
-        for (file in lib.getFiles(rootType)) {
-            val localFile = VfsUtilCore.getVirtualFileForJar(file) ?: file
-            if (localFile != dirVf && VfsUtilCore.isAncestor(dirVf, localFile, true) && localFile.parent != dirVf) {
-                return true
+    internal fun normalizeRootLocalPath(url: String): String {
+        val extracted = VirtualFileManager.extractPath(url).substringBefore("!/").replace('\\', '/')
+        return if (extracted.length > 1) extracted.trimEnd('/') else extracted
+    }
+
+    private fun parentLocalPath(normalizedPath: String): String? {
+        val idx = normalizedPath.lastIndexOf('/')
+        if (idx < 0) return null
+        return if (idx == 0) {
+            if (normalizedPath.length > 1) "/" else null
+        } else {
+            normalizedPath.substring(0, idx)
+        }
+    }
+
+    /**
+     * Determines in O(D + F) pure string operations (zero VFS lookups) which jar-directory URLs in [jarDirUrls]
+     * were added recursively (i.e. at least one expanded file in [expandedFileUrls] resides in a strict subdirectory
+     * below that jar-directory).
+     */
+    @JvmStatic
+    internal fun resolveRecursiveJarDirUrls(
+        jarDirUrls: List<String>,
+        expandedFileUrls: List<String>
+    ): Set<String> {
+        if (jarDirUrls.isEmpty() || expandedFileUrls.isEmpty()) return emptySet()
+        val dirPathToUrls = HashMap<String, MutableList<String>>(jarDirUrls.size * 2)
+        var minDirLen = Int.MAX_VALUE
+        for (dirUrl in jarDirUrls) {
+            val normDir = normalizeRootLocalPath(dirUrl)
+            if (normDir.isEmpty()) continue
+            if (normDir.length < minDirLen) minDirLen = normDir.length
+            dirPathToUrls.computeIfAbsent(normDir) { ArrayList(1) }.add(dirUrl)
+        }
+        if (dirPathToUrls.isEmpty()) return emptySet()
+
+        val recursiveUrls = HashSet<String>()
+        for (fileUrl in expandedFileUrls) {
+            val localPath = normalizeRootLocalPath(fileUrl)
+            val immediateParent = parentLocalPath(localPath) ?: continue
+            var ancestor = parentLocalPath(immediateParent)
+            while (ancestor != null && ancestor.length >= minDirLen) {
+                val matched = dirPathToUrls[ancestor]
+                if (matched != null) {
+                    recursiveUrls.addAll(matched)
+                    if (recursiveUrls.size == jarDirUrls.size) {
+                        return recursiveUrls
+                    }
+                }
+                ancestor = parentLocalPath(ancestor)
             }
         }
-        return false
+        return recursiveUrls
+    }
+
+    private fun snapshotRootEntries(lib: Library, rootType: OrderRootType): List<LibraryRootEntry> {
+        val urls = lib.getUrls(rootType)
+        if (urls.isEmpty()) return emptyList()
+        val jarDirUrls = ArrayList<String>()
+        val jarDirFlags = BooleanArray(urls.size)
+        for (i in urls.indices) {
+            val isJarDir = lib.isJarDirectory(urls[i], rootType)
+            jarDirFlags[i] = isJarDir
+            if (isJarDir) {
+                jarDirUrls.add(urls[i])
+            }
+        }
+        val recursiveJarDirs = if (jarDirUrls.isNotEmpty()) {
+            val expandedUrls = lib.getFiles(rootType).map { it.url }
+            resolveRecursiveJarDirUrls(jarDirUrls, expandedUrls)
+        } else {
+            emptySet()
+        }
+        return List(urls.size) { i ->
+            val url = urls[i]
+            val isJarDir = jarDirFlags[i]
+            LibraryRootEntry(
+                url = url,
+                isJarDirectory = isJarDir,
+                isRecursive = isJarDir && url in recursiveJarDirs
+            )
+        }
     }
 
     /**
@@ -63,23 +134,8 @@ object LibrariesUtil {
                 val lib = table.getLibraryByName(name)
                 if (lib != null) {
                     existing.add(name)
-                    val classEntries = lib.getUrls(OrderRootType.CLASSES).map { url ->
-                        val isJarDir = lib.isJarDirectory(url, OrderRootType.CLASSES)
-                        LibraryRootEntry(
-                            url = url,
-                            isJarDirectory = isJarDir,
-                            isRecursive = isJarDir && isJarDirectoryRecursive(lib, url, OrderRootType.CLASSES)
-                        )
-                    }
-                    val sourceEntries = lib.getUrls(OrderRootType.SOURCES).map { url ->
-                        val isJarDir = lib.isJarDirectory(url, OrderRootType.SOURCES)
-                        LibraryRootEntry(
-                            url = url,
-                            isJarDirectory = isJarDir,
-                            isRecursive = isJarDir && isJarDirectoryRecursive(lib, url, OrderRootType.SOURCES)
-                        )
-                    }
-                    roots[name] = classEntries to sourceEntries
+                    roots[name] = snapshotRootEntries(lib, OrderRootType.CLASSES) to
+                        snapshotRootEntries(lib, OrderRootType.SOURCES)
                 }
             }
             LibraryRootsSnapshot(libraryRoots = roots, existingNames = existing)
