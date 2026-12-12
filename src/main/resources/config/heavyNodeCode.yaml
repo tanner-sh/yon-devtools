@@ -30,25 +30,30 @@
   sql: select * from pub_vochange_s_upgrade where pk_vochange in ( select pk_vochange from pub_vochange where (src_billtype in ( select pk_billtypecode from bd_billtype where  nodecode in (?)) or dest_billtype in ( select pk_billtypecode from bd_billtype where  nodecode in (?))))
 - tableName: pub_vochange
   sql: select * from pub_vochange where (src_billtype in ( select pk_billtypecode from bd_billtype where  nodecode in (?)) or dest_billtype in ( select pk_billtypecode from bd_billtype where  nodecode in (?)))
-#系统模版分配基准表
-- tableName: pub_systemplate_base
-  sql: select * from pub_systemplate_base where funnode in (?)
-#系统分配模板
-- tableName: pub_systemplate
-  sql: select * from pub_systemplate where funnode in (?)
-#单据模板
+#单据模板（须先于 pub_systemplate 删除，确保仅通过分配表关联的模板可被子查询定位）
 - tableName: pub_billtemplet_b
   sql: select * from pub_billtemplet_b where pk_billtemplet in (SELECT DISTINCT pk_billtemplet FROM (SELECT templateid pk_billtemplet FROM pub_systemplate WHERE funnode IN (?) AND (dr = 0 OR dr IS NULL) AND tempstyle = 0 UNION ALL SELECT pk_billtemplet FROM pub_billtemplet WHERE (nodecode = ? OR pk_billtypecode = ?) AND (dr = 0 OR dr IS NULL)) t_tpl)
+  deleteOnlySql: select * from pub_billtemplet_b where pk_billtemplet in (SELECT DISTINCT pk_billtemplet FROM (SELECT templateid pk_billtemplet FROM pub_systemplate WHERE funnode IN (?) AND (dr = 0 OR dr IS NULL) AND tempstyle = 0 UNION ALL SELECT pk_billtemplet FROM pub_billtemplet WHERE (nodecode = ? OR pk_billtypecode = ?) AND (dr = 0 OR dr IS NULL)) t_tpl) and pk_billtemplet not in (SELECT DISTINCT templateid FROM pub_systemplate WHERE funnode <> ? AND (dr = 0 OR dr IS NULL) AND tempstyle = 0 AND templateid IS NOT NULL)
 - tableName: pub_billtemplet_t
   sql: select * from pub_billtemplet_t where pk_billtemplet in (SELECT DISTINCT pk_billtemplet FROM (SELECT templateid pk_billtemplet FROM pub_systemplate WHERE funnode IN (?) AND (dr = 0 OR dr IS NULL) AND tempstyle = 0 UNION ALL SELECT pk_billtemplet FROM pub_billtemplet WHERE (nodecode = ? OR pk_billtypecode = ?) AND (dr = 0 OR dr IS NULL)) t_tpl)
+  deleteOnlySql: select * from pub_billtemplet_t where pk_billtemplet in (SELECT DISTINCT pk_billtemplet FROM (SELECT templateid pk_billtemplet FROM pub_systemplate WHERE funnode IN (?) AND (dr = 0 OR dr IS NULL) AND tempstyle = 0 UNION ALL SELECT pk_billtemplet FROM pub_billtemplet WHERE (nodecode = ? OR pk_billtypecode = ?) AND (dr = 0 OR dr IS NULL)) t_tpl) and pk_billtemplet not in (SELECT DISTINCT templateid FROM pub_systemplate WHERE funnode <> ? AND (dr = 0 OR dr IS NULL) AND tempstyle = 0 AND templateid IS NOT NULL)
 - tableName: pub_billtemplet
   sql: select * from pub_billtemplet where pk_billtemplet in (SELECT DISTINCT pk_billtemplet FROM (SELECT templateid pk_billtemplet FROM pub_systemplate WHERE funnode IN (?) AND (dr = 0 OR dr IS NULL) AND tempstyle = 0 UNION ALL SELECT pk_billtemplet FROM pub_billtemplet WHERE (nodecode = ? OR pk_billtypecode = ?) AND (dr = 0 OR dr IS NULL)) t_tpl)
+  deleteOnlySql: select * from pub_billtemplet where pk_billtemplet in (SELECT DISTINCT pk_billtemplet FROM (SELECT templateid pk_billtemplet FROM pub_systemplate WHERE funnode IN (?) AND (dr = 0 OR dr IS NULL) AND tempstyle = 0 UNION ALL SELECT pk_billtemplet FROM pub_billtemplet WHERE (nodecode = ? OR pk_billtypecode = ?) AND (dr = 0 OR dr IS NULL)) t_tpl) and pk_billtemplet not in (SELECT DISTINCT templateid FROM pub_systemplate WHERE funnode <> ? AND (dr = 0 OR dr IS NULL) AND tempstyle = 0 AND templateid IS NOT NULL)
 #查询条件
 - tableName: pub_query_condition
   sql: select * from pub_query_condition where pk_templet in (SELECT DISTINCT id FROM (SELECT templateid id FROM pub_systemplate WHERE funnode IN (?) AND (dr = 0 OR dr IS NULL) AND tempstyle = 1 UNION ALL SELECT id FROM pub_query_templet WHERE node_code IN (?) AND (dr = 0 OR dr IS NULL)) t_tpl)
+  deleteOnlySql: select * from pub_query_condition where pk_templet in (SELECT DISTINCT id FROM (SELECT templateid id FROM pub_systemplate WHERE funnode IN (?) AND (dr = 0 OR dr IS NULL) AND tempstyle = 1 UNION ALL SELECT id FROM pub_query_templet WHERE node_code IN (?) AND (dr = 0 OR dr IS NULL)) t_tpl) and pk_templet not in (SELECT DISTINCT templateid FROM pub_systemplate WHERE funnode <> ? AND (dr = 0 OR dr IS NULL) AND tempstyle = 1 AND templateid IS NOT NULL)
 #查询模版
 - tableName: pub_query_templet
   sql: select * from pub_query_templet where id in (SELECT DISTINCT id FROM (SELECT templateid id FROM pub_systemplate WHERE funnode IN (?) AND (dr = 0 OR dr IS NULL) AND tempstyle = 1 UNION ALL SELECT id FROM pub_query_templet WHERE node_code IN (?) AND (dr = 0 OR dr IS NULL)) t_tpl)
+  deleteOnlySql: select * from pub_query_templet where id in (SELECT DISTINCT id FROM (SELECT templateid id FROM pub_systemplate WHERE funnode IN (?) AND (dr = 0 OR dr IS NULL) AND tempstyle = 1 UNION ALL SELECT id FROM pub_query_templet WHERE node_code IN (?) AND (dr = 0 OR dr IS NULL)) t_tpl) and id not in (SELECT DISTINCT templateid FROM pub_systemplate WHERE funnode <> ? AND (dr = 0 OR dr IS NULL) AND tempstyle = 1 AND templateid IS NOT NULL)
+#系统模版分配基准表（后于单据/查询模板删除）
+- tableName: pub_systemplate_base
+  sql: select * from pub_systemplate_base where funnode in (?)
+#系统分配模板（后于单据/查询模板删除）
+- tableName: pub_systemplate
+  sql: select * from pub_systemplate where funnode in (?)
 #打印模板
 - tableName: pub_print_cell
   sql: select * from pub_print_cell where ctemplateid in (select ctemplateid from pub_print_template where vnodecode in (?))

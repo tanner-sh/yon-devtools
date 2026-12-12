@@ -1,7 +1,7 @@
 # Repository Guidelines
 
 ## Project Structure & Module Organization
-- Source code lives in `src/main/java/com/tanner/...`, organized by feature (for example `devconfig`, `datadictionary`, `module`, `patcher`).
+- Source code lives in `src/main/kotlin/com/tanner/...`, organized by feature (for example `devconfig`, `datadictionary`, `module`, `patcher`).
 - IntelliJ plugin metadata and assets live under `src/main/resources/`:
   - `META-INF/plugin.xml` defines actions, extensions, and tool windows.
   - `template/` and `config/` hold XML templates and YAML configuration files.

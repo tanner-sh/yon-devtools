@@ -74,22 +74,31 @@ class ScriptExportTool() {
         val exportSqls = ArrayList<String>()
         when (exportMode) {
             EXPORTMODE_DELETE_THEN_INSERT -> {
-                exportSqls.addAll(buildDeleteSqls(configList, parma))
+                exportSqls.addAll(buildDeleteSqls(configList, parma, protectSharedTemplates = false))
                 exportSqls.addAll(buildInsertSqls(configList, parma))
             }
 
             EXPORTMODE_INSERT -> exportSqls.addAll(buildInsertSqls(configList, parma))
-            EXPORTMODE_DELETE -> exportSqls.addAll(buildDeleteSqls(configList, parma))
+            EXPORTMODE_DELETE -> exportSqls.addAll(buildDeleteSqls(configList, parma, protectSharedTemplates = true))
             else -> {}
         }
         return exportSqls
     }
 
-    private fun buildDeleteSqls(configList: List<Map<String, String>>, parma: String): List<String> {
+    private fun buildDeleteSqls(
+        configList: List<Map<String, String>>,
+        parma: String,
+        protectSharedTemplates: Boolean = false
+    ): List<String> {
         val exportSqls = ArrayList<String>()
         for (stringStringMap in configList) {
             checkCanceled()
-            exportSqls.add(buildDeleteStatement(stringStringMap["sql"], parma, spiltGo))
+            val deleteTemplate = if (protectSharedTemplates) {
+                stringStringMap["deleteOnlySql"] ?: stringStringMap["sql"]
+            } else {
+                stringStringMap["sql"]
+            }
+            exportSqls.add(buildDeleteStatement(deleteTemplate, parma, spiltGo))
         }
         return exportSqls
     }
@@ -358,6 +367,27 @@ class ScriptExportTool() {
         private const val EXPORTMODE_DELETE = 2
         private val SQL_FILE_NAME_PATTERN = Regex("[\\p{L}\\p{N}._-]+")
         private val NON_DIGIT_PATTERN = Regex("\\D")
+
+        @JvmStatic
+        @JvmOverloads
+        @Throws(Exception::class)
+        fun buildDeleteSqlsForConfig(
+            configList: List<Map<String, String>>,
+            parameter: String,
+            splitGo: Boolean,
+            protectSharedTemplates: Boolean = false
+        ): List<String> {
+            val result = ArrayList<String>(configList.size)
+            for (entry in configList) {
+                val query = if (protectSharedTemplates) {
+                    entry["deleteOnlySql"] ?: entry["sql"]
+                } else {
+                    entry["sql"]
+                }
+                result.add(buildDeleteStatement(query, parameter, splitGo))
+            }
+            return result
+        }
 
         @JvmStatic
         @Throws(Exception::class)

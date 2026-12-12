@@ -20,10 +20,15 @@ import java.io.BufferedOutputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
+import java.nio.charset.StandardCharsets
+import java.nio.file.FileVisitResult
 import java.nio.file.Files
+import java.nio.file.LinkOption
 import java.nio.file.Path
+import java.nio.file.SimpleFileVisitor
 import java.nio.file.StandardCopyOption
-import java.util.Objects
+import java.nio.file.StandardOpenOption
+import java.nio.file.attribute.BasicFileAttributes
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicReference
 import java.util.jar.JarFile
@@ -32,6 +37,14 @@ object LibrariesUtil {
 
     private val LOG = Logger.getInstance(LibrariesUtil::class.java)
     const val CONFLICT_BACKUP_DIR_NAME: String = ".conflict-backup"
+
+    data class ConflictRecord(
+        val kind: String,
+        val serverName: String,
+        val relativePath: String,
+        val activeTarget: Path,
+        val backupPath: Path
+    )
 
     @JvmStatic
     @Throws(BusinessException::class)
@@ -244,101 +257,348 @@ object LibrariesUtil {
         project: Project?, homePath: String, externalPath: String,
         vararg webServers: String
     ) {
-        val hotwebsPath = homePath + File.separator + "hotwebs"
+        migrateHotwebsSafely(
+            homeDir = Path.of(homePath),
+            externalDir = Path.of(externalPath),
+            webServers = webServers.toList(),
+            onJarList = { server, jarList ->
+                when (server) {
+                    "nccloud" -> UapProjectEnvironment.getInstance(project)?.nccloudJar = jarList
+                    "ncchr" -> UapProjectEnvironment.getInstance(project)?.ncchrJAR = jarList
+                }
+            }
+        )
+    }
+
+    /**
+     * Pre-scans and migrates `hotwebs/<server>/WEB-INF/{lib,classes}` into `external/{lib,classes}` (plus `extend`
+     * extraction for `nccloud`/`fbip`) without silent data loss:
+     * - Same-path byte-identical files are deduplicated cleanly.
+     * - Same-path differing files (JARs, loose classes, or `extend` resources) have the displaced version backed up
+     *   outside classpath / extend scan roots and recorded in `external/.conflict-backup/conflict-manifest.log`.
+     * - Source files are deleted ONLY after the target copy is verified byte-identical on disk.
+     */
+    @JvmStatic
+    @JvmOverloads
+    fun migrateHotwebsSafely(
+        homeDir: Path,
+        externalDir: Path,
+        webServers: List<String> = listOf("nccloud", "ncchr", "fbip"),
+        onJarList: ((String, String) -> Unit)? = null
+    ): List<ConflictRecord> {
+        val normHome = homeDir.toAbsolutePath().normalize()
+        val normExternal = externalDir.toAbsolutePath().normalize()
+        val hotwebsRoot = normHome.resolve("hotwebs")
+        val externalLibDir = normExternal.resolve("lib")
+        val externalClassesDir = normExternal.resolve("classes")
+        val externalConflictBackupRoot = normExternal.resolve(CONFLICT_BACKUP_DIR_NAME)
+        val conflicts = ArrayList<ConflictRecord>()
+
         for (server in webServers) {
             ProgressManager.checkCanceled()
-            val hotwebFile = File(
-                hotwebsPath + File.separator + server + File.separator + "WEB-INF" + File.separator
-                        + "lib"
-            )
-            val externalFile = File(externalPath + File.separator + "lib")
-            if (!hotwebFile.exists() || !externalFile.exists()) {
+            val hotwebLibDir = hotwebsRoot.resolve(server).resolve("WEB-INF").resolve("lib")
+            if (!Files.isDirectory(hotwebLibDir) || !Files.isDirectory(externalLibDir)) {
                 continue
             }
-            val files = hotwebFile.listFiles() ?: continue
+            val files = hotwebLibDir.toFile().listFiles() ?: continue
             val isNCCloudFlag = server == "nccloud" || server == "fbip"
             val jarBuffer = StringBuilder()
-            for (file in files) {
+            for (file in files.sortedBy { it.name }) {
                 ProgressManager.checkCanceled()
                 if (!file.isFile) continue
                 try {
-                    //nccloud的jar需要解压提取鉴权文件
                     if (file.name.endsWith("jar") && !file.name.contains("_src")) {
                         jarBuffer.append(",").append(file.name)
                         if (isNCCloudFlag) {
-                            unZip(homePath, server, file)
+                            conflicts.addAll(
+                                extractConfigResourcesSafely(
+                                    homeDir = normHome,
+                                    server = server,
+                                    jarFile = file,
+                                    conflictBackupRoot = externalConflictBackupRoot
+                                )
+                            )
                         }
                     }
-                    moveHotwebArtifactSafely(file.toPath(), externalFile.toPath(), server)
+                    moveHotwebArtifactSafelyWithRecord(
+                        sourceFile = file.toPath(),
+                        externalLibDir = externalLibDir,
+                        serverName = server
+                    )?.let { conflicts.add(it) }
                 } catch (e: IOException) {
                     LOG.warn("转移 hotwebs/$server/WEB-INF/lib 文件失败 (${file.path}): ${e.message}", e)
                 }
             }
-            //复制classes文件夹到external目录下
-            try {
-                val fromPath = File(hotwebsPath + File.separator + server + File.separator + "WEB-INF" + File.separator + "classes")
-                if (fromPath.exists()) {
-                    val toPath = File(externalPath + File.separator + "classes")
-                    FileUtil.copyFileOrDir(fromPath, toPath)
-                    for (file in Objects.requireNonNull(fromPath.listFiles())) {
-                        FileUtil.delete(file)
-                    }
+
+            // 迁移松散 classes 到 external/classes（保留相对路径冲突备份，逐项校验后再删源）
+            val fromClasses = hotwebsRoot.resolve(server).resolve("WEB-INF").resolve("classes")
+            if (Files.isDirectory(fromClasses, LinkOption.NOFOLLOW_LINKS)) {
+                try {
+                    conflicts.addAll(
+                        moveHotwebClassesSafely(
+                            sourceClassesDir = fromClasses,
+                            externalClassesDir = externalClassesDir,
+                            serverName = server,
+                            conflictBackupRoot = externalConflictBackupRoot
+                        )
+                    )
+                } catch (e: IOException) {
+                    LOG.warn("转移 hotwebs/$server/WEB-INF/classes 失败: ${e.message}", e)
                 }
-            } catch (e: IOException) {
-                LOG.warn("转移 hotwebs/$server/WEB-INF/classes 失败: ${e.message}", e)
             }
-            var str = jarBuffer.toString()
-            if (str.startsWith(",")) {
-                str = str.substring(1)
-                when (server) {
-                    "nccloud" -> UapProjectEnvironment.getInstance(project)?.nccloudJar = str
-                    "ncchr" -> UapProjectEnvironment.getInstance(project)?.ncchrJAR = str
-                }
+
+            val rawJars = jarBuffer.toString()
+            if (rawJars.startsWith(",")) {
+                onJarList?.invoke(server, rawJars.substring(1))
             }
         }
+
+        if (conflicts.isNotEmpty()) {
+            appendConflictManifest(externalConflictBackupRoot, conflicts)
+        }
+        return conflicts
     }
 
     /**
-     * 读取jar包
-     *
-     * @param jarFile jarFile
+     * Moves loose files from `hotwebs/<server>/WEB-INF/classes/` into `external/classes/` without silent overwrite:
+     * - Byte-identical files are deduplicated cleanly.
+     * - Same-relative-path files with DIFFERENT bytes preserve the displaced file under
+     *   `<conflictBackupRoot>/classes/<timestamp>-<serverName>/<relPath>` (outside `external/classes/` so it is
+     *   never loaded onto the classpath) before atomically replacing the active target.
+     * - Deletes each source file ONLY after verifying the destination bytes match.
+     * - Prunes only empty subdirectories under [sourceClassesDir] after migration.
+     */
+    @JvmStatic
+    @JvmOverloads
+    @Throws(IOException::class)
+    fun moveHotwebClassesSafely(
+        sourceClassesDir: Path,
+        externalClassesDir: Path,
+        serverName: String = "hotweb",
+        conflictBackupRoot: Path? = null
+    ): List<ConflictRecord> {
+        val normSource = sourceClassesDir.toAbsolutePath().normalize()
+        val normTarget = externalClassesDir.toAbsolutePath().normalize()
+        if (!Files.isDirectory(normSource, LinkOption.NOFOLLOW_LINKS)) {
+            return emptyList()
+        }
+        Files.createDirectories(normTarget)
+        val backupRoot = (conflictBackupRoot
+            ?: normTarget.parent?.resolve(CONFLICT_BACKUP_DIR_NAME)
+            ?: normTarget.resolveSibling(CONFLICT_BACKUP_DIR_NAME))
+            .toAbsolutePath().normalize()
+
+        val sourceFiles = ArrayList<Path>()
+        val sourceDirs = ArrayList<Path>()
+        Files.walkFileTree(normSource, emptySet(), Int.MAX_VALUE, object : SimpleFileVisitor<Path>() {
+            override fun preVisitDirectory(dir: Path, attrs: BasicFileAttributes): FileVisitResult {
+                ProgressManager.checkCanceled()
+                if (Files.isSymbolicLink(dir)) {
+                    throw IOException("hotwebs/$serverName/WEB-INF/classes 包含符号链接目录，已中止迁移: $dir")
+                }
+                if (dir != normSource) {
+                    sourceDirs.add(dir)
+                }
+                return FileVisitResult.CONTINUE
+            }
+
+            override fun visitFile(file: Path, attrs: BasicFileAttributes): FileVisitResult {
+                ProgressManager.checkCanceled()
+                if (Files.isSymbolicLink(file)) {
+                    throw IOException("hotwebs/$serverName/WEB-INF/classes 包含符号链接文件，已中止迁移: $file")
+                }
+                if (attrs.isRegularFile) {
+                    sourceFiles.add(file)
+                }
+                return FileVisitResult.CONTINUE
+            }
+        })
+
+        val conflicts = ArrayList<ConflictRecord>()
+        val batchTs = System.currentTimeMillis()
+        for (srcFile in sourceFiles.sorted()) {
+            ProgressManager.checkCanceled()
+            val rel = normSource.relativize(srcFile)
+            val relText = rel.toString().replace('\\', '/')
+            val targetFile = normTarget.resolve(rel).normalize()
+            if (!targetFile.startsWith(normTarget)) {
+                throw IOException("非法的 classes 相对路径: $relText")
+            }
+            targetFile.parent?.let { Files.createDirectories(it) }
+
+            if (Files.isRegularFile(targetFile, LinkOption.NOFOLLOW_LINKS)) {
+                if (Files.mismatch(srcFile, targetFile) == -1L) {
+                    Files.deleteIfExists(srcFile)
+                    continue
+                }
+                val backupFile = backupRoot
+                    .resolve("classes")
+                    .resolve("${batchTs}-${sanitizePathToken(serverName)}")
+                    .resolve(rel)
+                    .normalize()
+                if (!backupFile.startsWith(backupRoot)) {
+                    throw IOException("非法的 classes 备份路径: $relText")
+                }
+                backupDisplacedFileAtomically(targetFile, backupFile)
+                conflicts.add(
+                    ConflictRecord(
+                        kind = "classes",
+                        serverName = serverName,
+                        relativePath = relText,
+                        activeTarget = targetFile,
+                        backupPath = backupFile
+                    )
+                )
+                LOG.warn("检测到同名但内容不同的 class/资源 [$relText]（处理 $serverName 时），已将原文件备份至: $backupFile")
+            }
+
+            val tmpTarget = targetFile.parent.resolve(".${targetFile.fileName}.${UUID.randomUUID().toString().take(8)}.tmp")
+            try {
+                Files.copy(srcFile, tmpTarget, LinkOption.NOFOLLOW_LINKS, StandardCopyOption.REPLACE_EXISTING)
+                Files.move(tmpTarget, targetFile, StandardCopyOption.REPLACE_EXISTING)
+            } finally {
+                Files.deleteIfExists(tmpTarget)
+            }
+            if (Files.isRegularFile(targetFile, LinkOption.NOFOLLOW_LINKS) && Files.mismatch(srcFile, targetFile) == -1L) {
+                Files.deleteIfExists(srcFile)
+            } else {
+                throw IOException("校验迁移后的目标文件失败，已保留源文件: $srcFile")
+            }
+        }
+
+        // Remove only empty directories inside sourceClassesDir (deepest first), preserving any untouched files
+        for (dir in sourceDirs.sortedByDescending { it.nameCount }) {
+            if (Files.isDirectory(dir, LinkOption.NOFOLLOW_LINKS)) {
+                val isEmpty = Files.list(dir).use { !it.findAny().isPresent }
+                if (isEmpty) {
+                    Files.deleteIfExists(dir)
+                }
+            }
+        }
+        return conflicts
+    }
+
+    /**
+     * 读取 jar 包并安全提取 yyconfig 配置资源到 `hotwebs/<server>/WEB-INF/extend`，
+     * 若目标已存在且字节不同，先备份旧文件到类路径与 extend 扫描目录之外再原子替换。
      */
     @Throws(IOException::class)
-    private fun unZip(homePath: String, server: String, jarFile: File) {
-        val outputRoot = Path.of(homePath, "hotwebs", server, "WEB-INF", "extend")
+    private fun extractConfigResourcesSafely(
+        homeDir: Path,
+        server: String,
+        jarFile: File,
+        conflictBackupRoot: Path
+    ): List<ConflictRecord> {
+        val outputRoot = homeDir.resolve("hotwebs").resolve(server).resolve("WEB-INF").resolve("extend")
             .toAbsolutePath().normalize()
+        val conflicts = ArrayList<ConflictRecord>()
+        val batchTs = System.currentTimeMillis()
         JarFile(jarFile.path).use { jar ->
             val entries = jar.entries()
             while (entries.hasMoreElements()) {
+                ProgressManager.checkCanceled()
                 val entry = entries.nextElement()
                 if (entry.isDirectory) {
                     continue
                 }
                 val name = entry.name
                 if (isConfigResource(name)) {
-                    val file = resolveExtractionTarget(outputRoot, name).toFile()
-                    if (!file.exists()) {
-                        val parent = file.parentFile
-                        if (parent == null || (!parent.mkdirs() && !parent.isDirectory)) {
-                            throw IOException("无法创建解压目录: $parent")
-                        }
-                    }
-                    jar.getInputStream(entry).use { inputStream ->
-                        BufferedInputStream(inputStream).use { input ->
-                            BufferedOutputStream(FileOutputStream(file)).use { out ->
-                                val buffer = ByteArray(8192)
-                                var length = input.read(buffer)
-                                while (length != -1) {
-                                    out.write(buffer, 0, length)
-                                    length = input.read(buffer)
+                    val targetPath = resolveExtractionTarget(outputRoot, name)
+                    val parentDir = targetPath.parent ?: throw IOException("无法创建解压目录: $targetPath")
+                    Files.createDirectories(parentDir)
+                    val tmpFile = parentDir.resolve(".${targetPath.fileName}.${UUID.randomUUID().toString().take(8)}.tmp")
+                    try {
+                        jar.getInputStream(entry).use { inputStream ->
+                            BufferedInputStream(inputStream).use { input ->
+                                BufferedOutputStream(FileOutputStream(tmpFile.toFile())).use { out ->
+                                    val buffer = ByteArray(8192)
+                                    var length = input.read(buffer)
+                                    while (length != -1) {
+                                        out.write(buffer, 0, length)
+                                        length = input.read(buffer)
+                                    }
                                 }
                             }
                         }
+                        if (Files.isRegularFile(targetPath, LinkOption.NOFOLLOW_LINKS)) {
+                            if (Files.mismatch(tmpFile, targetPath) == -1L) {
+                                continue
+                            }
+                            val rel = outputRoot.relativize(targetPath)
+                            val backupFile = conflictBackupRoot
+                                .resolve("extend")
+                                .resolve(sanitizePathToken(server))
+                                .resolve("${batchTs}-${sanitizePathToken(jarFile.name)}")
+                                .resolve(rel)
+                                .normalize()
+                            if (backupFile.startsWith(conflictBackupRoot)) {
+                                backupDisplacedFileAtomically(targetPath, backupFile)
+                                conflicts.add(
+                                    ConflictRecord(
+                                        kind = "extend",
+                                        serverName = server,
+                                        relativePath = rel.toString().replace('\\', '/'),
+                                        activeTarget = targetPath,
+                                        backupPath = backupFile
+                                    )
+                                )
+                                LOG.warn("检测到 extend 冲突资源 [$rel]（解压 $server/${jarFile.name} 时），已备份原文件至: $backupFile")
+                            }
+                        }
+                        Files.move(tmpFile, targetPath, StandardCopyOption.REPLACE_EXISTING)
+                    } finally {
+                        Files.deleteIfExists(tmpFile)
                     }
                 }
             }
         }
+        return conflicts
     }
+
+    private fun backupDisplacedFileAtomically(existingTarget: Path, backupFile: Path) {
+        val backupParent = backupFile.parent ?: throw IOException("无效备份路径: $backupFile")
+        Files.createDirectories(backupParent)
+        val tmpBackup = backupParent.resolve(".${backupFile.fileName}.${UUID.randomUUID().toString().take(8)}.tmp")
+        try {
+            Files.copy(existingTarget, tmpBackup, LinkOption.NOFOLLOW_LINKS, StandardCopyOption.REPLACE_EXISTING)
+            Files.move(tmpBackup, backupFile, StandardCopyOption.REPLACE_EXISTING)
+            if (!Files.isRegularFile(backupFile, LinkOption.NOFOLLOW_LINKS) ||
+                Files.mismatch(existingTarget, backupFile) != -1L
+            ) {
+                throw IOException("校验冲突备份文件失败: $backupFile")
+            }
+        } finally {
+            Files.deleteIfExists(tmpBackup)
+        }
+    }
+
+    private fun appendConflictManifest(backupRoot: Path, conflicts: List<ConflictRecord>) {
+        runCatching {
+            Files.createDirectories(backupRoot)
+            val manifestFile = backupRoot.resolve("conflict-manifest.log")
+            val lines = buildString {
+                for (c in conflicts) {
+                    append('[')
+                    append(c.kind)
+                    append("] server=").append(c.serverName)
+                    append(" rel=").append(c.relativePath)
+                    append(" active=").append(c.activeTarget)
+                    append(" backup=").append(c.backupPath)
+                    append('\n')
+                }
+            }
+            Files.writeString(
+                manifestFile,
+                lines,
+                StandardCharsets.UTF_8,
+                StandardOpenOption.CREATE,
+                StandardOpenOption.APPEND
+            )
+        }
+    }
+
+    private fun sanitizePathToken(raw: String): String =
+        raw.replace(Regex("[^a-zA-Z0-9._-]"), "_").ifBlank { "unknown" }
 
     /**
      * Moves a JAR from `hotwebs/<server>/WEB-INF/lib/` into `external/lib/` (required by NCCloud's unified
@@ -347,11 +607,21 @@ object LibrariesUtil {
      * - If `external/lib/<name>` already exists with DIFFERENT bytes (e.g. two webapps bundled distinct versions),
      *   archives the displaced JAR into `external/lib/.conflict-backup/` (ignored by IDEA's non-recursive library root)
      *   and logs a warning before atomically swapping in the new JAR.
-     * - Deletes [sourceFile] ONLY after the new file is durably in place.
+     * - Deletes [sourceFile] ONLY after the new file is durably in place and verified byte-identical.
      */
     @JvmStatic
     @Throws(IOException::class)
     fun moveHotwebArtifactSafely(sourceFile: Path, externalLibDir: Path, serverName: String = "hotweb"): Path {
+        moveHotwebArtifactSafelyWithRecord(sourceFile, externalLibDir, serverName)
+        return externalLibDir.toAbsolutePath().normalize().resolve(sourceFile.toAbsolutePath().normalize().fileName).normalize()
+    }
+
+    @Throws(IOException::class)
+    private fun moveHotwebArtifactSafelyWithRecord(
+        sourceFile: Path,
+        externalLibDir: Path,
+        serverName: String = "hotweb"
+    ): ConflictRecord? {
         val normSource = sourceFile.toAbsolutePath().normalize()
         val normExtLib = externalLibDir.toAbsolutePath().normalize()
         Files.createDirectories(normExtLib)
@@ -360,29 +630,40 @@ object LibrariesUtil {
             throw IOException("非法的文件名: ${normSource.fileName}")
         }
 
-        if (Files.isRegularFile(targetPath)) {
+        var conflictRecord: ConflictRecord? = null
+        if (Files.isRegularFile(targetPath, LinkOption.NOFOLLOW_LINKS)) {
             if (Files.mismatch(normSource, targetPath) == -1L) {
                 Files.deleteIfExists(normSource)
-                return targetPath
+                return null
             }
             val backupDir = normExtLib.resolve(CONFLICT_BACKUP_DIR_NAME)
-            Files.createDirectories(backupDir)
-            val backupFile = backupDir.resolve("${System.currentTimeMillis()}-${serverName}-displaced-${normSource.fileName}")
-            Files.copy(targetPath, backupFile, StandardCopyOption.REPLACE_EXISTING)
+            val backupFile = backupDir.resolve(
+                "${System.currentTimeMillis()}-${sanitizePathToken(serverName)}-displaced-${normSource.fileName}"
+            )
+            backupDisplacedFileAtomically(targetPath, backupFile)
+            conflictRecord = ConflictRecord(
+                kind = "lib",
+                serverName = serverName,
+                relativePath = normSource.fileName.toString(),
+                activeTarget = targetPath,
+                backupPath = backupFile
+            )
             LOG.warn("检测到同名但内容不同的 JAR [${normSource.fileName}]（处理 $serverName 时），已将原文件备份至: $backupFile")
         }
 
         val tmpTarget = normExtLib.resolve(".${normSource.fileName}.${UUID.randomUUID().toString().take(8)}.tmp")
         try {
-            Files.copy(normSource, tmpTarget, StandardCopyOption.REPLACE_EXISTING)
+            Files.copy(normSource, tmpTarget, LinkOption.NOFOLLOW_LINKS, StandardCopyOption.REPLACE_EXISTING)
             Files.move(tmpTarget, targetPath, StandardCopyOption.REPLACE_EXISTING)
         } finally {
             Files.deleteIfExists(tmpTarget)
         }
-        if (Files.isRegularFile(targetPath)) {
+        if (Files.isRegularFile(targetPath, LinkOption.NOFOLLOW_LINKS) && Files.mismatch(normSource, targetPath) == -1L) {
             Files.deleteIfExists(normSource)
+        } else {
+            throw IOException("校验迁移后的 JAR 文件失败，已保留源文件: $normSource")
         }
-        return targetPath
+        return conflictRecord
     }
 
     @JvmStatic

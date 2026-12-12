@@ -45,4 +45,48 @@ public class EjbConfCopyUtilTest {
             assertTrue(expected.getMessage().contains("非法 NC 模块名称"));
         }
     }
+
+    @Test
+    public void rejectsConflictingSameNameUpmWithoutOverwritingExistingTarget() throws Exception {
+        File source = temporaryFolder.newFolder("source-conflict");
+        File metaA = new File(source, "compA/META-INF");
+        File metaB = new File(source, "compB/META-INF");
+        assertTrue(metaA.mkdirs());
+        assertTrue(metaB.mkdirs());
+        Files.writeString(new File(metaA, "orders.upm").toPath(), "<module name=\"A\"/>");
+        Files.writeString(new File(metaB, "orders.upm").toPath(), "<module name=\"B\"/>");
+
+        File home = temporaryFolder.newFolder("home-conflict");
+        File existingMeta = new File(home, "modules/demo-module/META-INF");
+        assertTrue(existingMeta.mkdirs());
+        File existingTarget = new File(existingMeta, "orders.upm");
+        Files.writeString(existingTarget.toPath(), "<module name=\"EXISTING\"/>");
+
+        try {
+            new EjbConfCopyUtil().copy(home.getPath(), "demo-module", source.getPath(), null);
+            fail("Expected IOException on conflicting same-name UPM files");
+        } catch (java.io.IOException expected) {
+            assertTrue(expected.getMessage().contains("orders.upm"));
+            assertTrue(expected.getMessage().contains("compA"));
+            assertTrue(expected.getMessage().contains("compB"));
+        }
+        assertEquals("<module name=\"EXISTING\"/>", Files.readString(existingTarget.toPath()));
+    }
+
+    @Test
+    public void deduplicatesIdenticalSameNameUpmAndCountsUniqueOutputs() throws Exception {
+        File source = temporaryFolder.newFolder("source-dedup");
+        File metaA = new File(source, "compA/META-INF");
+        File metaB = new File(source, "compB/META-INF");
+        assertTrue(metaA.mkdirs());
+        assertTrue(metaB.mkdirs());
+        Files.writeString(new File(metaA, "orders.upm").toPath(), "<module name=\"SAME\"/>");
+        Files.writeString(new File(metaB, "orders.upm").toPath(), "<module name=\"SAME\"/>");
+
+        File home = temporaryFolder.newFolder("home-dedup");
+        int copied = new EjbConfCopyUtil().copy(home.getPath(), "demo-module", source.getPath(), null);
+        assertEquals(1, copied);
+        assertEquals("<module name=\"SAME\"/>",
+                Files.readString(new File(home, "modules/demo-module/META-INF/orders.upm").toPath()));
+    }
 }

@@ -14,6 +14,7 @@ import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.StandardCopyOption
+import java.util.UUID
 import java.util.stream.Stream
 import kotlin.streams.asSequence
 
@@ -92,19 +93,64 @@ class EjbConfCopyUtil {
         if (!targetRoot.startsWith(modulesRoot)) {
             throw IllegalArgumentException("非法 NC 模块名称: $ncModuleName")
         }
-        Files.createDirectories(targetRoot)
         val fileUrls = getFileUrl(selectedPath, indicator)
-        val errorList: MutableList<String> = ArrayList()
-        var copied = 0
+        val groupedByTargetName = LinkedHashMap<String, MutableList<Path>>()
         for (fileUrl in fileUrls) {
             checkCanceled(indicator)
-            val file = File(fileUrl)
+            val src = Path.of(fileUrl).toAbsolutePath().normalize()
+            val fileName = src.fileName.toString()
+            groupedByTargetName.getOrPut(fileName) { ArrayList() }.add(src)
+        }
+
+        val plannedCopies = LinkedHashMap<String, Path>(groupedByTargetName.size)
+        val conflicts = ArrayList<String>()
+        for ((fileName, sources) in groupedByTargetName) {
+            checkCanceled(indicator)
+            val canonical = sources[0]
+            var hasConflict = false
+            for (i in 1 until sources.size) {
+                checkCanceled(indicator)
+                if (Files.mismatch(canonical, sources[i]) != -1L) {
+                    hasConflict = true
+                    break
+                }
+            }
+            if (hasConflict) {
+                conflicts.add("$fileName -> ${sources.joinToString(" | ")}")
+            } else {
+                plannedCopies[fileName] = canonical
+            }
+        }
+        if (conflicts.isNotEmpty()) {
+            throw IOException(
+                "检测到同名但内容不同的 UPM/REST 文件，已中止复制以免互相覆盖：\n" +
+                    conflicts.joinToString("\n")
+            )
+        }
+
+        if (plannedCopies.isEmpty()) {
+            return 0
+        }
+        Files.createDirectories(targetRoot)
+        val errorList: MutableList<String> = ArrayList()
+        var copied = 0
+        for ((fileName, sourcePath) in plannedCopies) {
+            checkCanceled(indicator)
+            val targetPath = targetRoot.resolve(fileName).normalize()
+            if (targetPath.parent != targetRoot) {
+                errorList.add(fileName)
+                continue
+            }
+            val tmpTarget = targetRoot.resolve(".$fileName.${UUID.randomUUID().toString().take(8)}.tmp")
             try {
-                // 逐个拷贝到home
-                Files.copy(file.toPath(), targetRoot.resolve(file.name), StandardCopyOption.REPLACE_EXISTING)
+                // 逐个原子拷贝到 home
+                Files.copy(sourcePath, tmpTarget, StandardCopyOption.REPLACE_EXISTING)
+                Files.move(tmpTarget, targetPath, StandardCopyOption.REPLACE_EXISTING)
                 copied++
             } catch (ignored: IOException) {
-                errorList.add(file.name)
+                errorList.add(fileName)
+            } finally {
+                runCatching { Files.deleteIfExists(tmpTarget) }
             }
         }
         if (errorList.isNotEmpty()) {

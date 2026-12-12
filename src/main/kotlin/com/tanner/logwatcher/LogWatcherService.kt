@@ -24,6 +24,7 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.function.Predicate
 
 class LogWatcherService : Disposable {
@@ -48,6 +49,18 @@ class LogWatcherService : Disposable {
     private val pendingOutput = ArrayDeque<String>()
     private var pendingChars: Int = 0
     private var droppedLines: Long = 0
+    private val flushScheduled = AtomicBoolean(false)
+
+    @Volatile
+    private var uiFlushDispatcher: ((Runnable) -> Boolean) = { task ->
+        val app: Application? = ApplicationManager.getApplication()
+        if (app != null && !app.isDisposed) {
+            app.invokeLater(task)
+            true
+        } else {
+            false
+        }
+    }
 
     private val scanner: ScheduledExecutorService =
         AppExecutorUtil.createBoundedScheduledExecutorService("YonLogWatcherScanner", 1)
@@ -307,19 +320,60 @@ class LogWatcherService : Disposable {
         }
     }
 
+    fun setUiFlushDispatcherForTest(dispatcher: ((Runnable) -> Boolean)?) {
+        this.uiFlushDispatcher = dispatcher ?: { task ->
+            val app: Application? = ApplicationManager.getApplication()
+            if (app != null && !app.isDisposed) {
+                app.invokeLater(task)
+                true
+            } else {
+                false
+            }
+        }
+    }
+
+    fun hasScheduledUiFlush(): Boolean = flushScheduled.get()
+
+    fun flushPendingOutputForTest() {
+        flushPendingOutput()
+    }
+
+    private fun hasPendingOutputToFlush(): Boolean {
+        synchronized(outputLock) {
+            return pendingOutput.isNotEmpty() || droppedLines > 0L
+        }
+    }
+
     private fun flushPendingOutput() {
-        val currentConsole = consoleView
-        if (currentConsole == null || disposed || isPaused) {
+        val targetConsole = consoleView
+        if (targetConsole == null || disposed || isPaused || !hasPendingOutputToFlush()) {
             return
         }
-        val text = drainBufferedBatch(500, MAX_DRAIN_BATCH_CHARS)
-        if (text.isEmpty()) {
+        if (!flushScheduled.compareAndSet(false, true)) {
             return
         }
-        val app: Application? = ApplicationManager.getApplication()
-        app?.invokeLater {
-            if (!disposed) {
-                currentConsole.print(text, ConsoleViewContentType.NORMAL_OUTPUT)
+        var submitted = false
+        try {
+            submitted = uiFlushDispatcher.invoke(Runnable {
+                try {
+                    if (disposed || isPaused) {
+                        return@Runnable
+                    }
+                    val activeConsole = consoleView ?: return@Runnable
+                    if (activeConsole !== targetConsole) {
+                        return@Runnable
+                    }
+                    val text = drainBufferedBatch(500, MAX_DRAIN_BATCH_CHARS)
+                    if (text.isNotEmpty() && !disposed && !isPaused && consoleView === activeConsole) {
+                        activeConsole.print(text, ConsoleViewContentType.NORMAL_OUTPUT)
+                    }
+                } finally {
+                    flushScheduled.set(false)
+                }
+            })
+        } finally {
+            if (!submitted) {
+                flushScheduled.set(false)
             }
         }
     }

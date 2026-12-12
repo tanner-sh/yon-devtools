@@ -83,4 +83,73 @@ public class LibrariesUtilTest {
                 java.nio.file.Files.readString(backups.get(0), java.nio.charset.StandardCharsets.UTF_8)
         );
     }
+
+    @Test
+    public void preservesConflictingHotwebClassesAndExtendResourcesOutsideClasspath() throws Exception {
+        Path home = temporaryFolder.newFolder("uap-home").toPath();
+        Path external = java.nio.file.Files.createDirectories(home.resolve("external"));
+        java.nio.file.Files.createDirectories(external.resolve("lib"));
+        Path externalClasses = java.nio.file.Files.createDirectories(external.resolve("classes"));
+
+        Path nccloudLib = java.nio.file.Files.createDirectories(home.resolve("hotwebs/nccloud/WEB-INF/lib"));
+        Path nccloudClasses = java.nio.file.Files.createDirectories(home.resolve("hotwebs/nccloud/WEB-INF/classes/sample"));
+        Path fbipLib = java.nio.file.Files.createDirectories(home.resolve("hotwebs/fbip/WEB-INF/lib"));
+        Path fbipClasses = java.nio.file.Files.createDirectories(home.resolve("hotwebs/fbip/WEB-INF/classes/sample"));
+
+        // Different loose class contents in nccloud vs fbip
+        java.nio.file.Files.writeString(nccloudClasses.resolve("Demo.class"), "nccloud-demo-bytes", java.nio.charset.StandardCharsets.UTF_8);
+        java.nio.file.Files.writeString(fbipClasses.resolve("Demo.class"), "fbip-demo-bytes", java.nio.charset.StandardCharsets.UTF_8);
+        // Identical loose class across both apps -> deduplicated without creating backup
+        java.nio.file.Files.writeString(nccloudClasses.resolve("Same.class"), "same-bytes", java.nio.charset.StandardCharsets.UTF_8);
+        java.nio.file.Files.writeString(fbipClasses.resolve("Same.class"), "same-bytes", java.nio.charset.StandardCharsets.UTF_8);
+
+        // Pre-existing extend XML that conflicts with an entry inside nccloud JAR
+        Path existingExtendXml = home.resolve("hotwebs/nccloud/WEB-INF/extend/yyconfig/modules/demo/action.xml");
+        java.nio.file.Files.createDirectories(existingExtendXml.getParent());
+        java.nio.file.Files.writeString(existingExtendXml, "<old-extend/>", java.nio.charset.StandardCharsets.UTF_8);
+
+        Path jarWithXml = nccloudLib.resolve("demo.jar");
+        try (java.util.jar.JarOutputStream jos = new java.util.jar.JarOutputStream(java.nio.file.Files.newOutputStream(jarWithXml))) {
+            jos.putNextEntry(new java.util.jar.JarEntry("yyconfig/modules/demo/action.xml"));
+            jos.write("<new-extend/>".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            jos.closeEntry();
+        }
+        // Keep fbip/WEB-INF/lib present so migrateHotwebsSafely processes fbip too
+        java.nio.file.Files.writeString(fbipLib.resolve("marker.jar"), "marker", java.nio.charset.StandardCharsets.UTF_8);
+
+        java.util.List<LibrariesUtil.ConflictRecord> conflicts = LibrariesUtil.migrateHotwebsSafely(
+                home,
+                external,
+                java.util.List.of("nccloud", "fbip")
+        );
+
+        assertEquals("fbip-demo-bytes", java.nio.file.Files.readString(externalClasses.resolve("sample/Demo.class"), java.nio.charset.StandardCharsets.UTF_8));
+        assertEquals("same-bytes", java.nio.file.Files.readString(externalClasses.resolve("sample/Same.class"), java.nio.charset.StandardCharsets.UTF_8));
+        assertEquals("<new-extend/>", java.nio.file.Files.readString(existingExtendXml, java.nio.charset.StandardCharsets.UTF_8));
+        org.junit.Assert.assertFalse("Source nccloud Demo.class moved", java.nio.file.Files.exists(nccloudClasses.resolve("Demo.class")));
+        org.junit.Assert.assertFalse("Source fbip Demo.class moved", java.nio.file.Files.exists(fbipClasses.resolve("Demo.class")));
+
+        // Verify both displaced class and displaced extend XML are backed up OUTSIDE external/classes and WEB-INF/extend
+        LibrariesUtil.ConflictRecord classConflict = conflicts.stream()
+                .filter(c -> "classes".equals(c.getKind()) && "sample/Demo.class".equals(c.getRelativePath()))
+                .findFirst()
+                .orElseThrow();
+        org.junit.Assert.assertFalse("Class backup must live outside external/classes",
+                classConflict.getBackupPath().startsWith(externalClasses));
+        assertEquals("nccloud-demo-bytes", java.nio.file.Files.readString(classConflict.getBackupPath(), java.nio.charset.StandardCharsets.UTF_8));
+
+        LibrariesUtil.ConflictRecord extendConflict = conflicts.stream()
+                .filter(c -> "extend".equals(c.getKind()))
+                .findFirst()
+                .orElseThrow();
+        org.junit.Assert.assertFalse("Extend backup must live outside WEB-INF/extend",
+                extendConflict.getBackupPath().startsWith(home.resolve("hotwebs/nccloud/WEB-INF/extend")));
+        assertEquals("<old-extend/>", java.nio.file.Files.readString(extendConflict.getBackupPath(), java.nio.charset.StandardCharsets.UTF_8));
+
+        Path manifestLog = external.resolve(LibrariesUtil.CONFLICT_BACKUP_DIR_NAME).resolve("conflict-manifest.log");
+        assertTrue("Conflict manifest log should be recorded", java.nio.file.Files.isRegularFile(manifestLog));
+        String manifestText = java.nio.file.Files.readString(manifestLog, java.nio.charset.StandardCharsets.UTF_8);
+        assertTrue(manifestText.contains("sample/Demo.class"));
+        assertTrue(manifestText.contains("yyconfig/modules/demo/action.xml"));
+    }
 }

@@ -2,6 +2,7 @@ package com.tanner.patcher.action
 
 import com.intellij.openapi.actionSystem.AnActionEvent
 import com.intellij.openapi.actionSystem.CommonDataKeys
+import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.fileChooser.FileChooser
 import com.intellij.openapi.fileChooser.FileChooserDescriptor
 import com.intellij.openapi.fileChooser.FileChooserDescriptorFactory
@@ -15,6 +16,7 @@ import com.intellij.openapi.ui.DialogWrapper
 import com.intellij.openapi.ui.MessageDialogBuilder
 import com.intellij.openapi.ui.TextFieldWithBrowseButton
 import com.intellij.openapi.ui.ValidationInfo
+import com.intellij.openapi.util.Computable
 import com.intellij.openapi.util.io.FileUtil
 import com.intellij.openapi.vfs.LocalFileSystem
 import com.intellij.openapi.vfs.VfsUtil
@@ -68,24 +70,64 @@ class PatcherDialog(private val event: AnActionEvent) : DialogWrapper(event.proj
             selectedFiles: Array<VirtualFile>,
             project: Project? = null
         ): List<VirtualFile> {
+            val activeProject = project?.takeIf { !it.isDisposed }
+            return if (activeProject != null) {
+                ApplicationManager.getApplication().runReadAction(Computable {
+                    collectJavaFilesInternal(selectedFiles, activeProject)
+                })
+            } else {
+                collectJavaFilesInternal(selectedFiles, null)
+            }
+        }
+
+        private fun collectJavaFilesInternal(
+            selectedFiles: Array<VirtualFile>,
+            project: Project?
+        ): List<VirtualFile> {
             val result = LinkedHashSet<VirtualFile>()
             val fileIndex = project?.takeIf { !it.isDisposed }?.let {
                 com.intellij.openapi.roots.ProjectFileIndex.getInstance(it)
             }
+            val prodSourceRoots = ArrayList<Path>()
+            val testSourceRoots = ArrayList<Path>()
+            val contentRoots = ArrayList<Path>()
+            val outputDirs = HashSet<Path>()
+            if (project != null && !project.isDisposed) {
+                for (mod in ModuleManager.getInstance(project).modules) {
+                    val rootMgr = com.intellij.openapi.roots.ModuleRootManager.getInstance(mod)
+                    rootMgr.contentRoots.forEach { contentRoots.add(Path.of(it.path).toAbsolutePath().normalize()) }
+                    val prod = rootMgr.getSourceRoots(false).map { Path.of(it.path).toAbsolutePath().normalize() }
+                    val prodSet = prod.toSet()
+                    prodSourceRoots.addAll(prod)
+                    rootMgr.getSourceRoots(true)
+                        .map { Path.of(it.path).toAbsolutePath().normalize() }
+                        .filter { it !in prodSet }
+                        .forEach { testSourceRoots.add(it) }
+                    val ext = CompilerModuleExtension.getInstance(mod)
+                    ext?.compilerOutputPath?.path?.let { outputDirs.add(Path.of(it).toAbsolutePath().normalize()) }
+                    ext?.compilerOutputPathForTests?.path?.let { outputDirs.add(Path.of(it).toAbsolutePath().normalize()) }
+                }
+            }
+
             for (root in selectedFiles) {
                 if (!root.isValid) continue
                 VfsUtilCore.visitChildrenRecursively(root, object : VirtualFileVisitor<Void>() {
                     override fun visitFile(file: VirtualFile): Boolean {
                         if (file.isDirectory) {
-                            if (file.name in YonDevToolsPaths.IGNORED_WORKSPACE_DIRS ||
-                                file.name in IGNORED_COMPILE_DIR_NAMES
-                            ) {
+                            val dirPath = Path.of(file.path).toAbsolutePath().normalize()
+                            if (dirPath in outputDirs) {
                                 return false
                             }
                             if (fileIndex != null && fileIndex.isInTestSourceContent(file)) {
                                 return false
                             }
-                            return true
+                            val skip = ExportPatcherUtil.shouldSkipDirectoryInPatchScan(
+                                dir = dirPath,
+                                prodSourceRoots = prodSourceRoots,
+                                testSourceRoots = testSourceRoots,
+                                contentRoots = contentRoots
+                            )
+                            return !skip
                         }
                         if (!file.name.endsWith(".java")) {
                             return true
@@ -451,9 +493,13 @@ class PatcherDialog(private val event: AnActionEvent) : DialogWrapper(event.proj
     }
 
     private fun refreshCompilerOutputs(project: Project) {
-        val outputDirs = ModuleManager.getInstance(project).modules.mapNotNull { mod ->
-            CompilerModuleExtension.getInstance(mod)?.compilerOutputPath
-        }
+        if (project.isDisposed) return
+        val outputDirs = ApplicationManager.getApplication().runReadAction(Computable {
+            if (project.isDisposed) return@Computable emptyList()
+            ModuleManager.getInstance(project).modules.mapNotNull { mod ->
+                CompilerModuleExtension.getInstance(mod)?.compilerOutputPath
+            }
+        })
         if (outputDirs.isNotEmpty()) {
             VfsUtil.markDirtyAndRefresh(false, true, true, *outputDirs.toTypedArray())
         }

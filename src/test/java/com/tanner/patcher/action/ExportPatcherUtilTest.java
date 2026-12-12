@@ -519,4 +519,114 @@ public class ExportPatcherUtilTest extends HeavyPlatformTestCase {
             FileUtil.delete(output.toFile());
         }
     }
+
+    public void testExportsPatchFromPooledBackgroundThreadAndIncludesSqlDocsScriptsPackages() throws Exception {
+        Path modDir = Files.createTempDirectory("yon-patch-bg-sqlpkg");
+        Path output = Files.createTempDirectory("yon-patch-bg-out");
+        try {
+            Path sqlJava = modDir.resolve("src/main/java/example/sql/Query.java");
+            Path docsJava = modDir.resolve("src/main/java/example/docs/DocHelper.java");
+            Path scriptsJava = modDir.resolve("src/main/java/example/scripts/ScriptRunner.java");
+            Path svcJava = modDir.resolve("src/main/java/example/service/Service.java");
+            Path testJava = modDir.resolve("src/test/java/example/sql/QueryTest.java");
+            // Workspace-level ignored dirs (outside src/) must still be excluded
+            Path rootSql = modDir.resolve("sql/init.sql");
+            Path rootDocs = modDir.resolve("docs/notes.md");
+
+            for (Path p : List.of(sqlJava, docsJava, scriptsJava, svcJava, testJava, rootSql, rootDocs)) {
+                Files.createDirectories(p.getParent());
+            }
+            Files.writeString(sqlJava, "package example.sql; public class Query {}", StandardCharsets.UTF_8);
+            Files.writeString(docsJava, "package example.docs; public class DocHelper {}", StandardCharsets.UTF_8);
+            Files.writeString(scriptsJava, "package example.scripts; public class ScriptRunner {}", StandardCharsets.UTF_8);
+            Files.writeString(svcJava, "package example.service; public class Service {}", StandardCharsets.UTF_8);
+            Files.writeString(testJava, "package example.sql; public class QueryTest {}", StandardCharsets.UTF_8);
+            Files.writeString(rootSql, "SELECT 1;", StandardCharsets.UTF_8);
+            Files.writeString(rootDocs, "# notes", StandardCharsets.UTF_8);
+
+            Path outDir = Files.createDirectories(modDir.resolve("target/classes"));
+            for (String rel : List.of(
+                    "example/sql/Query.class",
+                    "example/docs/DocHelper.class",
+                    "example/scripts/ScriptRunner.class",
+                    "example/service/Service.class",
+                    "example/sql/QueryTest.class"
+            )) {
+                Path cls = outDir.resolve(rel);
+                Files.createDirectories(cls.getParent());
+                Files.writeString(cls, "bytecode-" + rel, StandardCharsets.UTF_8);
+            }
+            // Ensure class mtime >= java mtime
+            var now = java.nio.file.attribute.FileTime.fromMillis(System.currentTimeMillis() + 2000L);
+            for (String rel : List.of(
+                    "example/sql/Query.class",
+                    "example/docs/DocHelper.class",
+                    "example/scripts/ScriptRunner.class",
+                    "example/service/Service.class"
+            )) {
+                Files.setLastModifiedTime(outDir.resolve(rel), now);
+            }
+
+            Module mod = createModule("bgSqlPkgMod");
+            VirtualFile modRootVf = LocalFileSystem.getInstance().refreshAndFindFileByNioFile(modDir);
+            assertNotNull(modRootVf);
+            modRootVf.refresh(false, true);
+            PsiTestUtil.addContentRoot(mod, modRootVf);
+            VirtualFile prodSrcVf = modRootVf.findFileByRelativePath("src/main/java");
+            VirtualFile testSrcVf = modRootVf.findFileByRelativePath("src/test/java");
+            VirtualFile outDirVf = modRootVf.findFileByRelativePath("target/classes");
+            assertNotNull(prodSrcVf);
+            assertNotNull(testSrcVf);
+            assertNotNull(outDirVf);
+            PsiTestUtil.addSourceRoot(mod, prodSrcVf, false);
+            PsiTestUtil.addSourceRoot(mod, testSrcVf, true);
+            PsiTestUtil.setCompilerOutputPath(mod, outDirVf.getUrl(), false);
+
+            // P1-09: Compile collection from module root must include sql/docs/scripts/service and exclude test
+            List<VirtualFile> toCompile = PatcherDialog.collectJavaFilesToCompile(
+                    new VirtualFile[]{modRootVf}, getProject()
+            );
+            List<String> compileNames = toCompile.stream().map(VirtualFile::getName).sorted().toList();
+            assertEquals(List.of("DocHelper.java", "Query.java", "ScriptRunner.java", "Service.java"), compileNames);
+
+            // P1-08 + P1-09: Exporting from a pooled background thread (NO read lock held) must succeed cleanly!
+            ExportPatcherUtil exporter = new ExportPatcherUtil(
+                    getProject(),
+                    new VirtualFile[]{modRootVf},
+                    output.toString(),
+                    "bgsqlpkg",
+                    false,
+                    "nccloud",
+                    true,
+                    "proj",
+                    false,
+                    false,
+                    false,
+                    "",
+                    "",
+                    "dev",
+                    "ncc2105"
+            );
+            java.util.concurrent.Future<?> future = com.intellij.openapi.application.ApplicationManager.getApplication()
+                    .executeOnPooledThread(() -> {
+                        try {
+                            exporter.exportPatcher(new EmptyProgressIndicator());
+                        } catch (Exception e) {
+                            throw new RuntimeException(e);
+                        }
+                    });
+            future.get(30, java.util.concurrent.TimeUnit.SECONDS);
+
+            try (ZipFile zf = new ZipFile(exporter.getZipPath().toFile())) {
+                assertNotNull("sql package class must be exported", zf.getEntry("nccloud/WEB-INF/classes/example/sql/Query.class"));
+                assertNotNull("docs package class must be exported", zf.getEntry("nccloud/WEB-INF/classes/example/docs/DocHelper.class"));
+                assertNotNull("scripts package class must be exported", zf.getEntry("nccloud/WEB-INF/classes/example/scripts/ScriptRunner.class"));
+                assertNotNull("service package class must be exported", zf.getEntry("nccloud/WEB-INF/classes/example/service/Service.class"));
+                assertNull("test class must NOT be exported", zf.getEntry("nccloud/WEB-INF/classes/example/sql/QueryTest.class"));
+            }
+        } finally {
+            FileUtil.delete(modDir.toFile());
+            FileUtil.delete(output.toFile());
+        }
+    }
 }

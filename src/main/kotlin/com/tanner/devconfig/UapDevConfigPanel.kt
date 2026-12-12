@@ -121,7 +121,10 @@ class UapDevConfigPanel(
         private set
 
     private var suppressModifyTracking = false
-    private var dirtyFlag = false
+    private var dataSourceDirty = false
+    private var modulesDirty = false
+    private var savedMustSnapshot: Map<String, Boolean>? = null
+    private var savedStartSnapshot: Map<String, Boolean>? = null
 
     private val homeReloadTimer = Timer(400) {
         dataSourceComponent.reloadAsync()
@@ -201,7 +204,6 @@ class UapDevConfigPanel(
                 dataSourceComponent.cancelPendingLoad()
                 invalidateModules()
                 isLibSynced = false
-                markDirtyIfInteractive()
                 if (homeBrowseField.text.isBlank()) {
                     homeReloadTimer.stop()
                     dataSourceComponent.reloadAsync()
@@ -211,23 +213,37 @@ class UapDevConfigPanel(
             }
         })
 
-        dataSourceComponent.addMutationListener { markDirtyIfInteractive() }
+        dataSourceComponent.addMutationListener { markDataSourceDirtyIfInteractive() }
         dataSourceComponent.addLoadingStateListener { loading ->
             if (!loading) {
-                dirtyFlag = isHomePathChanged()
+                dataSourceDirty = false
             }
         }
         dataSourceComponent.addLoadStatusListener { message, error ->
             updateHomeStatus(message, error)
         }
 
-        mustTablePanel.addCheckStateListener { _, _ -> markDirtyIfInteractive() }
-        selTablePanel.addCheckStateListener { _, _ -> markDirtyIfInteractive() }
+        mustTablePanel.addCheckStateListener { _, _ -> markModulesDirtyIfInteractive() }
+        selTablePanel.addCheckStateListener { _, _ -> markModulesDirtyIfInteractive() }
     }
 
-    private fun markDirtyIfInteractive() {
+    private fun markDataSourceDirtyIfInteractive() {
         if (!suppressModifyTracking && !dataSourceComponent.isDataSourceLoading) {
-            dirtyFlag = true
+            dataSourceDirty = true
+        }
+    }
+
+    private fun markModulesDirtyIfInteractive() {
+        if (suppressModifyTracking) {
+            return
+        }
+        val mustSnap = savedMustSnapshot
+        val startSnap = savedStartSnapshot
+        modulesDirty = if (mustSnap != null && startSnap != null && isModulesInitialized) {
+            TableModelUtil.snapshotTableSelections(mustTablePanel.model) != mustSnap ||
+                TableModelUtil.snapshotTableSelections(selTablePanel.model) != startSnap
+        } else {
+            true
         }
     }
 
@@ -281,6 +297,9 @@ class UapDevConfigPanel(
 
     fun invalidateModules() {
         isModulesInitialized = false
+        modulesDirty = false
+        savedMustSnapshot = null
+        savedStartSnapshot = null
         moduleLoadVersion.incrementAndGet()
     }
 
@@ -348,6 +367,11 @@ class UapDevConfigPanel(
                         } finally {
                             suppressModifyTracking = false
                         }
+                        if (!preserveUnapplied) {
+                            savedMustSnapshot = TableModelUtil.snapshotTableSelections(mustTablePanel.model)
+                            savedStartSnapshot = TableModelUtil.snapshotTableSelections(selTablePanel.model)
+                            modulesDirty = false
+                        }
                         isModulesInitialized = true
                     }
                 } finally {
@@ -367,7 +391,8 @@ class UapDevConfigPanel(
         return homeBrowseField.text.trim() != savedHome.trim()
     }
 
-    fun isModified(): Boolean = !dataSourceComponent.isDataSourceLoading && (dirtyFlag || isHomePathChanged())
+    fun isModified(): Boolean =
+        isHomePathChanged() || modulesDirty || (!dataSourceComponent.isDataSourceLoading && dataSourceDirty)
 
     fun reset() {
         invalidateModules()
@@ -377,7 +402,8 @@ class UapDevConfigPanel(
             homeBrowseField.text = environment?.uapHomePath.orEmpty()
             mustTablePanel.clearRows()
             selTablePanel.clearRows()
-            dirtyFlag = false
+            dataSourceDirty = false
+            modulesDirty = false
         } finally {
             suppressModifyTracking = false
         }
@@ -396,7 +422,9 @@ class UapDevConfigPanel(
                 throw BusinessException("模块尚未加载完成")
             }
             TableModelUtil.saveModuleConfig(project, mustTablePanel.model, selTablePanel.model)
-            dirtyFlag = isHomePathChanged()
+            savedMustSnapshot = TableModelUtil.snapshotTableSelections(mustTablePanel.model)
+            savedStartSnapshot = TableModelUtil.snapshotTableSelections(selTablePanel.model)
+            modulesDirty = false
         }
     }
 
@@ -412,12 +440,22 @@ class UapDevConfigPanel(
         }
         val homeChanged = isHomePathChanged()
         val environment = UapProjectEnvironment.getInstance(project)
+        val prevHome = environment?.uapHomePath
+        val prevVersion = environment?.uapVersion
         if (environment != null) {
             environment.uapHomePath = homePath
             environment.uapVersion = UapUtil.getUapVersion(homePath).orEmpty()
         }
-        promptClasspathSyncIfHomeChanged(homeChanged, homePath)
-        dirtyFlag = false
+        try {
+            syncClasspathAndRunConfigsIfHomeChanged(homeChanged, homePath)
+        } catch (t: Throwable) {
+            if (environment != null) {
+                environment.uapHomePath = prevHome.orEmpty()
+                environment.uapVersion = prevVersion.orEmpty()
+            }
+            throw t
+        }
+        dataSourceDirty = false
         return SaveOutcome.SAVED
     }
 
@@ -440,12 +478,23 @@ class UapDevConfigPanel(
         }
         invalidateModules()
         isLibSynced = false
-        dirtyFlag = false
+        dataSourceDirty = false
+        modulesDirty = false
         return if (hadSavedHome) SaveOutcome.CLEARED_HOME else SaveOutcome.NO_OP
     }
 
-    private fun promptClasspathSyncIfHomeChanged(homeChanged: Boolean, homePath: String) {
-        if (homeChanged && !isLibSynced) {
+    /**
+     * Handles post-Home-change synchronization:
+     * 1. Prompts for project classpath rescan ONLY when the user has not already manually synced libraries.
+     * 2. Independently refreshes managed UAP Run Configurations whenever [homeChanged] is `true`, even if
+     *    libraries were synced manually prior to saving, so working directory & `nc.server.location` never stay stale.
+     */
+    @Throws(BusinessException::class)
+    private fun syncClasspathAndRunConfigsIfHomeChanged(homeChanged: Boolean, homePath: String) {
+        if (!homeChanged) {
+            return
+        }
+        if (!isLibSynced) {
             val syncLibs = MessageDialogBuilder.yesNo(
                 "同步项目类路径",
                 "检测到 NC Home 已变更，是否立即重新扫描并更新项目 UAP 类路径？"
@@ -454,8 +503,8 @@ class UapDevConfigPanel(
                 LibrariesUtil.setLibrariesWithProgress(project, homePath)
                 isLibSynced = true
             }
-            CreatApplicationConfigurationUtil.update(project)
         }
+        CreatApplicationConfigurationUtil.update(project)
     }
 
     @Throws(BusinessException::class)
@@ -471,17 +520,30 @@ class UapDevConfigPanel(
 
         val homeChanged = isHomePathChanged()
         val environment = UapProjectEnvironment.getInstance(project)
+        val prevHome = environment?.uapHomePath
+        val prevVersion = environment?.uapVersion
         if (environment != null) {
             environment.uapHomePath = homePath
             environment.uapVersion = UapUtil.getUapVersion(homePath).orEmpty()
         }
 
-        promptClasspathSyncIfHomeChanged(homeChanged, homePath)
+        try {
+            syncClasspathAndRunConfigsIfHomeChanged(homeChanged, homePath)
+        } catch (t: Throwable) {
+            if (environment != null) {
+                environment.uapHomePath = prevHome.orEmpty()
+                environment.uapVersion = prevVersion.orEmpty()
+            }
+            throw t
+        }
 
         if (isModulesInitialized) {
             TableModelUtil.saveModuleConfig(project, mustTablePanel.model, selTablePanel.model)
+            savedMustSnapshot = TableModelUtil.snapshotTableSelections(mustTablePanel.model)
+            savedStartSnapshot = TableModelUtil.snapshotTableSelections(selTablePanel.model)
+            modulesDirty = false
         }
-        dirtyFlag = false
+        dataSourceDirty = false
         return SaveOutcome.SAVED
     }
 

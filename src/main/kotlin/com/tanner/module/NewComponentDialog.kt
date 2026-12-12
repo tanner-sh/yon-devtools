@@ -20,7 +20,12 @@ import com.tanner.base.ConfigureFileUtil
 import com.tanner.base.ProjectManager
 import com.tanner.ui.UapNotifications
 import java.io.File
+import java.nio.charset.StandardCharsets
+import java.nio.file.Files
+import java.nio.file.Path
+import java.nio.file.StandardCopyOption
 import java.text.MessageFormat
+import java.util.UUID
 import javax.swing.Action
 import javax.swing.JComponent
 import javax.swing.event.DocumentEvent
@@ -110,76 +115,43 @@ class NewComponentDialog(private val event: AnActionEvent) : DialogWrapper(event
         val project = event.project ?: return
         val name = nameField.text.trim()
         val display = displayField.text.trim()
-        val componentDir = File(moduleRootPath, name)
+        val moduleRoot = File(moduleRootPath)
 
-        val dirs = arrayOf(
-            "META-INF", "METADATA", "resources",
-            "src/public", "src/private", "src/client",
-            "script/conf", "config"
-        )
-        val util = ConfigureFileUtil()
-        val manifest = File(moduleRootPath, "manifest.xml")
-        var oldManifest: String? = null
         try {
-            if (manifest.exists()) {
-                oldManifest = util.readTemplate(manifest)
-            }
-            val componentTemplate = util.readTemplate("component.xml")
-            val componentContent = MessageFormat.format(componentTemplate, name, display)
-            val newManifest = if (oldManifest != null) {
-                val businessTemplate = util.readTemplate("BusinessComponet.xml")
-                val appended = MessageFormat.format(businessTemplate, name, display)
-                    .replace("<Manifest>", "")
-                oldManifest.replace("</Manifest>", appended)
-            } else {
-                val manifestTemplate = util.readTemplate("manifest.xml")
-                MessageFormat.format(manifestTemplate, name, display)
-            }
-
-            for (dir in dirs) {
-                val dirFile = File(componentDir, dir)
-                if (!dirFile.mkdirs() && !dirFile.isDirectory) {
-                    throw BusinessException("无法创建组件目录: ${dirFile.path}")
-                }
-            }
-            util.outFile(File(componentDir, "component.xml"), componentContent, "utf-8", false)
-            util.outFile(manifest, newManifest, "utf-8", false)
-
-            val moduleName = componentDir.parentFile.name
-            val module = ProjectManager.getInstance().getModule(project, moduleName)
-                ?: throw BusinessException("未找到所属模块: $moduleName")
-            val modifiableModel = ModuleRootManager.getInstance(module).modifiableModel
-            val contentEntries = modifiableModel.contentEntries
-            if (contentEntries.isEmpty()) {
-                modifiableModel.dispose()
-                throw BusinessException("模块缺少内容根目录: ${module.name}")
-            }
-            val contentEntry = contentEntries[0]
-            for (dir in dirs) {
-                if (dir.contains("src")) {
-                    val path = FileUtil.toSystemIndependentName(File(componentDir, dir).path)
-                    val sourceRoot = LocalFileSystem.getInstance().refreshAndFindFileByPath(path)
-                    if (sourceRoot == null) {
+            createComponentWithRollback(
+                moduleRoot = moduleRoot,
+                name = name,
+                display = display,
+                util = ConfigureFileUtil(),
+                afterFilesWritten = { componentDir, manifest, dirs ->
+                    val moduleName = componentDir.parentFile.name
+                    val module = ProjectManager.getInstance().getModule(project, moduleName)
+                        ?: throw BusinessException("未找到所属模块: $moduleName")
+                    val modifiableModel = ModuleRootManager.getInstance(module).modifiableModel
+                    val contentEntries = modifiableModel.contentEntries
+                    if (contentEntries.isEmpty()) {
                         modifiableModel.dispose()
-                        throw BusinessException("无法刷新源码目录: $dir")
+                        throw BusinessException("模块缺少内容根目录: ${module.name}")
                     }
-                    contentEntry.addSourceFolder(sourceRoot, false)
+                    val contentEntry = contentEntries[0]
+                    for (dir in dirs) {
+                        if (dir.contains("src")) {
+                            val path = FileUtil.toSystemIndependentName(File(componentDir, dir).path)
+                            val sourceRoot = LocalFileSystem.getInstance().refreshAndFindFileByPath(path)
+                            if (sourceRoot == null) {
+                                modifiableModel.dispose()
+                                throw BusinessException("无法刷新源码目录: $dir")
+                            }
+                            contentEntry.addSourceFolder(sourceRoot, false)
+                        }
+                    }
+                    ApplicationManager.getApplication().runWriteAction { modifiableModel.commit() }
+                    LocalFileSystem.getInstance().refreshAndFindFileByIoFile(manifest)
+                    UapNotifications.info(project, "UAP 组件已创建", "已在模块 $moduleName 下创建组件 $name")
                 }
-            }
-            ApplicationManager.getApplication().runWriteAction { modifiableModel.commit() }
-            LocalFileSystem.getInstance().refreshAndFindFileByIoFile(manifest)
-            UapNotifications.info(project, "UAP 组件已创建", "已在模块 $moduleName 下创建组件 $name")
+            )
             super.doOKAction()
         } catch (e: Exception) {
-            FileUtil.delete(componentDir)
-            try {
-                if (oldManifest == null) {
-                    FileUtil.delete(manifest)
-                } else {
-                    util.outFile(manifest, oldManifest, "utf-8", false)
-                }
-            } catch (_: Exception) {
-            }
             UapNotifications.error(project, "创建 UAP 组件失败", e.message ?: e.javaClass.simpleName)
         }
     }
@@ -189,4 +161,122 @@ class NewComponentDialog(private val event: AnActionEvent) : DialogWrapper(event
     override fun getDimensionServiceKey(): String = "yon.devtools.new.component.dialog"
 
     override fun createCenterPanel(): JComponent = centerPanel
+
+    companion object {
+        private val COMPONENT_SUBDIRS = arrayOf(
+            "META-INF", "METADATA", "resources",
+            "src/public", "src/private", "src/client",
+            "script/conf", "config"
+        )
+
+        /**
+         * Creates a UAP component directory tree and updates/creates `manifest.xml` with strict rollback:
+         * - Fails fast if an existing `manifest.xml` cannot be read (never deletes or modifies it).
+         * - Only deletes `componentDir` if this call created it.
+         * - Restores original `manifest.xml` byte-for-byte on rollback if it existed prior to this call,
+         *   or deletes `manifest.xml` only if this call created it.
+         * - Surfaces rollback failures in the thrown exception instead of swallowing them silently.
+         */
+        @JvmStatic
+        @Throws(BusinessException::class)
+        fun createComponentWithRollback(
+            moduleRoot: File,
+            name: String,
+            display: String,
+            util: ConfigureFileUtil = ConfigureFileUtil(),
+            afterFilesWritten: (componentDir: File, manifest: File, dirs: Array<String>) -> Unit = { _, _, _ -> }
+        ) {
+            val componentDir = File(moduleRoot, name)
+            if (componentDir.exists()) {
+                throw BusinessException("组件目录已存在，拒绝覆盖: ${componentDir.path}")
+            }
+            val manifest = File(moduleRoot, "manifest.xml")
+            val manifestPath = manifest.toPath()
+            val manifestExisted = Files.exists(manifestPath)
+            val originalManifestBytes: ByteArray? = if (manifestExisted) {
+                try {
+                    Files.readAllBytes(manifestPath)
+                } catch (e: Exception) {
+                    throw BusinessException("读取原有 manifest.xml 失败，已中止创建以保护原文件: ${e.message}", e)
+                }
+            } else {
+                null
+            }
+            val oldManifestText: String? = if (manifestExisted) {
+                util.readTemplate(manifest)
+            } else {
+                null
+            }
+
+            val componentTemplate = util.readTemplate("component.xml")
+            val componentContent = MessageFormat.format(componentTemplate, name, display)
+            val newManifest = if (oldManifestText != null) {
+                val businessTemplate = util.readTemplate("BusinessComponet.xml")
+                val appended = MessageFormat.format(businessTemplate, name, display)
+                    .replace("<Manifest>", "")
+                oldManifestText.replace("</Manifest>", appended)
+            } else {
+                val manifestTemplate = util.readTemplate("manifest.xml")
+                MessageFormat.format(manifestTemplate, name, display)
+            }
+
+            var componentDirCreated = false
+            var manifestWritten = false
+            try {
+                if (!componentDir.mkdirs() && !componentDir.isDirectory) {
+                    throw BusinessException("无法创建组件目录: ${componentDir.path}")
+                }
+                componentDirCreated = true
+                for (dir in COMPONENT_SUBDIRS) {
+                    val dirFile = File(componentDir, dir)
+                    if (!dirFile.mkdirs() && !dirFile.isDirectory) {
+                        throw BusinessException("无法创建组件目录: ${dirFile.path}")
+                    }
+                }
+                util.outFile(File(componentDir, "component.xml"), componentContent, "utf-8", false)
+                writeBytesAtomically(manifestPath, newManifest.toByteArray(StandardCharsets.UTF_8))
+                manifestWritten = true
+                afterFilesWritten(componentDir, manifest, COMPONENT_SUBDIRS)
+            } catch (e: Exception) {
+                val rollbackErrors = ArrayList<String>()
+                if (componentDirCreated) {
+                    if (!FileUtil.delete(componentDir) && componentDir.exists()) {
+                        rollbackErrors.add("清理新建组件目录失败: ${componentDir.path}")
+                    }
+                }
+                if (manifestWritten) {
+                    try {
+                        if (manifestExisted && originalManifestBytes != null) {
+                            writeBytesAtomically(manifestPath, originalManifestBytes)
+                        } else if (!manifestExisted) {
+                            Files.deleteIfExists(manifestPath)
+                        }
+                    } catch (rbErr: Exception) {
+                        rollbackErrors.add("恢复 manifest.xml 失败: ${rbErr.message}")
+                    }
+                }
+                if (rollbackErrors.isNotEmpty()) {
+                    val msg = "${e.message ?: e.javaClass.simpleName}（回滚异常: ${rollbackErrors.joinToString("; ")}）"
+                    throw BusinessException(msg, e)
+                }
+                if (e is BusinessException) {
+                    throw e
+                }
+                throw BusinessException(e.message ?: e.javaClass.simpleName, e)
+            }
+        }
+
+        private fun writeBytesAtomically(target: Path, bytes: ByteArray) {
+            val normTarget = target.toAbsolutePath().normalize()
+            val parent = normTarget.parent ?: throw BusinessException("无效文件路径: $target")
+            Files.createDirectories(parent)
+            val tmp = parent.resolve(".${normTarget.fileName}.${UUID.randomUUID().toString().take(8)}.tmp")
+            try {
+                Files.write(tmp, bytes)
+                Files.move(tmp, normTarget, StandardCopyOption.REPLACE_EXISTING)
+            } finally {
+                Files.deleteIfExists(tmp)
+            }
+        }
+    }
 }

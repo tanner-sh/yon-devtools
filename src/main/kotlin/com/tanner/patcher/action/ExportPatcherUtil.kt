@@ -1,5 +1,6 @@
 package com.tanner.patcher.action
 
+import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.diagnostic.Logger
 import com.intellij.openapi.module.LanguageLevelUtil
 import com.intellij.openapi.module.Module
@@ -9,11 +10,9 @@ import com.intellij.openapi.progress.ProgressIndicator
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.roots.CompilerModuleExtension
 import com.intellij.openapi.roots.ModuleRootManager
-import com.intellij.openapi.roots.ProjectFileIndex
+import com.intellij.openapi.util.ThrowableComputable
 import com.intellij.openapi.util.io.FileUtil
 import com.intellij.openapi.util.text.StringUtil
-import com.intellij.openapi.vfs.LocalFileSystem
-import com.intellij.openapi.vfs.VfsUtilCore
 import com.intellij.openapi.vfs.VirtualFile
 import com.tanner.base.BusinessException
 import com.tanner.base.ConfigureFileUtil
@@ -22,13 +21,13 @@ import com.tanner.base.XmlUtil
 import com.tanner.base.YonDevToolsPaths
 import java.io.File
 import java.io.FileInputStream
+import java.nio.file.Files
 import java.nio.file.Path
 import java.text.MessageFormat
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Objects
 import java.util.UUID
-import java.util.regex.Matcher
 import java.util.regex.Pattern
 
 /**
@@ -141,38 +140,119 @@ class ExportPatcherUtil @Throws(BusinessException::class) constructor(
     val zipPath: Path
         get() = targetZipPath
 
+    private data class ModuleSnapshot(
+        val name: String,
+        val primaryContentRoot: Path?,
+        val contentRoots: List<Path>,
+        val prodSourceRoots: List<Path>,
+        val testSourceRoots: List<Path>,
+        val prodOutputDir: Path?,
+        val testOutputDir: Path?
+    )
+
+    private data class SelectedEntrySnapshot(
+        val path: Path,
+        val isDirectory: Boolean,
+        val moduleName: String
+    )
+
+    private data class ExportProjectSnapshot(
+        val javaVersion: String,
+        val modulesByName: Map<String, ModuleSnapshot>,
+        val selectedEntries: List<SelectedEntrySnapshot>
+    )
+
+    @Throws(BusinessException::class)
+    private fun captureProjectSnapshot(progressIndicator: ProgressIndicator): ExportProjectSnapshot {
+        return ApplicationManager.getApplication().runReadAction(ThrowableComputable<ExportProjectSnapshot, BusinessException> {
+            progressIndicator.checkCanceled()
+            if (project.isDisposed) {
+                throw BusinessException("当前项目已关闭，已中止补丁导出")
+            }
+            val modules = ModuleManager.getInstance(project).modules
+            if (modules.isEmpty()) {
+                throw BusinessException("No module found in current project")
+            }
+            val languageLevel = LanguageLevelUtil.getEffectiveLanguageLevel(modules[0])
+            val javaVersion = languageLevel.toJavaVersion().toString()
+
+            val modulesByName = LinkedHashMap<String, ModuleSnapshot>(modules.size)
+            for (module in modules) {
+                progressIndicator.checkCanceled()
+                val rootMgr = ModuleRootManager.getInstance(module)
+                val primaryRoot = ModuleRootUtil.findPrimaryContentRoot(module)
+                    ?.path?.let { Path.of(it).toAbsolutePath().normalize() }
+                val contentRoots = LinkedHashSet<Path>()
+                rootMgr.contentRoots.forEach { contentRoots.add(Path.of(it.path).toAbsolutePath().normalize()) }
+                if (primaryRoot != null) {
+                    contentRoots.add(primaryRoot)
+                }
+                val prodSourceRoots = rootMgr.getSourceRoots(false)
+                    .map { Path.of(it.path).toAbsolutePath().normalize() }
+                val prodSet = prodSourceRoots.toSet()
+                val testSourceRoots = rootMgr.getSourceRoots(true)
+                    .map { Path.of(it.path).toAbsolutePath().normalize() }
+                    .filter { it !in prodSet }
+                val compilerExt = CompilerModuleExtension.getInstance(module)
+                val prodOut = compilerExt?.compilerOutputPath?.path?.let { Path.of(it).toAbsolutePath().normalize() }
+                val testOut = compilerExt?.compilerOutputPathForTests?.path?.let { Path.of(it).toAbsolutePath().normalize() }
+
+                modulesByName[module.name] = ModuleSnapshot(
+                    name = module.name,
+                    primaryContentRoot = primaryRoot,
+                    contentRoots = contentRoots.toList(),
+                    prodSourceRoots = prodSourceRoots,
+                    testSourceRoots = testSourceRoots,
+                    prodOutputDir = prodOut,
+                    testOutputDir = testOut
+                )
+            }
+
+            val selectedEntries = ArrayList<SelectedEntrySnapshot>(selectedFiles.size)
+            for (file in selectedFiles) {
+                progressIndicator.checkCanceled()
+                if (!file.isValid) {
+                    throw BusinessException("所选文件已失效: ${file.path}")
+                }
+                val selectedModule = ModuleUtil.findModuleForFile(file, project)
+                    ?: throw BusinessException("File is not in a module: " + file.path)
+                selectedEntries.add(
+                    SelectedEntrySnapshot(
+                        path = Path.of(file.path).toAbsolutePath().normalize(),
+                        isDirectory = file.isDirectory,
+                        moduleName = selectedModule.name
+                    )
+                )
+            }
+
+            ExportProjectSnapshot(
+                javaVersion = javaVersion,
+                modulesByName = modulesByName,
+                selectedEntries = selectedEntries
+            )
+        })
+    }
+
     @Throws(Exception::class)
     private fun writePatch(progressIndicator: ProgressIndicator, replaceExisting: Boolean) {
-        //所有module
-        val moduleMap = HashMap<String, Module>()
-        val modules = ModuleManager.getInstance(project).modules
-        if (modules.isEmpty()) {
-            throw BusinessException("No module found in current project")
-        }
-        for (module in modules) {
-            moduleMap[module.name] = module
-        }
-        //获取编译版本
-        val languageLevel = LanguageLevelUtil.getEffectiveLanguageLevel(modules[0])
-        val javaVersion = languageLevel.toJavaVersion().toString()
+        val snapshot = captureProjectSnapshot(progressIndicator)
+        val javaVersion = snapshot.javaVersion
         //选取文件路径和模块之间的关系
-        val modulePathMap = HashMap<String, MutableSet<String>>()
-        val explicitlySelectedPaths = selectedFiles
+        val modulePathMap = LinkedHashMap<String, MutableSet<String>>()
+        val explicitlySelectedPaths = snapshot.selectedEntries
             .filter { !it.isDirectory }
-            .map { Path.of(it.path).toAbsolutePath().normalize() }
+            .map { it.path }
             .toSet()
-        for (file in selectedFiles) {
+        for (entry in snapshot.selectedEntries) {
             progressIndicator.checkCanceled()
-            val path = File(file.path).path
-            //从文件路径中截取module名
-            val selectedModule = ModuleUtil.findModuleForFile(file, project)
-                ?: throw BusinessException("File is not in a module: " + file.path)
-            val moduleName = selectedModule.name
-            //判断如是选择了模块或者组件，则获取所有可导出的目录
-            val selectedMod = moduleMap.getValue(moduleName)
-            val fileList = getAllFileList(path, selectedMod)
-            val fileUrlSet = modulePathMap.getOrPut(moduleName) { HashSet() }
+            if (project.isDisposed) {
+                throw BusinessException("当前项目已关闭，已中止补丁导出")
+            }
+            val selectedMod = snapshot.modulesByName.getValue(entry.moduleName)
+            val fileList = getAllFileList(entry.path.toString(), selectedMod)
+            val fileUrlSet = modulePathMap.getOrPut(entry.moduleName) { LinkedHashSet() }
             for (str in fileList) {
+                progressIndicator.checkCanceled()
                 getFileUrl(str, fileUrlSet, selectedMod)
             }
         }
@@ -189,12 +269,18 @@ class ExportPatcherUtil @Throws(BusinessException::class) constructor(
         var moduleIndex = 1
         LOG.info("Start patch export, module count: " + modulePathMap.size)
         for ((moduleName, fileUrlSet) in modulePathMap) {
-            val module = moduleMap.getValue(moduleName)
+            if (project.isDisposed) {
+                throw BusinessException("当前项目已关闭，已中止补丁导出")
+            }
+            val module = snapshot.modulesByName.getValue(moduleName)
             LOG.info("Export module " + moduleIndex + ": " + moduleName + ", file count: " + fileUrlSet.size)
-            val outPath = CompilerModuleExtension.getInstance(module)?.compilerOutputPath
+            val outPath = module.prodOutputDir
             val ncModuleName = getNCModuleName(module)
             for (fileUrl in fileUrlSet) {
                 progressIndicator.checkCanceled()
+                if (project.isDisposed) {
+                    throw BusinessException("当前项目已关闭，已中止补丁导出")
+                }
                 val fromFile = File(fileUrl)
                 val fileName = fromFile.name
                 val isExplicitFile = fromFile.toPath().toAbsolutePath().normalize() in explicitlySelectedPaths
@@ -209,7 +295,7 @@ class ExportPatcherUtil @Throws(BusinessException::class) constructor(
                         module = module,
                         moduleName = moduleName,
                         ncModuleName = ncModuleName,
-                        compilerOutputUrl = outPath.path,
+                        compilerOutputUrl = outPath.toString(),
                         fromFile = fromFile,
                         explicitlySelected = isExplicitFile
                     ) ?: continue
@@ -245,6 +331,9 @@ class ExportPatcherUtil @Throws(BusinessException::class) constructor(
             throw BusinessException("没有可导出的补丁文件，请检查文件类型与目录")
         }
         progressIndicator.checkCanceled()
+        if (project.isDisposed) {
+            throw BusinessException("当前项目已关闭，已中止补丁导出")
+        }
         //创建ncm日志文件,只有ncccloud和ncchr的代码创建
         if (webServerName.endsWith("nccloud") || webServerName.endsWith("ncchr") || webServerName.endsWith("fbip")) {
             //修改模块包含对应的web服务
@@ -334,16 +423,12 @@ class ExportPatcherUtil @Throws(BusinessException::class) constructor(
 
     /**
      * 获取nc模块名称
-     *
-     * @param module module
-     * @return String
      */
-    private fun getNCModuleName(module: Module): String? {
+    private fun getNCModuleName(module: ModuleSnapshot): String? {
         var ncModuleName: String? = null
         try {
-            val moduleRoot = ModuleRootUtil.findPrimaryContentRoot(module) ?: return null
-            val modulePath = moduleRoot.path
-            val file = File(modulePath + PATH_META_INF + File.separator + FILE_MODULE)
+            val moduleRoot = module.primaryContentRoot ?: return null
+            val file = moduleRoot.resolve("META-INF").resolve(FILE_MODULE).toFile()
             if (file.exists()) {
                 FileInputStream(file).use { input ->
                     val doc = XmlUtil.parseWithRestrictedDoctype(input)
@@ -361,19 +446,12 @@ class ExportPatcherUtil @Throws(BusinessException::class) constructor(
      * Returns `true` if [fromFile] resides inside test sources or test resources (and should be skipped during
      * directory export), or throws [BusinessException] if the user explicitly selected that test file directly.
      */
-    private fun checkOrSkipTestContent(module: Module, fromFile: File, explicitlySelected: Boolean): Boolean {
+    private fun checkOrSkipTestContent(module: ModuleSnapshot, fromFile: File, explicitlySelected: Boolean): Boolean {
         val normFile = fromFile.toPath().toAbsolutePath().normalize()
-        val vf = LocalFileSystem.getInstance().findFileByIoFile(fromFile)
-        val fileIndex = ProjectFileIndex.getInstance(project)
-
-        val inIdeaTestRoot = vf != null && fileIndex.isInTestSourceContent(vf)
+        val inIdeaTestRoot = module.testSourceRoots.any { normFile.startsWith(it) }
         val matchedContentRoot = findEnclosingContentRoot(module, normFile)
         val relFromContent = matchedContentRoot?.relativize(normFile)?.toString()?.replace('\\', '/')
-        val inTestPathConvention = relFromContent != null && (
-            relFromContent.startsWith("src/test/") ||
-                relFromContent.contains("/src/test/") ||
-                relFromContent.startsWith("test/")
-            )
+        val inTestPathConvention = relFromContent != null && isTestRelativePath(relFromContent)
 
         if (inIdeaTestRoot || inTestPathConvention) {
             if (explicitlySelected) {
@@ -389,7 +467,7 @@ class ExportPatcherUtil @Throws(BusinessException::class) constructor(
      */
     @Throws(Exception::class)
     private fun exportXml(
-        module: Module,
+        module: ModuleSnapshot,
         moduleName: String,
         ncModuleName: String?,
         fromFile: File,
@@ -436,29 +514,21 @@ class ExportPatcherUtil @Throws(BusinessException::class) constructor(
      * returning a leading-[File.separator] relative path after stripping any matching [stripPrefixes].
      */
     private fun resolveXmlOrResourceRelativeUnderSrc(
-        module: Module,
+        module: ModuleSnapshot,
         fromFile: File,
         stripPrefixes: List<String>
     ): String {
         val normFile = fromFile.toPath().toAbsolutePath().normalize()
-        val vf = LocalFileSystem.getInstance().findFileByIoFile(fromFile)
-        val fileIndex = ProjectFileIndex.getInstance(project)
-        val rootManager = ModuleRootManager.getInstance(module)
         val matchedContentRoot = findEnclosingContentRoot(module, normFile)
 
         // 1. Prefer IDEA's deepest configured PRODUCTION source or resource root (excluding test roots!)
-        val prodSourceRoots = rootManager.getSourceRoots(false)
-        val prodRootPathSet = prodSourceRoots.map { Path.of(it.path).toAbsolutePath().normalize() }.toSet()
-        val indexedRoot = vf?.let { fileIndex.getSourceRootForFile(it) }
-            ?.takeIf { Path.of(it.path).toAbsolutePath().normalize() in prodRootPathSet || !fileIndex.isInTestSourceContent(it) }
-        val sourceRootVf = indexedRoot
-            ?: prodSourceRoots
-                .filter { normFile.startsWith(Path.of(it.path).toAbsolutePath().normalize()) }
-                .maxByOrNull { Path.of(it.path).toAbsolutePath().normalize().nameCount }
+        val sourceRootPath = module.prodSourceRoots
+            .filter { normFile.startsWith(it) }
+            .maxByOrNull { it.nameCount }
 
         var slashRel: String? = null
-        if (sourceRootVf != null && vf != null) {
-            slashRel = VfsUtilCore.getRelativePath(vf, sourceRootVf, '/')?.takeIf { it.isNotBlank() }
+        if (sourceRootPath != null && normFile != sourceRootPath) {
+            slashRel = sourceRootPath.relativize(normFile).toString().replace('\\', '/').takeIf { it.isNotBlank() }
         }
         // 2. Fallback: parse relative to the enclosing IDEA module content root (immune to `/src/` above workspace)
         if (slashRel == null && matchedContentRoot != null) {
@@ -478,13 +548,12 @@ class ExportPatcherUtil @Throws(BusinessException::class) constructor(
         return File.separator + stripped.replace('/', File.separatorChar)
     }
 
-    private fun findEnclosingContentRoot(module: Module, normalizedFile: Path): Path? =
-        ModuleRootManager.getInstance(module).contentRoots
-            .map { Path.of(it.path).toAbsolutePath().normalize() }
+    private fun findEnclosingContentRoot(module: ModuleSnapshot, normalizedFile: Path): Path? =
+        module.contentRoots
             .filter { normalizedFile.startsWith(it) }
             .maxByOrNull { it.nameCount }
 
-    private fun moduleRelativeParentSlashPath(module: Module, fromFile: File): String? {
+    private fun moduleRelativeParentSlashPath(module: ModuleSnapshot, fromFile: File): String? {
         val normParent = fromFile.parentFile?.toPath()?.toAbsolutePath()?.normalize() ?: return null
         val contentRoot = findEnclosingContentRoot(module, normParent) ?: return null
         return "/" + contentRoot.relativize(normParent).toString().replace('\\', '/').trimStart('/')
@@ -494,7 +563,7 @@ class ExportPatcherUtil @Throws(BusinessException::class) constructor(
      * 导出openapi中的md描述文件
      */
     @Throws(Exception::class)
-    private fun exportOpenApiMD(module: Module, moduleName: String, fromFile: File) {
+    private fun exportOpenApiMD(module: ModuleSnapshot, moduleName: String, fromFile: File) {
         val relParent = moduleRelativeParentSlashPath(module, fromFile)
             ?: fromFile.parent.replace('\\', '/')
         val marker = "/openapi"
@@ -512,7 +581,7 @@ class ExportPatcherUtil @Throws(BusinessException::class) constructor(
      * 导出元数据文件
      */
     @Throws(Exception::class)
-    private fun exportMetaFile(module: Module, moduleName: String, ncModuleName: String?, fromFile: File) {
+    private fun exportMetaFile(module: ModuleSnapshot, moduleName: String, ncModuleName: String?, fromFile: File) {
         requireNcModuleName(ncModuleName, fromFile)
         val fileName = fromFile.name
         val relParent = moduleRelativeParentSlashPath(module, fromFile)
@@ -532,7 +601,7 @@ class ExportPatcherUtil @Throws(BusinessException::class) constructor(
      * 导出多语文件
      */
     @Throws(Exception::class)
-    private fun exportProperties(module: Module, moduleName: String, fromFile: File) {
+    private fun exportProperties(module: ModuleSnapshot, moduleName: String, fromFile: File) {
         val fileName = fromFile.name
         val relParent = moduleRelativeParentSlashPath(module, fromFile)
             ?: fromFile.parent.replace('\\', '/')
@@ -549,10 +618,6 @@ class ExportPatcherUtil @Throws(BusinessException::class) constructor(
 
     /**
      * 导出uppm文件
-     *
-     * @param moduleName   moduleName
-     * @param ncModuleName ncModuleName
-     * @param fromFile     fromFile
      */
     @Throws(Exception::class)
     private fun exportUpm(moduleName: String, ncModuleName: String?, fromFile: File) {
@@ -573,7 +638,7 @@ class ExportPatcherUtil @Throws(BusinessException::class) constructor(
      * (which breaks whenever an ancestor folder above the workspace is also named `src`).
      */
     private fun resolveJavaSourceLayout(
-        module: Module,
+        module: ModuleSnapshot,
         fromFile: File,
         explicitlySelected: Boolean
     ): ResolvedJavaSource? {
@@ -581,26 +646,21 @@ class ExportPatcherUtil @Throws(BusinessException::class) constructor(
         if (checkOrSkipTestContent(module, fromFile, explicitlySelected)) {
             return null
         }
-        val vf = LocalFileSystem.getInstance().findFileByIoFile(fromFile)
-        val fileIndex = ProjectFileIndex.getInstance(project)
-        val rootManager = ModuleRootManager.getInstance(module)
         val matchedContentRoot = findEnclosingContentRoot(module, normFile)
         val relFromContentNorm = matchedContentRoot
             ?.let { it.relativize(normFile).toString().replace('\\', '/') }
 
-        // 1. Prefer IDEA's deepest configured Java source root for this file
-        val sourceRootVf = vf?.let { fileIndex.getSourceRootForFile(it) }
-            ?: rootManager.getSourceRoots(false)
-                .filter { normFile.startsWith(Path.of(it.path).toAbsolutePath().normalize()) }
-                .maxByOrNull { Path.of(it.path).toAbsolutePath().normalize().nameCount }
+        // 1. Prefer IDEA's deepest configured production Java source root for this file
+        val sourceRootPath = module.prodSourceRoots
+            .filter { normFile.startsWith(it) }
+            .maxByOrNull { it.nameCount }
 
-        if (sourceRootVf != null && vf != null) {
-            val relToSrcRoot = VfsUtilCore.getRelativePath(vf, sourceRootVf, '/')
-            if (!relToSrcRoot.isNullOrBlank()) {
-                val srcRootNorm = sourceRootVf.path.replace('\\', '/').trimEnd('/')
+        if (sourceRootPath != null && normFile != sourceRootPath) {
+            val relToSrcRoot = sourceRootPath.relativize(normFile).toString().replace('\\', '/')
+            if (relToSrcRoot.isNotBlank()) {
+                val srcRootNorm = sourceRootPath.toString().replace('\\', '/').trimEnd('/')
                 val srcRootRel = matchedContentRoot?.let { cr ->
-                    val srcPath = Path.of(sourceRootVf.path).toAbsolutePath().normalize()
-                    if (srcPath.startsWith(cr)) cr.relativize(srcPath).toString().replace('\\', '/') else srcRootNorm
+                    if (sourceRootPath.startsWith(cr)) cr.relativize(sourceRootPath).toString().replace('\\', '/') else srcRootNorm
                 } ?: srcRootNorm
 
                 return parseTierAndPackageFromRelative(srcRootRel, relToSrcRoot)
@@ -665,7 +725,7 @@ class ExportPatcherUtil @Throws(BusinessException::class) constructor(
      */
     @Throws(Exception::class)
     private fun exportJava(
-        module: Module,
+        module: ModuleSnapshot,
         moduleName: String,
         ncModuleName: String?,
         compilerOutputUrl: String,
@@ -738,16 +798,21 @@ class ExportPatcherUtil @Throws(BusinessException::class) constructor(
      * @param elementPath elementPath
      * @param fileUrlSet  fileUrlSet
      */
-    private fun getFileUrl(elementPath: String, fileUrlSet: MutableSet<String>, module: Module) {
+    private fun getFileUrl(elementPath: String, fileUrlSet: MutableSet<String>, module: ModuleSnapshot) {
         val file = File(elementPath)
         if (!file.exists()) {
             return
         }
+        val normPath = file.toPath().toAbsolutePath().normalize()
         if (file.isDirectory) {
-            val dirName = file.name
-            if (dirName in YonDevToolsPaths.IGNORED_WORKSPACE_DIRS ||
-                dirName in IGNORED_BUILD_OUTPUT_DIR_NAMES ||
-                isCompilerOutputDirectory(module, file)
+            if (shouldSkipDirectoryInPatchScan(
+                    dir = normPath,
+                    prodSourceRoots = module.prodSourceRoots,
+                    testSourceRoots = module.testSourceRoots,
+                    contentRoots = module.contentRoots,
+                    prodOutputDir = module.prodOutputDir,
+                    testOutputDir = module.testOutputDir
+                )
             ) {
                 return
             }
@@ -765,7 +830,7 @@ class ExportPatcherUtil @Throws(BusinessException::class) constructor(
             elementPath.contains(PATH_METADATA) ||
             elementPath.contains(PATH_RESOURCES) ||
             (elementPath.contains(PATH_HOTWEBS) && elementPath.contains(PATH_OPENAPI))
-        val inIdeaSourceOrResourceRoot = isUnderModuleSourceOrResourceRoot(module, file)
+        val inIdeaSourceOrResourceRoot = module.prodSourceRoots.any { normPath.startsWith(it) }
         if (!inStandardPatchTree && !inIdeaSourceOrResourceRoot) {
             return
         }
@@ -777,22 +842,6 @@ class ExportPatcherUtil @Throws(BusinessException::class) constructor(
             isOpenApiMarkdown(elementPath)
         ) {
             fileUrlSet.add(elementPath)
-        }
-    }
-
-    private fun isCompilerOutputDirectory(module: Module, dir: File): Boolean {
-        val ext = CompilerModuleExtension.getInstance(module) ?: return false
-        val normDir = dir.toPath().toAbsolutePath().normalize()
-        val prodOut = ext.compilerOutputPath?.path?.let { Path.of(it).toAbsolutePath().normalize() }
-        val testOut = ext.compilerOutputPathForTests?.path?.let { Path.of(it).toAbsolutePath().normalize() }
-        return (prodOut != null && normDir == prodOut) || (testOut != null && normDir == testOut)
-    }
-
-    private fun isUnderModuleSourceOrResourceRoot(module: Module, file: File): Boolean {
-        val normFile = file.toPath().toAbsolutePath().normalize()
-        return com.intellij.openapi.roots.ModuleRootManager.getInstance(module).sourceRoots.any { root ->
-            val normRoot = Path.of(root.path).toAbsolutePath().normalize()
-            normFile.startsWith(normRoot)
         }
     }
 
@@ -851,7 +900,7 @@ class ExportPatcherUtil @Throws(BusinessException::class) constructor(
      * @param module module
      * @return List<String>
      */
-    private fun getAllFileList(path: String, module: Module): List<String> {
+    private fun getAllFileList(path: String, module: ModuleSnapshot): List<String> {
         var fileList: MutableList<String> = ArrayList()
         val moduleFile = File(path + PATH_META_INF + File.separator + FILE_MODULE)
         //如果是模块，就向下寻找组件
@@ -882,11 +931,9 @@ class ExportPatcherUtil @Throws(BusinessException::class) constructor(
         }
         //如果什么都不是，则判断是不是模块下的文件或者目录
         val normSelected = Path.of(path).toAbsolutePath().normalize()
-        val inAnyContentRoot = com.intellij.openapi.roots.ModuleRootManager.getInstance(module).contentRoots.any { root ->
-            normSelected.startsWith(Path.of(root.path).toAbsolutePath().normalize())
-        }
-        val primaryRoot = ModuleRootUtil.findPrimaryContentRoot(module)
-        if (inAnyContentRoot || (primaryRoot != null && normSelected.startsWith(Path.of(primaryRoot.path).toAbsolutePath().normalize()))) {
+        val inAnyContentRoot = module.contentRoots.any { root -> normSelected.startsWith(root) }
+        val primaryRoot = module.primaryContentRoot
+        if (inAnyContentRoot || (primaryRoot != null && normSelected.startsWith(primaryRoot))) {
             fileList.add(path)
         }
         return fileList
@@ -958,7 +1005,90 @@ class ExportPatcherUtil @Throws(BusinessException::class) constructor(
         private const val TYPE_REST = ".rest"
         private const val TYPE_OPENAPI_MD = ".md"
         private val PATH_OPENAPI = File.separator + "openapi"
-        private val IGNORED_BUILD_OUTPUT_DIR_NAMES = setOf("target", "out", "build")
+        private val IGNORED_BUILD_OUTPUT_DIR_NAMES = setOf("target", "out", "build", "classes")
+        private val ALWAYS_IGNORED_VCS_DIRS = setOf(".git", ".svn", ".hg", ".idea")
+
+        /**
+         * Shared directory filter used by both incremental compilation collection ([PatcherDialog]) and
+         * patch packaging ([ExportPatcherUtil]).
+         *
+         * Key rule (P1-09): Workspace-level directory ignore lists (which contain names like `sql`, `docs`, `scripts`,
+         * `build`) ONLY apply OUTSIDE production source/resource roots. Once traversal enters a production source or
+         * resource root (e.g. `src/main/java/example/sql`), legitimate Java packages named `sql`, `docs`, `scripts`,
+         * etc. are NEVER skipped — only real compiler output dirs, test source roots, and VCS hidden dirs are excluded.
+         */
+        @JvmStatic
+        internal fun shouldSkipDirectoryInPatchScan(
+            dir: Path,
+            prodSourceRoots: Collection<Path>,
+            testSourceRoots: Collection<Path>,
+            contentRoots: Collection<Path>,
+            prodOutputDir: Path? = null,
+            testOutputDir: Path? = null
+        ): Boolean {
+            val normDir = dir.toAbsolutePath().normalize()
+            val dirName = normDir.fileName?.toString().orEmpty()
+            if (dirName in ALWAYS_IGNORED_VCS_DIRS) {
+                return true
+            }
+            if ((prodOutputDir != null && normDir == prodOutputDir) ||
+                (testOutputDir != null && normDir == testOutputDir)
+            ) {
+                return true
+            }
+            if (testSourceRoots.any { normDir.startsWith(it) }) {
+                return true
+            }
+            val enclosingContent = contentRoots
+                .filter { normDir.startsWith(it) }
+                .maxByOrNull { it.nameCount }
+            val relFromContent = enclosingContent?.relativize(normDir)?.toString()?.replace('\\', '/')
+            if (relFromContent != null && isTestRelativePath(relFromContent)) {
+                return true
+            }
+
+            // Inside a configured production source/resource root OR inside a standard production tree (src/, META-INF/, etc.):
+            // NEVER filter by workspace folder names like `sql`, `docs`, `scripts`, `build`, `dist`!
+            if (isInsideProductionSourceTree(normDir, prodSourceRoots, relFromContent)) {
+                return false
+            }
+
+            return dirName in YonDevToolsPaths.IGNORED_WORKSPACE_DIRS ||
+                dirName in IGNORED_BUILD_OUTPUT_DIR_NAMES
+        }
+
+        private fun isInsideProductionSourceTree(
+            normDir: Path,
+            prodSourceRoots: Collection<Path>,
+            relFromContent: String?
+        ): Boolean {
+            if (prodSourceRoots.any { normDir.startsWith(it) }) {
+                return true
+            }
+            if (!relFromContent.isNullOrEmpty()) {
+                val segs = relFromContent.split('/').filter { it.isNotEmpty() }
+                if (segs.any { it == "src" || it == "META-INF" || it == "METADATA" || it == "resources" || it == "hotwebs" }) {
+                    return true
+                }
+            } else {
+                val normSlash = normDir.toString().replace('\\', '/')
+                if (normSlash.contains("/src/") || normSlash.endsWith("/src")) {
+                    return true
+                }
+            }
+            return false
+        }
+
+        @JvmStatic
+        internal fun isTestRelativePath(relSlash: String): Boolean {
+            val clean = relSlash.trimStart('/')
+            return clean == "test" ||
+                clean.startsWith("test/") ||
+                clean == "src/test" ||
+                clean.startsWith("src/test/") ||
+                clean.contains("/src/test/") ||
+                clean.endsWith("/src/test")
+        }
 
         private val FILE_NAME_PART_PATTERN = Regex("[\\p{L}\\p{N}._-]+")
 

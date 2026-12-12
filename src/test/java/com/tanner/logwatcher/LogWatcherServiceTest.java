@@ -237,4 +237,70 @@ public class LogWatcherServiceTest {
             watcher.dispose();
         }
     }
+
+    @Test
+    public void boundsInFlightUiFlushTasksWhenEdtIsBlockedAndPreventsPlaybackToSwitchedConsole() {
+        LogWatcherService watcher = new LogWatcherService();
+        try {
+            java.util.List<String> printedToA = new java.util.ArrayList<>();
+            java.util.List<String> printedToB = new java.util.ArrayList<>();
+            com.intellij.execution.ui.ConsoleView consoleA = createRecordingConsole(printedToA);
+            com.intellij.execution.ui.ConsoleView consoleB = createRecordingConsole(printedToB);
+
+            java.util.List<Runnable> queuedUiTasks = new java.util.ArrayList<>();
+            watcher.setUiFlushDispatcherForTest(task -> {
+                queuedUiTasks.add(task);
+                return true;
+            });
+            watcher.setConsoleView(consoleA);
+
+            int total = LogWatcherService.MAX_PENDING_LINES + 300;
+            for (int i = 0; i < total; i++) {
+                watcher.appendLog("burst-" + i);
+            }
+            // Simulate 20 timer ticks firing while EDT is blocked
+            for (int tick = 0; tick < 20; tick++) {
+                watcher.flushPendingOutputForTest();
+            }
+
+            assertEquals("At most 1 pending UI flush runnable may be queued while EDT is blocked", 1, queuedUiTasks.size());
+            org.junit.Assert.assertTrue(watcher.hasScheduledUiFlush());
+            assertEquals("Queue must stay bounded without draining into unbounded UI closures",
+                    LogWatcherService.MAX_PENDING_LINES, watcher.pendingLineCount());
+            assertEquals(300L, watcher.droppedLineCount());
+
+            // Switch console BEFORE the blocked UI task runs -> stale task must NOT print to old consoleA
+            watcher.setConsoleView(consoleB);
+            queuedUiTasks.remove(0).run();
+            assertEquals("Old consoleA must not receive output after console switch", 0, printedToA.size());
+            assertEquals(0, printedToB.size());
+            org.junit.Assert.assertFalse("flushScheduled flag must be released after stale task finishes",
+                    watcher.hasScheduledUiFlush());
+
+            // Next flush targets active consoleB and delivers bounded batch with dropped-line notice
+            watcher.flushPendingOutputForTest();
+            assertEquals(1, queuedUiTasks.size());
+            queuedUiTasks.remove(0).run();
+            assertEquals(1, printedToB.size());
+            org.junit.Assert.assertTrue(printedToB.get(0).contains("已省略 300 行旧日志"));
+            org.junit.Assert.assertFalse(watcher.hasScheduledUiFlush());
+        } finally {
+            watcher.dispose();
+        }
+    }
+
+    private static com.intellij.execution.ui.ConsoleView createRecordingConsole(java.util.List<String> sink) {
+        return (com.intellij.execution.ui.ConsoleView) java.lang.reflect.Proxy.newProxyInstance(
+                LogWatcherServiceTest.class.getClassLoader(),
+                new Class[]{com.intellij.execution.ui.ConsoleView.class},
+                (proxy, method, args) -> {
+                    if ("print".equals(method.getName()) && args != null && args.length >= 1 && args[0] instanceof String s) {
+                        sink.add(s);
+                    }
+                    if (method.getReturnType() == boolean.class) return false;
+                    if (method.getReturnType() == int.class) return 0;
+                    return null;
+                }
+        );
+    }
 }
