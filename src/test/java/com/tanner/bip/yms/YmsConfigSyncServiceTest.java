@@ -401,4 +401,56 @@ public class YmsConfigSyncServiceTest {
             Assert.assertTrue(expected.getMessage().contains("不一致"));
         }
     }
+
+    @Test
+    public void rejectsPartialConsoleConfigUpdatePreservingPreviousCompleteBundleAndPurgesStaleManagedFilesOnFullSwitch() throws Exception {
+        Path configDir = Files.createDirectories(temp.newFolder("yms-atomic-console-switch").toPath());
+        Map<String, JsonElement> envAFull = YmsConfigSyncService.parseConsoleConfigResponse("""
+                {
+                  "module_config.json": {"env": "A"},
+                  "yms_middleware.json": {"redis": "env-a-redis"},
+                  "yonbip_config.json": {"tenant": "env-a"},
+                  "extra_env_a_only.json": {"legacy": true}
+                }
+                """);
+        YmsConfigSyncService.writeScopedConsoleConfigs(configDir, "https://env-a.yonyoucloud.com", "dev", envAFull);
+        Assert.assertTrue(Files.isRegularFile(configDir.resolve("extra_env_a_only.json")));
+
+        // Partial response for env-b (missing yms_middleware.json) MUST throw BusinessException and keep env-a's complete files + scope intact!
+        Map<String, JsonElement> envBPartial = YmsConfigSyncService.parseConsoleConfigResponse("""
+                {
+                  "module_config.json": {"env": "B"},
+                  "yonbip_config.json": {"tenant": "env-b"},
+                  "yms_middleware.json": null
+                }
+                """);
+        try {
+            YmsConfigSyncService.writeScopedConsoleConfigs(configDir, "https://env-b.yonyoucloud.com", "dev", envBPartial);
+            Assert.fail("Expected BusinessException when console response is missing yms_middleware.json");
+        } catch (BusinessException expected) {
+            Assert.assertTrue(expected.getMessage().contains("yms_middleware.json"));
+        }
+
+        Assert.assertTrue("Previous env-a scope must remain intact after rejected partial update!",
+                YmsConfigSyncService.hasScopedRequiredCachedConfigs(configDir, "https://env-a.yonyoucloud.com", "dev"));
+        Assert.assertFalse("New env-b scope must NOT be stamped after partial update!",
+                YmsConfigSyncService.hasScopedRequiredCachedConfigs(configDir, "https://env-b.yonyoucloud.com", "dev"));
+        Assert.assertTrue(Files.readString(configDir.resolve("module_config.json"), StandardCharsets.UTF_8).contains("\"A\""));
+        Assert.assertTrue(Files.readString(configDir.resolve("yms_middleware.json"), StandardCharsets.UTF_8).contains("env-a-redis"));
+
+        // Full valid response for env-b switches atomically and purges env-a-only console JSON files
+        Map<String, JsonElement> envBFull = YmsConfigSyncService.parseConsoleConfigResponse("""
+                {
+                  "module_config.json": {"env": "B"},
+                  "yms_middleware.json": {"redis": "env-b-redis"},
+                  "yonbip_config.json": {"tenant": "env-b"}
+                }
+                """);
+        YmsConfigSyncService.writeScopedConsoleConfigs(configDir, "https://env-b.yonyoucloud.com", "dev", envBFull);
+        Assert.assertTrue(YmsConfigSyncService.hasScopedRequiredCachedConfigs(configDir, "https://env-b.yonyoucloud.com", "dev"));
+        Assert.assertFalse(YmsConfigSyncService.hasScopedRequiredCachedConfigs(configDir, "https://env-a.yonyoucloud.com", "dev"));
+        Assert.assertFalse("Stale env-a-only console file must be purged on full env-b switch",
+                Files.exists(configDir.resolve("extra_env_a_only.json")));
+        Assert.assertTrue(Files.readString(configDir.resolve("yms_middleware.json"), StandardCharsets.UTF_8).contains("env-b-redis"));
+    }
 }

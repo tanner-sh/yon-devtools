@@ -313,10 +313,11 @@ public class BipFrontendDepsServiceTest {
         );
 
         // Detaching a running process fires exitCode=0 in IntelliJ OSProcessHandler, so TrackedOSProcessHandler MUST
-        // record TerminationKind.DETACHED and InstallBipFrontendDepsAction MUST abort the remaining install queue!
+        // record TerminationKind.DETACHED, InstallBipFrontendDepsAction MUST abort the remaining install queue,
+        // and runCleanupWhenProcessExits MUST defer workspace deletion until the detached OS child process actually exits!
         com.intellij.execution.configurations.GeneralCommandLine detachCmd = isWin
-                ? new com.intellij.execution.configurations.GeneralCommandLine("ping", "-n", "5", "127.0.0.1")
-                : new com.intellij.execution.configurations.GeneralCommandLine("sleep", "2");
+                ? new com.intellij.execution.configurations.GeneralCommandLine("ping", "-n", "3", "127.0.0.1")
+                : new com.intellij.execution.configurations.GeneralCommandLine("sleep", "1");
         BipProcessConsoleRunner.TrackedOSProcessHandler detachedHandler =
                 new BipProcessConsoleRunner.TrackedOSProcessHandler(detachCmd);
         java.util.concurrent.atomic.AtomicReference<BipProcessConsoleRunner.ProcessRunOutcome> detachedOutcomeRef =
@@ -326,7 +327,8 @@ public class BipFrontendDepsServiceTest {
             public void processTerminated(com.intellij.execution.process.ProcessEvent event) {
                 detachedOutcomeRef.set(new BipProcessConsoleRunner.ProcessRunOutcome(
                         event.getExitCode(),
-                        detachedHandler.getTerminationKind()
+                        detachedHandler.getTerminationKind(),
+                        detachedHandler.getProcess()
                 ));
             }
         });
@@ -338,6 +340,39 @@ public class BipFrontendDepsServiceTest {
         Assert.assertEquals(0, detachedOutcome.getExitCode());
         Assert.assertEquals(BipProcessConsoleRunner.TerminationKind.DETACHED, detachedOutcome.getTerminationKind());
         Assert.assertFalse("Detached process with exitCode=0 must NOT count as normal success!", detachedOutcome.isSuccess());
+        Assert.assertNotNull(detachedOutcome.getOsProcess());
+
+        java.util.concurrent.atomic.AtomicBoolean cleanedUp = new java.util.concurrent.atomic.AtomicBoolean(false);
+        java.util.concurrent.CountDownLatch cleanupLatch = new java.util.concurrent.CountDownLatch(1);
+        boolean wasAliveAtDetachCallback = detachedOutcome.getOsProcess().isAlive();
+        BipProcessConsoleRunner.runCleanupWhenProcessExits(detachedOutcome.getOsProcess(), null, () -> {
+            cleanedUp.set(true);
+            cleanupLatch.countDown();
+        });
+        if (wasAliveAtDetachCallback) {
+            Assert.assertFalse(
+                    "Detached staging directory cleanup MUST NOT run immediately while detached OS process is still alive!",
+                    cleanedUp.get()
+            );
+        }
+        Assert.assertTrue(
+                "Deferred cleanup must fire once the detached OS child process actually exits",
+                cleanupLatch.await(5, java.util.concurrent.TimeUnit.SECONDS)
+        );
+        Assert.assertFalse(detachedOutcome.getOsProcess().isAlive());
+
+        // Disposing parent Disposable (e.g. closing Project) while a detached process is still alive terminates it and cleans up immediately
+        com.intellij.execution.configurations.GeneralCommandLine longDetachedCmd = isWin
+                ? new com.intellij.execution.configurations.GeneralCommandLine("ping", "-n", "15", "127.0.0.1")
+                : new com.intellij.execution.configurations.GeneralCommandLine("sleep", "15");
+        Process rawDetachedProc = longDetachedCmd.createProcess();
+        com.intellij.openapi.Disposable parentDisposable = com.intellij.openapi.util.Disposer.newDisposable("test-project-close");
+        java.util.concurrent.atomic.AtomicBoolean disposedCleanup = new java.util.concurrent.atomic.AtomicBoolean(false);
+        BipProcessConsoleRunner.runCleanupWhenProcessExits(rawDetachedProc, parentDisposable, () -> disposedCleanup.set(true));
+        Assert.assertFalse(disposedCleanup.get());
+        com.intellij.openapi.util.Disposer.dispose(parentDisposable);
+        Assert.assertTrue("Disposing parent must run cleanup immediately", disposedCleanup.get());
+        Assert.assertFalse("Disposing parent must terminate lingering detached process", rawDetachedProc.isAlive());
 
         Assert.assertEquals(
                 com.tanner.bip.deps.action.InstallBipFrontendDepsAction.QueueContinuationDecision.ABORT_DETACHED,

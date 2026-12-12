@@ -587,24 +587,87 @@ public class YprArtifactCollectorAndCtlTest {
             assertTrue(expected.getMessage().contains("26080101"));
         }
 
-        //    b) Materialize a valid normalized Product baseline archive (including V6 dot-delimited naming) and verify
-        //       QP_PATCH unpacks it into stagingDisc/output/Product/<code_showVer_serial>/Application/... required by
-        //       CtlPatchHandler, keeps stagingDisc/output/ free of .tar.gz archives, and never hard-links sourceDisc/output!
+        //    b) Empty Product/ + empty Application/ directory, or baseline declaring an existing module whose
+        //       Application/<module>/<version>/**/ypr.xml + resources/ is missing, MUST be rejected!
         YprProductYamlModel.YprProductConfig v6Cfg = YprProductYamlModel.createPresetDiscConfig("c-prod", "demo_v6");
         v6Cfg.setCode("c-prod");
         v6Cfg.setShowVersion("c.6.0.2605");
+
+        Path emptyExploded = Files.createDirectories(sourceDisc.resolve("output/Product/c-prod_c.6.0.2605_26080101"));
+        Files.createDirectories(emptyExploded.resolve("Product"));
+        Files.createDirectories(emptyExploded.resolve("Application"));
+        try {
+            YprArtifactCollector.createIsolatedStagingDisc(ws, sourceDisc, v6Cfg, "sk", "26080101", List.of("i-fi-demo"));
+            fail("Expected BusinessException when baseline has only empty Product/ and empty Application/ directories!");
+        } catch (BusinessException expected) {
+            assertTrue(expected.getMessage().contains("ypr.xml"));
+        }
+        com.tanner.base.YonDevToolsPaths.deleteRecursivelyQuietly(emptyExploded);
+
+        // Baseline Product ypr.xml declares existing module `i-fi-demo` + `other-mod`, where `i-fi-demo` lacks Application dir -> MUST fail!
+        Path incompleteBaselineTree = Files.createDirectories(ws.resolve("tmp-incomplete-baseline"));
+        Files.writeString(
+                Files.createDirectories(incompleteBaselineTree.resolve("Product/c-prod/6.0.2605/26080101/c-prod_6.0.2605_26080101")).resolve("ypr.xml"),
+                """
+                <ypr>
+                  <type>Product</type>
+                  <code>c-prod</code>
+                  <showVersion>c.6.0.2605</showVersion>
+                  <serialNum>26080101</serialNum>
+                  <dependencies>
+                    <dependency><code>i-fi-demo</code><version>1.0.0</version></dependency>
+                    <dependency><code>other-mod</code><version>1.0.0</version></dependency>
+                  </dependencies>
+                </ypr>
+                """,
+                StandardCharsets.UTF_8
+        );
+        Path otherAppInner = Files.createDirectories(incompleteBaselineTree.resolve("Application/other-mod/1.0.0/26080101/other-mod_1.0.0_26080101"));
+        Files.writeString(otherAppInner.resolve("ypr.xml"), "<ypr><type>Application</type><code>other-mod</code><version>1.0.0</version></ypr>", StandardCharsets.UTF_8);
+        Files.writeString(Files.createDirectories(otherAppInner.resolve("resources")).resolve("app.war"), "war-bytes", StandardCharsets.UTF_8);
+        Path existingSourceArchive = sourceDisc.resolve("output/Product/c-prod_c.6.0.2605.26080101.tar.gz");
+        YprDiscArchiveNormalizer.writeDirectoryToTarGz(
+                incompleteBaselineTree,
+                "c-prod_c.6.0.2605.26080101",
+                existingSourceArchive
+        );
+        try {
+            YprArtifactCollector.createIsolatedStagingDisc(ws, sourceDisc, v6Cfg, "sk", "26080101", List.of("i-fi-demo"));
+            fail("Expected BusinessException when declared existing module i-fi-demo is missing from baseline Application/");
+        } catch (BusinessException expected) {
+            assertTrue(expected.getMessage().contains("i-fi-demo"));
+        }
+
+        //    c) Materialize a complete normalized Product baseline archive (with V6 dot-delimited naming & 1.0.0 app version)
+        //       and verify QP_PATCH unpacks it, validates Product & Application metadata, bridges to iuap-ypr-ctl's exact
+        //       `Application/<module>/e35b7bf8/**/ypr.xml` lookup path, and isolates staging output from sourceDisc/output!
         Path baselineBuildTree = Files.createDirectories(ws.resolve("tmp-baseline-tree"));
         Files.writeString(
-                Files.createDirectories(baselineBuildTree.resolve("Product/c-prod/6.0.2605")).resolve("ypr.xml"),
-                "<ypr><code>c-prod</code><showVersion>c.6.0.2605</showVersion></ypr>",
+                Files.createDirectories(baselineBuildTree.resolve("Product/c-prod/6.0.2605/26080101/c-prod_6.0.2605_26080101")).resolve("ypr.xml"),
+                """
+                <ypr>
+                  <type>Product</type>
+                  <code>c-prod</code>
+                  <showVersion>c.6.0.2605</showVersion>
+                  <serialNum>26080101</serialNum>
+                  <dependencies>
+                    <dependency><code>i-fi-demo</code><version>1.0.0</version></dependency>
+                  </dependencies>
+                </ypr>
+                """,
+                StandardCharsets.UTF_8
+        );
+        Path demoAppInner = Files.createDirectories(baselineBuildTree.resolve("Application/i-fi-demo/1.0.0/26080101/i-fi-demo_1.0.0_26080101"));
+        Files.writeString(
+                demoAppInner.resolve("ypr.xml"),
+                "<ypr><type>Application</type><code>i-fi-demo</code><archetype>yms</archetype><version>1.0.0</version></ypr>",
                 StandardCharsets.UTF_8
         );
         Files.writeString(
-                Files.createDirectories(baselineBuildTree.resolve("Application/i-fi-demo/1.0.0")).resolve("marker.txt"),
+                Files.createDirectories(demoAppInner.resolve("resources")).resolve("marker.txt"),
                 "baseline-v1-bytes",
                 StandardCharsets.UTF_8
         );
-        Path existingSourceArchive = sourceDisc.resolve("output/Product/c-prod_c.6.0.2605.26080101.tar.gz");
         YprDiscArchiveNormalizer.writeDirectoryToTarGz(
                 baselineBuildTree,
                 "c-prod_c.6.0.2605.26080101",
@@ -616,11 +679,15 @@ public class YprArtifactCollectorAndCtlTest {
         assertFalse("PRODUCT_DISC staging output/ must start completely empty",
                 Files.exists(productStaging.resolve("output/Product")));
 
-        Path patchStaging = YprArtifactCollector.createIsolatedStagingDisc(ws, sourceDisc, v6Cfg, "sk", "26080101");
-        Path expectedCtlExplodedApp = patchStaging.resolve("output/Product/c-prod_c.6.0.2605_26080101/Application/i-fi-demo/1.0.0/marker.txt");
-        assertTrue("QP_PATCH staging must unpack baseline into output/Product/<code_showVer_serial>/Application/<mod>/<ver> required by iuap-ypr-ctl",
-                Files.isRegularFile(expectedCtlExplodedApp));
-        assertEquals("baseline-v1-bytes", Files.readString(expectedCtlExplodedApp, StandardCharsets.UTF_8));
+        Path patchStaging = YprArtifactCollector.createIsolatedStagingDisc(
+                ws, sourceDisc, v6Cfg, "sk", "26080101", List.of("i-fi-demo")
+        );
+        Path expectedCtlV1App = patchStaging.resolve(
+                "output/Product/c-prod_c.6.0.2605_26080101/Application/i-fi-demo/e35b7bf8/26080101/i-fi-demo_1.0.0_26080101/resources/marker.txt"
+        );
+        assertTrue("QP_PATCH staging must expose baseline at Application/<mod>/e35b7bf8/**/resources required by iuap-ypr-ctl CtlPatchHandler",
+                Files.isRegularFile(expectedCtlV1App));
+        assertEquals("baseline-v1-bytes", Files.readString(expectedCtlV1App, StandardCharsets.UTF_8));
         assertTrue("QP_PATCH staging output/ must not carry pre-existing .tar.gz archives into snapshotOutputArchives",
                 YprCtlMavenResolver.snapshotOutputArchives(patchStaging.resolve("output")).getFiles().isEmpty());
 
@@ -664,5 +731,36 @@ public class YprArtifactCollectorAndCtlTest {
                         com.tanner.bip.deps.BipProcessConsoleRunner.TerminationKind.NORMAL
                 ).getSuccess()
         );
+
+        // 6. Cancelling post-processing normalization/publish MUST abort before overwriting sourceDisc/output or package/!
+        Path stagedNewPatch = Files.createDirectories(patchStaging.resolve("output/Patch")).resolve("qp-test.tar.gz");
+        YprDiscArchiveNormalizer.writeDirectoryToTarGz(baselineBuildTree, "qp-test", stagedNewPatch);
+        Files.writeString(
+                Files.createDirectories(patchStaging.resolve("package/i-fi-demo")).resolve("new-uncommitted.war"),
+                "should-not-be-published-on-cancel",
+                StandardCharsets.UTF_8
+        );
+        com.intellij.openapi.progress.EmptyProgressIndicator canceledIndicator =
+                new com.intellij.openapi.progress.EmptyProgressIndicator();
+        canceledIndicator.cancel();
+        try {
+            YprArtifactCollector.normalizeAndPublishStagedBuild(
+                    List.of(stagedNewPatch),
+                    patchStaging,
+                    sourceDisc,
+                    List.of("i-fi-demo"),
+                    canceledIndicator,
+                    true
+            );
+            fail("Expected ProcessCanceledException when post-processing indicator is cancelled before publish!");
+        } catch (com.intellij.openapi.progress.ProcessCanceledException expected) {
+            // expected
+        }
+        assertFalse("Cancelled post-processing must NOT publish archive into sourceDisc/output!",
+                Files.exists(sourceDisc.resolve("output/Patch/qp-test.tar.gz")));
+        assertFalse("Cancelled post-processing must NOT overwrite sourceDisc/package/<module>!",
+                Files.exists(sourceDisc.resolve("package/i-fi-demo/new-uncommitted.war")));
+        assertArrayEquals("Existing baseline archive in sourceDisc/output must remain intact on cancel!",
+                originalArchiveBytes, Files.readAllBytes(existingSourceArchive));
     }
 }

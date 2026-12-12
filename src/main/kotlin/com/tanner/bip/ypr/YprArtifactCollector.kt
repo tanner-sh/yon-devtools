@@ -44,6 +44,7 @@ object YprArtifactCollector {
 
     const val LOCAL_YMS_APPS_DIR_REL: String = "setup/.yms-apps"
     const val YMS_CACHE_META_FILE_NAME: String = "_cache-meta.json"
+    const val YPR_CTL_V1_ENGINE_APP_VERSION: String = "e35b7bf8"
     private val FE_VERSION_TS_FORMATTER: DateTimeFormatter = DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss")
     private val COMPACT_GSON = GsonBuilder().disableHtmlEscaping().serializeNulls().create()
     private val activeDiscBuilds: MutableSet<Path> = ConcurrentHashMap.newKeySet()
@@ -100,7 +101,8 @@ object YprArtifactCollector {
         sourceDiscDirectory: Path,
         runtimeConfig: YprProductYamlModel.YprProductConfig,
         runtimeAccessSecret: String = "",
-        baselineProductSerialNum: String = ""
+        baselineProductSerialNum: String = "",
+        selectedModuleCodes: Collection<String> = emptyList()
     ): Path {
         val normSource = sourceDiscDirectory.toAbsolutePath().normalize()
         val discName = normSource.fileName?.toString().orEmpty().ifBlank { "disc" }
@@ -128,7 +130,8 @@ object YprArtifactCollector {
                     sourceDiscDirectory = normSource,
                     stagingDiscDir = stagingDir,
                     runtimeConfig = runtimeConfig,
-                    rawBaselineProductSerialNum = baselineProductSerialNum
+                    rawBaselineProductSerialNum = baselineProductSerialNum,
+                    selectedModuleCodes = selectedModuleCodes
                 )
             }
 
@@ -144,13 +147,21 @@ object YprArtifactCollector {
         }
     }
 
+    internal data class BaselineInspection(
+        val declaredDependencies: Map<String, String>,
+        val presentAppFolders: Set<String>,
+        val validAppVersionDirsByModule: Map<String, List<Path>>
+    )
+
     @JvmStatic
+    @JvmOverloads
     @Throws(BusinessException::class)
     internal fun prepareQpBaselineInStaging(
         sourceDiscDirectory: Path,
         stagingDiscDir: Path,
         runtimeConfig: YprProductYamlModel.YprProductConfig,
-        rawBaselineProductSerialNum: String
+        rawBaselineProductSerialNum: String,
+        selectedModuleCodes: Collection<String> = emptyList()
     ): Path {
         val normalizedSerial = YprProductYamlModel.normalizeBaselineSerialNum(
             rawBaselineProductSerialNum,
@@ -171,8 +182,8 @@ object YprArtifactCollector {
         val targetProductOutput = stagingDiscDir.toAbsolutePath().normalize().resolve("output").resolve("Product")
         Files.createDirectories(targetProductOutput)
 
-        // iuap-ypr-ctl CtlPatchHandler reads `<disc>/output/Product/<code_showVer_serial>/Application/<mod>/<ver>`;
-        // if missing, it silently falls back to UpdateTypeEnums.ADD (full module packaging without diffing).
+        // iuap-ypr-ctl CtlPatchHandler reads `<disc>/output/Product/<code_showVer_serial>/Application/<mod>/<ypr.application.version>`
+        // (where v1 hardcodes `ypr.application.version=e35b7bf8`); if missing, it silently falls back to UpdateTypeEnums.ADD!
         val underscorePkgName = "${safeCode}_${safeShowVer}_${safeSerial}"
         val dotPkgName = "${safeCode}_${safeShowVer}.${safeSerial}"
         val targetExplodedDir = targetProductOutput.resolve(underscorePkgName)
@@ -184,7 +195,18 @@ object YprArtifactCollector {
             srcOutput.resolve(dotPkgName)
         ).distinct()
 
-        val matchedExplodedDir = candidateExplodedDirs.firstOrNull { isValidExplodedProductBaselineDir(it) }
+        val existingCandidateDirs = candidateExplodedDirs.filter { it.isDirectory() }
+        var lastExplodedValidationError: BusinessException? = null
+        val matchedExplodedDir = existingCandidateDirs.firstOrNull { candidate ->
+            try {
+                inspectAndValidateProductBaselineDir(candidate, safeCode, safeShowVer, safeSerial)
+                true
+            } catch (e: BusinessException) {
+                lastExplodedValidationError = e
+                false
+            }
+        }
+
         if (matchedExplodedDir != null) {
             copyDirectoryTree(matchedExplodedDir, targetExplodedDir)
         } else {
@@ -195,10 +217,14 @@ object YprArtifactCollector {
                 underscorePkgName = underscorePkgName,
                 dotPkgName = dotPkgName,
                 safeSerial = safeSerial
-            ) ?: throw BusinessException(
-                "未在 ${srcOutput} 下找到序列号为 '$safeSerial' 的基线产品盘（需存在 output/Product/$underscorePkgName[.tar.gz] 或 $dotPkgName.tar.gz）；" +
-                    "为防止制盘引擎跳过差异比较并退化为全量应用构建，已中止 QP 补丁制盘"
             )
+            if (matchedArchive == null) {
+                lastExplodedValidationError?.let { throw it }
+                throw BusinessException(
+                    "未在 $srcOutput 下找到序列号为 '$safeSerial' 的基线产品盘（需存在 output/Product/$underscorePkgName[.tar.gz] 或 $dotPkgName.tar.gz）；" +
+                        "为防止制盘引擎跳过差异比较并退化为全量应用构建，已中止 QP 补丁制盘"
+                )
+            }
 
             val tmpExtractDir = Files.createTempDirectory(targetProductOutput, ".qp-baseline-")
             try {
@@ -215,11 +241,13 @@ object YprArtifactCollector {
                 } else {
                     tmpExtractDir
                 }
-                if (!isValidExplodedProductBaselineDir(extractedRoot)) {
-                    throw BusinessException(
-                        "基线归档 (${matchedArchive.fileName}) 缺少有效的产品盘结构（必须包含 Application 目录且不能为 Patch 补丁包），已中止 QP 补丁制盘"
-                    )
-                }
+                inspectAndValidateProductBaselineDir(
+                    dir = extractedRoot,
+                    expectedCode = safeCode,
+                    expectedShowVer = safeShowVer,
+                    expectedSerial = safeSerial,
+                    sourceLabel = matchedArchive.fileName.toString()
+                )
                 YonDevToolsPaths.deleteRecursivelyQuietly(targetExplodedDir)
                 try {
                     Files.move(extractedRoot, targetExplodedDir, StandardCopyOption.REPLACE_EXISTING)
@@ -231,9 +259,18 @@ object YprArtifactCollector {
             }
         }
 
-        if (!isValidExplodedProductBaselineDir(targetExplodedDir)) {
-            throw BusinessException("暂存区基线展开目录校验未通过: $targetExplodedDir")
-        }
+        val inspection = inspectAndValidateProductBaselineDir(
+            dir = targetExplodedDir,
+            expectedCode = safeCode,
+            expectedShowVer = safeShowVer,
+            expectedSerial = safeSerial,
+            sourceLabel = targetExplodedDir.fileName.toString()
+        )
+        bridgeAndVerifyEngineApplicationPaths(
+            baselineExplodedDir = targetExplodedDir,
+            inspection = inspection,
+            selectedModuleCodes = selectedModuleCodes
+        )
 
         if (YprProductYamlModel.isAfter2605(safeShowVer)) {
             val dotExplodedDir = targetProductOutput.resolve(dotPkgName)
@@ -279,14 +316,208 @@ object YprArtifactCollector {
         return null
     }
 
-    internal fun isValidExplodedProductBaselineDir(dir: Path): Boolean {
-        if (!dir.isDirectory()) return false
-        if (dir.resolve("Patch").isDirectory() && !dir.resolve("Product").isDirectory()) {
-            return false
+    @Throws(BusinessException::class)
+    internal fun inspectAndValidateProductBaselineDir(
+        dir: Path,
+        expectedCode: String,
+        expectedShowVer: String,
+        expectedSerial: String,
+        sourceLabel: String = dir.fileName?.toString().orEmpty()
+    ): BaselineInspection {
+        if (!dir.isDirectory()) {
+            throw BusinessException("基线产品盘目录不存在: $dir")
         }
-        val appDir = dir.resolve("Application")
+        if (dir.resolve("Patch").isDirectory() && !dir.resolve("Product").isDirectory()) {
+            throw BusinessException("基线归档 ($sourceLabel) 是 Patch 补丁包而非 Product 产品盘，不能用作 QP 差异基线")
+        }
         val productDir = dir.resolve("Product")
-        return appDir.isDirectory() && (productDir.isDirectory() || hasAnyRegularFile(appDir))
+        val appDir = dir.resolve("Application")
+        if (!productDir.isDirectory() || !appDir.isDirectory()) {
+            throw BusinessException("基线产品盘 ($sourceLabel) 缺少必要的 Product 或 Application 目录")
+        }
+
+        val productYprXml = YprDiscArchiveNormalizer.findSingleYprXmlUnder(productDir)
+            ?: throw BusinessException("基线产品盘 ($sourceLabel) 的 Product 目录下未找到 ypr.xml 元数据文件")
+        val productDoc = try {
+            YprDiscArchiveNormalizer.parseXml(productYprXml)
+        } catch (e: Exception) {
+            throw BusinessException("解析基线产品盘 ($sourceLabel) Product ypr.xml 失败: ${e.message}", e)
+        }
+        val root = productDoc.documentElement
+            ?: throw BusinessException("基线产品盘 ($sourceLabel) Product ypr.xml 缺少根节点")
+
+        val xmlType = YprDiscArchiveNormalizer.childText(root, "type")
+        if (xmlType.isNotBlank() && !xmlType.equals("Product", ignoreCase = true)) {
+            throw BusinessException("基线 ($sourceLabel) ypr.xml 类型为 '$xmlType'（必须为 Product）")
+        }
+        val xmlCode = YprDiscArchiveNormalizer.childText(root, "code")
+        if (xmlCode.isBlank() || xmlCode != expectedCode) {
+            throw BusinessException("基线产品盘 ($sourceLabel) 的产品编码 '$xmlCode' 与当前产品编码 '$expectedCode' 不一致")
+        }
+        val xmlShowVer = YprDiscArchiveNormalizer.childText(root, "showVersion")
+        if (xmlShowVer.isNotBlank() && xmlShowVer != expectedShowVer) {
+            throw BusinessException("基线产品盘 ($sourceLabel) 的展示版本 '$xmlShowVer' 与当前展示版本 '$expectedShowVer' 不一致")
+        }
+        val xmlSerial = YprDiscArchiveNormalizer.childText(root, "serialNum")
+        if (xmlSerial.isNotBlank()) {
+            val normXmlSerial = YprProductYamlModel.normalizeBaselineSerialNum(xmlSerial, expectedShowVer)
+            if (normXmlSerial != expectedSerial) {
+                throw BusinessException("基线产品盘 ($sourceLabel) 的序列号 '$xmlSerial' 与指定基线序列号 '$expectedSerial' 不一致")
+            }
+        }
+
+        val declaredDeps = LinkedHashMap<String, String>()
+        val depNodes = root.getElementsByTagName("dependency")
+        for (i in 0 until depNodes.length) {
+            val depEl = depNodes.item(i) as? org.w3c.dom.Element ?: continue
+            val depCode = YprDiscArchiveNormalizer.childText(depEl, "code")
+            if (depCode.isNotEmpty() && BipSqlModuleScanner.isValidSinglePathSegment(depCode)) {
+                val depVer = YprDiscArchiveNormalizer.childText(depEl, "version")
+                declaredDeps.putIfAbsent(depCode, depVer)
+            }
+        }
+        val indexDir = productDir.resolve(".index")
+        if (indexDir.isDirectory()) {
+            runCatching {
+                Files.list(indexDir).use { files ->
+                    files.filter { it.isRegularFile() && it.fileName.toString().endsWith(".json") }.forEach { idxJson ->
+                        val obj = JsonParser.parseString(Files.readString(idxJson, StandardCharsets.UTF_8)).asJsonObject
+                        val apps = obj.getAsJsonArray("applications") ?: obj.getAsJsonArray("dependencies")
+                        apps?.forEach { elem ->
+                            val item = elem.takeIf { it.isJsonObject }?.asJsonObject ?: return@forEach
+                            val c = item.get("code")?.takeIf { !it.isJsonNull }?.asString?.trim().orEmpty()
+                            val v = item.get("version")?.takeIf { !it.isJsonNull }?.asString?.trim().orEmpty()
+                            if (c.isNotEmpty() && BipSqlModuleScanner.isValidSinglePathSegment(c)) {
+                                declaredDeps.putIfAbsent(c, v)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        val presentAppFolders = LinkedHashSet<String>()
+        val validAppVersionDirsByModule = LinkedHashMap<String, List<Path>>()
+        Files.list(appDir).use { modStream ->
+            for (modPath in modStream.filter { it.isDirectory() }.toList()) {
+                val modCode = modPath.fileName?.toString().orEmpty()
+                if (!BipSqlModuleScanner.isValidSinglePathSegment(modCode) || modCode.startsWith(".")) continue
+                presentAppFolders.add(modCode)
+                val validVerDirs = Files.list(modPath).use { verStream ->
+                    verStream.filter { verDir ->
+                        verDir.isDirectory() &&
+                            BipSqlModuleScanner.isValidSinglePathSegment(verDir.fileName?.toString().orEmpty()) &&
+                            isEngineReadableAppVersionDir(verDir, modCode)
+                    }.toList()
+                }
+                if (validVerDirs.isNotEmpty()) {
+                    validAppVersionDirsByModule[modCode] = validVerDirs
+                }
+            }
+        }
+
+        if (validAppVersionDirsByModule.isEmpty()) {
+            throw BusinessException("基线产品盘 ($sourceLabel) 的 Application 目录下没有任何包含有效 ypr.xml 与 resources/ 的应用基线")
+        }
+
+        val brokenDeclaredModules = (declaredDeps.keys + presentAppFolders)
+            .filter { it !in validAppVersionDirsByModule }
+        if (brokenDeclaredModules.isNotEmpty()) {
+            throw BusinessException(
+                "基线产品盘 ($sourceLabel) 中已有模块 [${brokenDeclaredModules.joinToString(", ")}] 缺少有效的应用基线目录 (Application/<模块>/<版本>/**/ypr.xml 及 resources/)，已中止 QP 补丁制盘"
+            )
+        }
+
+        return BaselineInspection(
+            declaredDependencies = declaredDeps,
+            presentAppFolders = presentAppFolders,
+            validAppVersionDirsByModule = validAppVersionDirsByModule
+        )
+    }
+
+    /**
+     * Ensures every baseline module is accessible at BOTH `Application/<module>/e35b7bf8` (hardcoded in
+     * `iuap-ypr-ctl:1.0-SNAPSHOT` `ConfigProperties.getAppVersion()`) and `Application/<module>/<declaredVersion>`,
+     * then verifies that every selected existing module passes the engine's exact lookup path check.
+     */
+    @Throws(BusinessException::class)
+    private fun bridgeAndVerifyEngineApplicationPaths(
+        baselineExplodedDir: Path,
+        inspection: BaselineInspection,
+        selectedModuleCodes: Collection<String>
+    ) {
+        val appRoot = baselineExplodedDir.resolve("Application")
+        for ((modCode, validVerDirs) in inspection.validAppVersionDirsByModule) {
+            val preferredSource = validVerDirs.firstOrNull {
+                it.fileName?.toString() == YPR_CTL_V1_ENGINE_APP_VERSION
+            } ?: validVerDirs.first()
+
+            val v1EngineDir = appRoot.resolve(modCode).resolve(YPR_CTL_V1_ENGINE_APP_VERSION)
+            if (!v1EngineDir.exists()) {
+                linkOrCopyDirectoryTree(preferredSource, v1EngineDir, null)
+            }
+            val declaredVer = inspection.declaredDependencies[modCode]?.trim().orEmpty()
+            if (declaredVer.isNotEmpty() && BipSqlModuleScanner.isValidSinglePathSegment(declaredVer)) {
+                val declaredVerDir = appRoot.resolve(modCode).resolve(declaredVer)
+                if (!declaredVerDir.exists()) {
+                    linkOrCopyDirectoryTree(preferredSource, declaredVerDir, null)
+                }
+            }
+        }
+
+        val existingModuleSet = inspection.declaredDependencies.keys + inspection.presentAppFolders
+        val modulesToVerify = selectedModuleCodes
+            .map { it.trim() }
+            .filter { it.isNotEmpty() && it in existingModuleSet }
+            .ifEmpty { existingModuleSet.toList() }
+
+        for (modCode in modulesToVerify) {
+            val v1LookupDir = appRoot.resolve(modCode).resolve(YPR_CTL_V1_ENGINE_APP_VERSION)
+            if (!isEngineReadableAppVersionDir(v1LookupDir, modCode)) {
+                throw BusinessException(
+                    "所选已有模块 '$modCode' 在暂存基线路径 ($v1LookupDir) 下未通过引擎读取校验，为避免退化为全量应用制品已中止构建"
+                )
+            }
+            val declaredVer = inspection.declaredDependencies[modCode]?.trim().orEmpty()
+            if (declaredVer.isNotEmpty() && BipSqlModuleScanner.isValidSinglePathSegment(declaredVer)) {
+                val declaredLookupDir = appRoot.resolve(modCode).resolve(declaredVer)
+                if (!isEngineReadableAppVersionDir(declaredLookupDir, modCode)) {
+                    throw BusinessException(
+                        "所选已有模块 '$modCode' 在暂存基线路径 ($declaredLookupDir) 下未通过引擎读取校验，为避免退化为全量应用制品已中止构建"
+                    )
+                }
+            }
+        }
+    }
+
+    /**
+     * Mirrors `AbstractYPRLocalHandler.copyBaseApplication` (`FileUtil.getFilePath(baseDir, 3, "ypr.xml")`):
+     * verifies a readable `ypr.xml` exists within depth <= 3 of [appVersionDir], matches [expectedModuleCode],
+     * and has a non-empty sibling `resources/` directory.
+     */
+    internal fun isEngineReadableAppVersionDir(appVersionDir: Path, expectedModuleCode: String): Boolean {
+        if (!appVersionDir.isDirectory()) return false
+        val yprXmlCandidates = runCatching {
+            Files.walk(appVersionDir, 3).use { stream ->
+                stream.filter { it.isRegularFile() && it.fileName?.toString() == "ypr.xml" }.toList()
+            }
+        }.getOrDefault(emptyList())
+        if (yprXmlCandidates.isEmpty()) return false
+
+        return yprXmlCandidates.any { xmlPath ->
+            val doc = runCatching { YprDiscArchiveNormalizer.parseXml(xmlPath) }.getOrNull() ?: return@any false
+            val root = doc.documentElement ?: return@any false
+            val xmlType = YprDiscArchiveNormalizer.childText(root, "type")
+            if (xmlType.isNotBlank() && !xmlType.equals("Application", ignoreCase = true)) {
+                return@any false
+            }
+            val xmlCode = YprDiscArchiveNormalizer.childText(root, "code")
+            if (xmlCode.isNotBlank() && xmlCode != expectedModuleCode) {
+                return@any false
+            }
+            val resourcesDir = xmlPath.parent?.resolve("resources") ?: return@any false
+            resourcesDir.isDirectory() && hasAnyRegularFile(resourcesDir)
+        }
     }
 
     /**
@@ -359,42 +590,115 @@ object YprArtifactCollector {
     }
 
     /**
-     * Copies newly produced (and normalized) `.tar.gz` archives from `<stagingDiscDir>/output/...`
-     * back into `<sourceDiscDirectory>/output/...`, returning their final paths in [sourceDiscDirectory].
+     * Two-phase cancellable post-processing and atomic source-disc commit:
+     * 1. **Cancellable phase**: Normalizes produced archives strictly inside [stagingDiscDir] and stages `.tmp` copies,
+     *    checking [indicator]`?.checkCanceled()` throughout and right before the first destination swap—so cancelling
+     *    at any point leaves [sourceDiscDirectory] 100% untouched.
+     * 2. **Atomic commit phase**: Once the final pre-swap cancellation check passes, completes destination `Files.move`
+     *    and selected `package/` directory swaps without mid-commit interruption so [sourceDiscDirectory] is never left
+     *    half-updated.
      */
     @JvmStatic
+    @JvmOverloads
+    fun normalizeAndPublishStagedBuild(
+        producedArchivesInStaging: List<Path>,
+        stagingDiscDir: Path,
+        sourceDiscDirectory: Path,
+        selectedModuleCodes: Collection<String>,
+        indicator: ProgressIndicator? = null,
+        syncScriptsAndYmsCache: Boolean = true
+    ): List<Path> {
+        indicator?.checkCanceled()
+        indicator?.text = "正在标准化归档权限与平台目录结构（可随时取消）…"
+        val normalizedInStaging = YprDiscArchiveNormalizer.normalizeProducedArchives(
+            producedArchives = producedArchivesInStaging,
+            discDirectory = stagingDiscDir,
+            indicator = indicator
+        ).ifEmpty { producedArchivesInStaging }
+
+        // Pre-commit cancellation check before copying/publishing to sourceDiscDirectory
+        indicator?.checkCanceled()
+        val published = publishProducedArchivesToSourceDisc(
+            producedArchivesInStaging = normalizedInStaging,
+            stagingDiscDir = stagingDiscDir,
+            sourceDiscDirectory = sourceDiscDirectory,
+            indicator = indicator
+        )
+        // Once archive swap succeeded, complete selected module writeback atomically so output/ and package/ stay consistent
+        syncSelectedStagedArtifactsToSourceDisc(
+            stagingDiscDir = stagingDiscDir,
+            sourceDiscDirectory = sourceDiscDirectory,
+            selectedModuleCodes = selectedModuleCodes,
+            syncScriptsAndYmsCache = syncScriptsAndYmsCache
+        )
+        return published
+    }
+
+    /**
+     * Copies newly produced (and normalized) `.tar.gz` archives from `<stagingDiscDir>/output/...`
+     * back into `<sourceDiscDirectory>/output/...`, returning their final paths in [sourceDiscDirectory].
+     *
+     * Honours [indicator]`?.checkCanceled()` while streaming bytes into sibling `.tmp` files and performs a final
+     * cancellation check right before committing `Files.move(..., REPLACE_EXISTING)`.
+     */
+    @JvmStatic
+    @JvmOverloads
     fun publishProducedArchivesToSourceDisc(
         producedArchivesInStaging: List<Path>,
         stagingDiscDir: Path,
-        sourceDiscDirectory: Path
+        sourceDiscDirectory: Path,
+        indicator: ProgressIndicator? = null
     ): List<Path> {
+        indicator?.checkCanceled()
         val stagingOut = stagingDiscDir.toAbsolutePath().normalize().resolve("output").normalize()
         val targetOut = sourceDiscDirectory.toAbsolutePath().normalize().resolve("output").normalize()
         if (stagingOut == targetOut) return producedArchivesInStaging
 
-        val published = ArrayList<Path>(producedArchivesInStaging.size)
-        for (stagedArchive in producedArchivesInStaging) {
-            val normArchive = stagedArchive.toAbsolutePath().normalize()
-            val rel = if (normArchive.startsWith(stagingOut)) {
-                stagingOut.relativize(normArchive)
-            } else {
-                normArchive.fileName
+        val preparedSwaps = ArrayList<Pair<Path, Path>>(producedArchivesInStaging.size)
+        try {
+            for (stagedArchive in producedArchivesInStaging) {
+                indicator?.checkCanceled()
+                val normArchive = stagedArchive.toAbsolutePath().normalize()
+                val rel = if (normArchive.startsWith(stagingOut)) {
+                    stagingOut.relativize(normArchive)
+                } else {
+                    normArchive.fileName
+                }
+                val dest = targetOut.resolve(rel).normalize()
+                if (!dest.startsWith(targetOut)) {
+                    throw BusinessException("归档输出路径越界: $dest")
+                }
+                Files.createDirectories(dest.parent)
+                val tmpDest = dest.parent.resolve(".${dest.fileName}.${UUID.randomUUID().toString().take(8)}.tmp")
+                preparedSwaps.add(tmpDest to dest)
+                Files.newInputStream(normArchive).use { input ->
+                    Files.newOutputStream(tmpDest).use { output ->
+                        val buf = ByteArray(65536)
+                        while (true) {
+                            indicator?.checkCanceled()
+                            val r = input.read(buf)
+                            if (r < 0) break
+                            output.write(buf, 0, r)
+                        }
+                    }
+                }
             }
-            val dest = targetOut.resolve(rel).normalize()
-            if (!dest.startsWith(targetOut)) {
-                throw BusinessException("归档输出路径越界: $dest")
-            }
-            Files.createDirectories(dest.parent)
-            val tmpDest = dest.parent.resolve(".${dest.fileName}.tmp")
-            try {
-                Files.copy(normArchive, tmpDest, StandardCopyOption.REPLACE_EXISTING)
+            // Final cancellation barrier right before modifying any destination file in sourceDiscDirectory!
+            indicator?.checkCanceled()
+            indicator?.isIndeterminate = true
+            indicator?.text = "正在原子提交归档产物与模块目录（请勿关闭工程）…"
+
+            val published = ArrayList<Path>(preparedSwaps.size)
+            for ((tmpDest, dest) in preparedSwaps) {
                 Files.move(tmpDest, dest, StandardCopyOption.REPLACE_EXISTING)
-            } finally {
-                Files.deleteIfExists(tmpDest)
+                published.add(dest)
             }
-            published.add(dest)
+            return published
+        } finally {
+            for ((tmpDest, _) in preparedSwaps) {
+                runCatching { Files.deleteIfExists(tmpDest) }
+            }
         }
-        return published
     }
 
     private fun linkOrCopyDirectoryTree(

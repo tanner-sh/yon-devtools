@@ -27,10 +27,20 @@ object YmsConfigSyncService {
     const val REMOTE_IP_NODE_MAPPING_SNAPSHOT_FILE: String = ".ip_node_mapping.remote.json"
     const val IP_NODE_MAPPING_SCOPE_FILE: String = ".ip_node_mapping.scope"
     const val CONSOLE_CONFIG_SCOPE_FILE: String = ".yms_console_config.scope"
+    const val CONSOLE_CONFIG_MANIFEST_FILE: String = ".yms_console_config.manifest"
     private val REQUIRED_CORE_CONFIGS = listOf(
         "module_config.json",
         "yms_middleware.json",
         "yonbip_config.json"
+    )
+    private val KNOWN_CONSOLE_MANAGED_JSONS = setOf(
+        "module_config.json",
+        "yms_middleware.json",
+        "yonbip_config.json",
+        "application_config.json",
+        "datasource_config.json",
+        "log_config.json",
+        "rpc_config.json"
     )
     private val SAFE_JSON_FILE_NAME_REGEX = Regex("^[a-zA-Z0-9._-]+\\.json$")
     private val PRETTY_GSON = GsonBuilder().setPrettyPrinting().disableHtmlEscaping().create()
@@ -102,7 +112,8 @@ object YmsConfigSyncService {
         val externalItems = RdbgaCodec.parsePlain(state.externalRdbgaEntries)
         val patchedMapping = applyLocalModuleMappings(baseMappingObj, localRdbgaItems + externalItems)
 
-        // Phase 1B: Pull YMS Console configuration JSONs in memory (or verify existing cached console configs belong to the SAME environment scope!)
+        // Phase 1B: Pull YMS Console configuration JSONs in memory and verify FULL core config completeness
+        // (or verify existing cached console configs belong to the SAME environment scope!).
         var freshConsoleFiles: Map<String, String>? = null
         if (localModules.isNotEmpty()) {
             val candidateUrls = BipEndpointResolver.buildYmsConfigPullCandidateUrls(
@@ -112,12 +123,8 @@ object YmsConfigSyncService {
             )
             try {
                 val rawConfig = fetchConsoleConfigWithFallbacks(project, candidateUrls, ymsCloudOrigin)
-                val filesMap = parseConsoleConfigResponse(rawConfig)
-                val serialized = LinkedHashMap<String, String>(filesMap.size)
-                for ((fileName, jsonElement) in filesMap) {
-                    resolveSafeConfigFile(configDir, fileName)
-                    serialized[fileName] = PRETTY_GSON.toJson(jsonElement)
-                }
+                val filesMap = validateCompleteConsoleConfigBundle(parseConsoleConfigResponse(rawConfig))
+                val serialized = serializeValidatedConsoleConfigs(configDir, filesMap)
                 freshConsoleFiles = serialized
             } catch (e: Exception) {
                 if (hasScopedRequiredCachedConfigs(configDir, ymsCloudOrigin, envCode)) {
@@ -131,27 +138,58 @@ object YmsConfigSyncService {
             throw BusinessException("当前 YMS Home 残留了其他环境的中间件配置文件，请先部署模块拉取当前环境 ($ymsCloudOrigin | $envCode) 配置或清理 YMS Home")
         }
 
-        // Phase 2: Commit the validated bundle atomically — write data files FIRST, and update scope markers LAST!
-        if (freshRemoteMapping != null) {
-            writeRemoteIpNodeMappingSnapshot(configDir, ymsCloudOrigin, envCode, freshRemoteMapping)
-        }
-        writeScopedIpNodeMapping(configDir, ymsCloudOrigin, envCode, patchedMapping)
-        written.add(IP_NODE_MAPPING_FILE)
-
-        if (freshConsoleFiles != null) {
-            for ((fileName, jsonText) in freshConsoleFiles) {
-                val safeTarget = resolveSafeConfigFile(configDir, fileName)
-                writeTextAtomically(safeTarget, jsonText)
-                written.add(safeTarget.fileName.toString())
+        // Phase 2: Build the complete next config directory inside a sibling staging directory and swap atomically,
+        // so any failure preserves the previous complete config bundle & scope markers untouched!
+        val normConfigDir = configDir.toAbsolutePath().normalize()
+        val configParent = normConfigDir.parent ?: throw BusinessException("无效的 YMS 配置目录路径: $configDir")
+        Files.createDirectories(configParent)
+        val stagingConfigDir = configParent.resolve(".${normConfigDir.fileName}.sync-${UUID.randomUUID().toString().take(8)}.tmp")
+        try {
+            Files.createDirectories(stagingConfigDir)
+            val staleConsoleFilesToDrop = if (freshConsoleFiles != null) {
+                resolvePreviouslyManagedConsoleFiles(normConfigDir) + setOf(CONSOLE_CONFIG_SCOPE_FILE, CONSOLE_CONFIG_MANIFEST_FILE)
+            } else {
+                emptySet()
             }
-            writeTextAtomically(configDir.resolve(CONSOLE_CONFIG_SCOPE_FILE), currentScope)
-        }
+            copyExistingConfigEntriesExcluding(normConfigDir, stagingConfigDir, staleConsoleFilesToDrop)
 
-        // 3. Merge project-local overrides (.vscode/yms-local-config -> legacy .idea/yms-local-config -> .yon-devtools/yms/local-config)
-        YonDevToolsPaths.projectRoot(project)?.let { root ->
-            mergeLocalOverrideDirectory(YonDevToolsPaths.vsCodeYmsLocalConfigDir(root), configDir)
-            mergeLocalOverrideDirectory(YonDevToolsPaths.legacyIdeaYmsLocalConfigDir(root), configDir)
-            mergeLocalOverrideDirectory(YonDevToolsPaths.projectYmsLocalConfigDir(root), configDir)
+            if (freshRemoteMapping != null) {
+                writeRemoteIpNodeMappingSnapshot(stagingConfigDir, ymsCloudOrigin, envCode, freshRemoteMapping)
+            }
+            writeScopedIpNodeMapping(stagingConfigDir, ymsCloudOrigin, envCode, patchedMapping)
+            written.add(IP_NODE_MAPPING_FILE)
+
+            if (freshConsoleFiles != null) {
+                for ((fileName, jsonText) in freshConsoleFiles) {
+                    val safeTarget = resolveSafeConfigFile(stagingConfigDir, fileName)
+                    writeTextAtomically(safeTarget, jsonText)
+                    written.add(safeTarget.fileName.toString())
+                }
+                writeTextAtomically(
+                    stagingConfigDir.resolve(CONSOLE_CONFIG_MANIFEST_FILE),
+                    freshConsoleFiles.keys.sorted().joinToString("\n")
+                )
+                writeTextAtomically(stagingConfigDir.resolve(CONSOLE_CONFIG_SCOPE_FILE), currentScope)
+            }
+
+            // 3. Merge project-local overrides (.vscode/yms-local-config -> legacy .idea/yms-local-config -> .yon-devtools/yms/local-config)
+            YonDevToolsPaths.projectRoot(project)?.let { root ->
+                mergeLocalOverrideDirectory(YonDevToolsPaths.vsCodeYmsLocalConfigDir(root), stagingConfigDir)
+                mergeLocalOverrideDirectory(YonDevToolsPaths.legacyIdeaYmsLocalConfigDir(root), stagingConfigDir)
+                mergeLocalOverrideDirectory(YonDevToolsPaths.projectYmsLocalConfigDir(root), stagingConfigDir)
+            }
+
+            verifyConfigBundleScope(
+                configDir = stagingConfigDir,
+                expectedOrigin = ymsCloudOrigin,
+                expectedEnvCode = envCode,
+                requireConsoleConfigs = localModules.isNotEmpty()
+            )
+            swapConfigDirectoryAtomically(stagingConfigDir, normConfigDir)
+        } finally {
+            if (Files.exists(stagingConfigDir)) {
+                YonDevToolsPaths.deleteRecursivelyQuietly(stagingConfigDir)
+            }
         }
 
         // 4. Ensure <ymsHome>/cacerts includes workbench & ymsCloud certificates
@@ -232,24 +270,134 @@ object YmsConfigSyncService {
     }
 
     /**
-     * Atomically writes YMS Console core config JSONs and commits [CONSOLE_CONFIG_SCOPE_FILE] last.
+     * Validates that [filesMap] contains a complete YMS Console core config set ([REQUIRED_CORE_CONFIGS]),
+     * stages the updated directory atomically (purging stale console-managed JSONs from any previous environment),
+     * and commits [CONSOLE_CONFIG_SCOPE_FILE] strictly after all files are written—leaving existing files and scope
+     * untouched if validation or staging fails.
      */
     @JvmStatic
+    @Throws(BusinessException::class)
     fun writeScopedConsoleConfigs(
         configDir: Path,
         origin: String,
         envCode: String,
         filesMap: Map<String, JsonElement>
     ) {
-        Files.createDirectories(configDir)
-        for ((fileName, jsonElement) in filesMap) {
-            val safeTarget = resolveSafeConfigFile(configDir, fileName)
-            writeTextAtomically(safeTarget, PRETTY_GSON.toJson(jsonElement))
+        val normConfigDir = configDir.toAbsolutePath().normalize()
+        val validated = validateCompleteConsoleConfigBundle(filesMap)
+        val serialized = serializeValidatedConsoleConfigs(normConfigDir, validated)
+        val parent = normConfigDir.parent ?: throw BusinessException("无效的 YMS 配置目录路径: $configDir")
+        Files.createDirectories(parent)
+        val stagingDir = parent.resolve(".${normConfigDir.fileName}.console-${UUID.randomUUID().toString().take(8)}.tmp")
+        try {
+            Files.createDirectories(stagingDir)
+            val staleToDrop = resolvePreviouslyManagedConsoleFiles(normConfigDir) +
+                setOf(CONSOLE_CONFIG_SCOPE_FILE, CONSOLE_CONFIG_MANIFEST_FILE)
+            copyExistingConfigEntriesExcluding(normConfigDir, stagingDir, staleToDrop)
+            for ((fileName, jsonText) in serialized) {
+                val safeTarget = resolveSafeConfigFile(stagingDir, fileName)
+                writeTextAtomically(safeTarget, jsonText)
+            }
+            writeTextAtomically(
+                stagingDir.resolve(CONSOLE_CONFIG_MANIFEST_FILE),
+                serialized.keys.sorted().joinToString("\n")
+            )
+            writeTextAtomically(
+                stagingDir.resolve(CONSOLE_CONFIG_SCOPE_FILE),
+                computeIpNodeMappingScope(origin, envCode)
+            )
+            swapConfigDirectoryAtomically(stagingDir, normConfigDir)
+        } finally {
+            if (Files.exists(stagingDir)) {
+                YonDevToolsPaths.deleteRecursivelyQuietly(stagingDir)
+            }
         }
-        writeTextAtomically(
-            configDir.resolve(CONSOLE_CONFIG_SCOPE_FILE),
-            computeIpNodeMappingScope(origin, envCode)
-        )
+    }
+
+    @JvmStatic
+    @Throws(BusinessException::class)
+    fun validateCompleteConsoleConfigBundle(filesMap: Map<String, JsonElement>): Map<String, JsonElement> {
+        val cleaned = LinkedHashMap<String, JsonElement>(filesMap.size)
+        for ((key, value) in filesMap) {
+            validateSafeJsonConfigFileName(key)
+            if (key == IP_NODE_MAPPING_FILE) continue
+            if (value.isJsonNull) continue
+            cleaned[key] = value
+        }
+        val missingOrInvalidCore = REQUIRED_CORE_CONFIGS.filter { coreFile ->
+            val elem = cleaned[coreFile]
+            elem == null || (!elem.isJsonObject && !elem.isJsonArray)
+        }
+        if (missingOrInvalidCore.isNotEmpty()) {
+            throw BusinessException(
+                "YMS 配置中心返回的配置不完整（缺少或格式非法: ${missingOrInvalidCore.joinToString(", ")}），已拒绝部分更新以免混用旧环境配置"
+            )
+        }
+        return cleaned
+    }
+
+    private fun serializeValidatedConsoleConfigs(
+        configDir: Path,
+        validatedFiles: Map<String, JsonElement>
+    ): LinkedHashMap<String, String> {
+        val serialized = LinkedHashMap<String, String>(validatedFiles.size)
+        for ((fileName, jsonElement) in validatedFiles) {
+            resolveSafeConfigFile(configDir, fileName)
+            serialized[fileName] = PRETTY_GSON.toJson(jsonElement)
+        }
+        return serialized
+    }
+
+    private fun resolvePreviouslyManagedConsoleFiles(configDir: Path): Set<String> {
+        val out = LinkedHashSet<String>(KNOWN_CONSOLE_MANAGED_JSONS)
+        val manifest = configDir.resolve(CONSOLE_CONFIG_MANIFEST_FILE)
+        if (manifest.isRegularFile()) {
+            runCatching {
+                Files.readAllLines(manifest, StandardCharsets.UTF_8)
+                    .map { it.trim() }
+                    .filter { it.isNotEmpty() && SAFE_JSON_FILE_NAME_REGEX.matches(it) && it != IP_NODE_MAPPING_FILE }
+                    .forEach(out::add)
+            }
+        }
+        return out
+    }
+
+    private fun copyExistingConfigEntriesExcluding(
+        sourceDir: Path,
+        targetDir: Path,
+        excludedNames: Set<String>
+    ) {
+        if (!sourceDir.isDirectory()) return
+        Files.list(sourceDir).use { entries ->
+            for (entry in entries.toList()) {
+                val name = entry.fileName?.toString().orEmpty()
+                if (name.isEmpty() || name in excludedNames) continue
+                if (entry.isRegularFile()) {
+                    Files.copy(entry, targetDir.resolve(name), StandardCopyOption.REPLACE_EXISTING)
+                }
+            }
+        }
+    }
+
+    private fun swapConfigDirectoryAtomically(stagingDir: Path, targetDir: Path) {
+        val normTarget = targetDir.toAbsolutePath().normalize()
+        val parent = normTarget.parent ?: throw BusinessException("无效的配置目录替换路径: $targetDir")
+        Files.createDirectories(parent)
+        var backupOld: Path? = null
+        if (Files.exists(normTarget)) {
+            val bak = parent.resolve(".${normTarget.fileName}.bak-${System.nanoTime()}")
+            Files.move(normTarget, bak, StandardCopyOption.REPLACE_EXISTING)
+            backupOld = bak
+        }
+        try {
+            Files.move(stagingDir, normTarget, StandardCopyOption.REPLACE_EXISTING)
+        } catch (moveErr: Exception) {
+            if (backupOld != null && Files.exists(backupOld) && !Files.exists(normTarget)) {
+                runCatching { Files.move(backupOld, normTarget, StandardCopyOption.REPLACE_EXISTING) }
+            }
+            throw BusinessException("原子切换 YMS 配置目录失败: ${moveErr.message}", moveErr)
+        }
+        backupOld?.let { YonDevToolsPaths.deleteRecursivelyQuietly(it) }
     }
 
     @JvmStatic
@@ -310,7 +458,7 @@ object YmsConfigSyncService {
             }
         }
         val hasCoreFiles = hasAnyCoreConfigFiles(configDir)
-        if (requireConsoleConfigs && !hasRequiredCachedConfigs(configDir)) {
+        if ((requireConsoleConfigs || hasCoreFiles) && !hasRequiredCachedConfigs(configDir)) {
             throw BusinessException("YMS 核心配置文件不完整（缺少 module_config.json / yms_middleware.json / yonbip_config.json），请先同步 YMS 配置")
         }
         if (requireConsoleConfigs || hasCoreFiles) {
@@ -470,7 +618,7 @@ object YmsConfigSyncService {
         }
         val out = LinkedHashMap<String, JsonElement>()
         for ((key, value) in root.entrySet()) {
-            if (key.endsWith(".json")) {
+            if (key.endsWith(".json") && !value.isJsonNull) {
                 validateSafeJsonConfigFileName(key)
                 out[key] = value
             }

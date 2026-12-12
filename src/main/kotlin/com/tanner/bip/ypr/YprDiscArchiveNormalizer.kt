@@ -1,6 +1,7 @@
 package com.tanner.bip.ypr
 
 import com.google.gson.GsonBuilder
+import com.intellij.openapi.progress.ProgressIndicator
 import com.tanner.base.BusinessException
 import com.tanner.bip.client.BipEndpointResolver
 import org.w3c.dom.Document
@@ -79,20 +80,26 @@ object YprDiscArchiveNormalizer {
     )
 
     @JvmStatic
+    @JvmOverloads
     fun normalizeProducedArchives(
         producedArchives: List<Path>,
-        discDirectory: Path
+        discDirectory: Path,
+        indicator: ProgressIndicator? = null
     ): List<Path> {
         return producedArchives.map { archive ->
-            normalizeArchive(archive, discDirectory)
+            indicator?.checkCanceled()
+            normalizeArchive(archive, discDirectory, indicator)
         }
     }
 
     @JvmStatic
+    @JvmOverloads
     fun normalizeArchive(
         archivePath: Path,
-        discDirectory: Path
+        discDirectory: Path,
+        indicator: ProgressIndicator? = null
     ): Path {
+        indicator?.checkCanceled()
         val normArchive = archivePath.toAbsolutePath().normalize()
         if (!normArchive.isRegularFile()) return normArchive
 
@@ -111,14 +118,15 @@ object YprDiscArchiveNormalizer {
             tempExtractRoot = tmp
             val workingBuildDir = if (siblingBuildDir.isDirectory()) {
                 val copiedBuildDir = tmp.resolve(requireSafeArchiveSegment(rawPkgName, "出盘构建目录名"))
-                copyExplodedDirectoryUnlinked(siblingBuildDir, copiedBuildDir)
+                copyExplodedDirectoryUnlinked(siblingBuildDir, copiedBuildDir, indicator)
                 copiedBuildDir
             } else {
-                extractTarGzToDirectory(normArchive, tmp)
+                extractTarGzToDirectory(normArchive, tmp, indicator)
                 val topChildren = Files.list(tmp).use { it.toList() }
                 if (topChildren.size == 1 && topChildren[0].isDirectory()) topChildren[0] else tmp
             }
 
+            indicator?.checkCanceled()
             val canonicalPkgName = requireSafeArchiveSegment(
                 normalizeExplodedBuildDirectory(
                     buildDir = workingBuildDir,
@@ -128,6 +136,7 @@ object YprDiscArchiveNormalizer {
                 ),
                 "出盘归档包名"
             )
+            indicator?.checkCanceled()
 
             val normParentDir = parentDir.toAbsolutePath().normalize()
             val targetArchive = resolveChildWithin(normParentDir, "$canonicalPkgName.tar.gz", "输出归档路径")
@@ -137,7 +146,8 @@ object YprDiscArchiveNormalizer {
                 "临时归档路径"
             )
             try {
-                writeDirectoryToTarGz(workingBuildDir, canonicalPkgName, tmpOutArchive)
+                writeDirectoryToTarGz(workingBuildDir, canonicalPkgName, tmpOutArchive, indicator)
+                indicator?.checkCanceled()
                 Files.move(tmpOutArchive, targetArchive, StandardCopyOption.REPLACE_EXISTING)
             } finally {
                 Files.deleteIfExists(tmpOutArchive)
@@ -189,16 +199,22 @@ object YprDiscArchiveNormalizer {
         return resolved
     }
 
-    private fun copyExplodedDirectoryUnlinked(sourceDir: Path, targetDir: Path) {
+    private fun copyExplodedDirectoryUnlinked(
+        sourceDir: Path,
+        targetDir: Path,
+        indicator: ProgressIndicator? = null
+    ) {
         Files.createDirectories(targetDir)
         Files.walkFileTree(sourceDir, object : SimpleFileVisitor<Path>() {
             override fun preVisitDirectory(dir: Path, attrs: BasicFileAttributes): FileVisitResult {
+                indicator?.checkCanceled()
                 val rel = sourceDir.relativize(dir)
                 Files.createDirectories(targetDir.resolve(rel))
                 return FileVisitResult.CONTINUE
             }
 
             override fun visitFile(file: Path, attrs: BasicFileAttributes): FileVisitResult {
+                indicator?.checkCanceled()
                 val rel = sourceDir.relativize(file)
                 val dest = targetDir.resolve(rel)
                 Files.createDirectories(dest.parent)
@@ -879,13 +895,21 @@ object YprDiscArchiveNormalizer {
      * Supports arbitrary path lengths (>255 bytes), UTF-8 filenames, and large files (>8 GiB).
      */
     @JvmStatic
-    fun writeDirectoryToTarGz(sourceDirectory: Path, rootEntryName: String, targetTarGz: Path) {
+    @JvmOverloads
+    fun writeDirectoryToTarGz(
+        sourceDirectory: Path,
+        rootEntryName: String,
+        targetTarGz: Path,
+        indicator: ProgressIndicator? = null
+    ) {
+        indicator?.checkCanceled()
         val cleanRoot = rootEntryName.trim('/').ifEmpty { sourceDirectory.fileName.toString() }
         val dirs = ArrayList<Pair<String, Path>>()
         val files = ArrayList<Pair<String, Path>>()
 
         Files.walkFileTree(sourceDirectory, object : SimpleFileVisitor<Path>() {
             override fun preVisitDirectory(dir: Path, attrs: BasicFileAttributes): FileVisitResult {
+                indicator?.checkCanceled()
                 val rel = sourceDirectory.relativize(dir).toString().replace('\\', '/').trim('/')
                 val entryPath = if (rel.isEmpty()) "$cleanRoot/" else "$cleanRoot/$rel/"
                 dirs.add(entryPath to dir)
@@ -893,6 +917,7 @@ object YprDiscArchiveNormalizer {
             }
 
             override fun visitFile(file: Path, attrs: BasicFileAttributes): FileVisitResult {
+                indicator?.checkCanceled()
                 val name = file.fileName?.toString().orEmpty()
                 if (name != ".DS_Store" && name != "_disabled_") {
                     val rel = sourceDirectory.relativize(file).toString().replace('\\', '/').trim('/')
@@ -907,15 +932,17 @@ object YprDiscArchiveNormalizer {
         Files.createDirectories(targetTarGz.parent)
         GZIPOutputStream(BufferedOutputStream(Files.newOutputStream(targetTarGz))).use { gzos ->
             for ((dirEntryName, dirPath) in dirs) {
+                indicator?.checkCanceled()
                 val mtimeSec = runCatching { Files.getLastModifiedTime(dirPath).toMillis() / 1000L }
                     .getOrDefault(System.currentTimeMillis() / 1000L)
-                writeTarEntry(gzos, dirEntryName, size = 0L, mtimeSec = mtimeSec, typeFlag = '5'.code.toByte(), contentFile = null)
+                writeTarEntry(gzos, dirEntryName, size = 0L, mtimeSec = mtimeSec, typeFlag = '5'.code.toByte(), contentFile = null, indicator = indicator)
             }
             for ((fileEntryName, filePath) in files) {
+                indicator?.checkCanceled()
                 val size = Files.size(filePath)
                 val mtimeSec = runCatching { Files.getLastModifiedTime(filePath).toMillis() / 1000L }
                     .getOrDefault(System.currentTimeMillis() / 1000L)
-                writeTarEntry(gzos, fileEntryName, size = size, mtimeSec = mtimeSec, typeFlag = '0'.code.toByte(), contentFile = filePath)
+                writeTarEntry(gzos, fileEntryName, size = size, mtimeSec = mtimeSec, typeFlag = '0'.code.toByte(), contentFile = filePath, indicator = indicator)
             }
             // Two 512-byte zero EOF blocks
             gzos.write(ByteArray(TAR_BLOCK_SIZE * 2))
@@ -927,7 +954,13 @@ object YprDiscArchiveNormalizer {
      * Pure-JDK21 `.tar.gz` extractor supporting USTAR (`prefix`+`name`), PAX (`typeflag='x'`), and GNU LongLink (`typeflag='L'`).
      */
     @JvmStatic
-    fun extractTarGzToDirectory(sourceTarGz: Path, targetDir: Path) {
+    @JvmOverloads
+    fun extractTarGzToDirectory(
+        sourceTarGz: Path,
+        targetDir: Path,
+        indicator: ProgressIndicator? = null
+    ) {
+        indicator?.checkCanceled()
         val normalizedTarget = targetDir.toAbsolutePath().normalize()
         Files.createDirectories(normalizedTarget)
 
@@ -936,6 +969,7 @@ object YprDiscArchiveNormalizer {
             var pendingLongPath: String? = null
 
             while (readFullyOrEof(gzis, header)) {
+                indicator?.checkCanceled()
                 if (header.all { it == 0.toByte() }) {
                     break
                 }
@@ -998,7 +1032,8 @@ object YprDiscArchiveNormalizer {
         size: Long,
         mtimeSec: Long,
         typeFlag: Byte,
-        contentFile: Path?
+        contentFile: Path?,
+        indicator: ProgressIndicator? = null
     ) {
         val isAscii = entryPath.all { it.code in 1..127 }
         val splitUstar = if (isAscii) trySplitUstarNameAndPrefix(entryPath) else null
@@ -1043,6 +1078,7 @@ object YprDiscArchiveNormalizer {
             Files.newInputStream(contentFile).use { input ->
                 val buf = ByteArray(16384)
                 while (written < size) {
+                    indicator?.checkCanceled()
                     val toRead = minOf(buf.size.toLong(), size - written).toInt()
                     val r = input.read(buf, 0, toRead)
                     if (r < 0) break
@@ -1266,7 +1302,7 @@ object YprDiscArchiveNormalizer {
         return null
     }
 
-    private fun findSingleYprXmlUnder(typeDir: Path): Path? {
+    internal fun findSingleYprXmlUnder(typeDir: Path): Path? {
         if (!typeDir.isDirectory()) return null
         return findAllYprXmlsUnder(typeDir).firstOrNull()
     }
@@ -1285,7 +1321,7 @@ object YprDiscArchiveNormalizer {
         return found
     }
 
-    private fun parseXml(xmlPath: Path): Document {
+    internal fun parseXml(xmlPath: Path): Document {
         val raw = Files.readString(xmlPath, StandardCharsets.UTF_8)
         val factory = DocumentBuilderFactory.newInstance().apply {
             setFeature("http://apache.org/xml/features/disallow-doctype-decl", true)
@@ -1324,7 +1360,7 @@ object YprDiscArchiveNormalizer {
         }
     }
 
-    private fun childText(parent: Element?, tagName: String): String {
+    internal fun childText(parent: Element?, tagName: String): String {
         if (parent == null) return ""
         val children = parent.childNodes
         for (i in 0 until children.length) {

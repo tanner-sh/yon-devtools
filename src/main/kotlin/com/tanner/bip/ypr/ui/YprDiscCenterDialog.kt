@@ -503,7 +503,8 @@ class YprDiscCenterDialog(private val project: Project) : DialogWrapper(project,
                         sourceDiscDirectory = discDir,
                         runtimeConfig = runtimeConfigSnapshot,
                         runtimeAccessSecret = runtimeSecret,
-                        baselineProductSerialNum = if (mode == YprCtlMavenResolver.YprBuildMode.QP_PATCH) serialNum else ""
+                        baselineProductSerialNum = if (mode == YprCtlMavenResolver.YprBuildMode.QP_PATCH) serialNum else "",
+                        selectedModuleCodes = selectedCodes
                     )
                     stagingDiscRef = stagingDiscDir
 
@@ -603,13 +604,21 @@ class YprDiscCenterDialog(private val project: Project) : DialogWrapper(project,
                             terminationKind = outcome.terminationKind
                         )
                         if (!verification.success) {
-                            cleanupBuildWorkspace()
+                            val stillAliveInBackground = outcome.osProcess?.isAlive == true
+                            BipProcessConsoleRunner.runCleanupWhenProcessExits(outcome.osProcess, project) {
+                                cleanupBuildWorkspace()
+                            }
                             LocalFileSystem.getInstance().refreshAndFindFileByNioFile(realOutDir)?.refresh(true, true)
                             if (outcome.isCancelledOrDetached) {
+                                val detailMsg = if (outcome.terminationKind == BipProcessConsoleRunner.TerminationKind.DETACHED && stillAliveInBackground) {
+                                    "${verification.failureReason}；后台制盘子进程仍在运行，暂存目录与构建锁将在该进程实际退出后自动清理释放"
+                                } else {
+                                    verification.failureReason
+                                }
                                 UapNotifications.warn(
                                     project,
                                     "旗舰版 YPR 构建已中止 ($discName)",
-                                    verification.failureReason
+                                    detailMsg
                                 )
                             } else {
                                 UapNotifications.error(
@@ -623,25 +632,16 @@ class YprDiscCenterDialog(private val project: Project) : DialogWrapper(project,
                         UapBackgroundTasks.run(
                             project = project,
                             title = "正在执行出盘归档权限修复与平台格式对齐…",
-                            backgroundWork = {
+                            backgroundWork = { postIndicator ->
                                 try {
-                                    val normalizedInStaging = YprDiscArchiveNormalizer.normalizeProducedArchives(
-                                        verification.producedArchives,
-                                        stagingDiscDir
-                                    ).ifEmpty { verification.producedArchives }
-                                    val published = YprArtifactCollector.publishProducedArchivesToSourceDisc(
-                                        producedArchivesInStaging = normalizedInStaging,
-                                        stagingDiscDir = stagingDiscDir,
-                                        sourceDiscDirectory = discDir
-                                    )
-                                    // Write back newly built selected module artifacts ONLY after the disc archive is verified & published!
-                                    YprArtifactCollector.syncSelectedStagedArtifactsToSourceDisc(
+                                    YprArtifactCollector.normalizeAndPublishStagedBuild(
+                                        producedArchivesInStaging = verification.producedArchives,
                                         stagingDiscDir = stagingDiscDir,
                                         sourceDiscDirectory = discDir,
                                         selectedModuleCodes = selectedCodes,
+                                        indicator = postIndicator,
                                         syncScriptsAndYmsCache = true
                                     )
-                                    published
                                 } finally {
                                     cleanupBuildWorkspace()
                                 }
@@ -657,7 +657,14 @@ class YprDiscCenterDialog(private val project: Project) : DialogWrapper(project,
                                     primaryArchive.toFile()
                                 )
                             },
-                            onCanceled = { cleanupBuildWorkspace() },
+                            onCanceled = {
+                                cleanupBuildWorkspace()
+                                UapNotifications.warn(
+                                    project,
+                                    "已取消出盘归档后处理 ($discName)",
+                                    "归档发布已在写回前取消，源产品盘现有产物保持不变"
+                                )
+                            },
                             errorNotificationTitle = "YPR 出盘归档标准化失败 ($discName)",
                             onFinally = { cleanupBuildWorkspace() }
                         )

@@ -37,6 +37,7 @@ object YmsRunConfigGenerator {
     const val YMS_MAIN_CLASS: String = "iuap.yms.YMSLauncher"
     const val LAUNCHER_MODULE_NAME: String = "yonbip-yms-bootstrap"
     const val DEFAULT_RUN_CONFIG_NAME: String = "YonBIP YMS Middleware"
+    const val BOUND_SCOPE_ENV_KEY: String = "YON_DEVTOOLS_YMS_SCOPE"
 
     private val JDK_21_MODULE_FLAGS = listOf(
         "--add-exports java.base/sun.security.action=ALL-UNNAMED",
@@ -69,7 +70,7 @@ object YmsRunConfigGenerator {
         "--add-opens java.base/sun.net.www.protocol.https=ALL-UNNAMED"
     )
 
-    data class LaunchParameters(
+    data class LaunchParameters @JvmOverloads constructor(
         val ymsHome: Path,
         val libProjectsFile: Path,
         val bindIpv4: String,
@@ -80,7 +81,8 @@ object YmsRunConfigGenerator {
         val ymsVersion: String,
         val selectedModules: List<String>,
         val encryptedRdbga: String,
-        val jdkFeatureVersion: Int = 21
+        val jdkFeatureVersion: Int = 21,
+        val ymsCloudOrigin: String = ""
     )
 
     @JvmStatic
@@ -122,14 +124,19 @@ object YmsRunConfigGenerator {
     @JvmStatic
     fun buildEnvironmentVariables(params: LaunchParameters): Map<String, String> {
         val joinedModules = params.selectedModules.joinToString(",")
-        return linkedMapOf(
-            "mw_profiles_active" to params.envCode.ifBlank { "dev" },
+        val activeEnv = params.envCode.ifBlank { "dev" }
+        val envs = linkedMapOf(
+            "mw_profiles_active" to activeEnv,
             "YDS_STATE" to "debugging",
             "access.key" to params.accessKey,
             "enable_cloud_debug" to "true",
             "YMS_ENABLE_MODULE" to joinedModules,
             "yms_enable_module" to joinedModules
         )
+        if (params.ymsCloudOrigin.isNotBlank()) {
+            envs[BOUND_SCOPE_ENV_KEY] = YmsConfigSyncService.computeIpNodeMappingScope(params.ymsCloudOrigin, activeEnv)
+        }
+        return envs
     }
 
     @JvmStatic
@@ -218,7 +225,8 @@ object YmsRunConfigGenerator {
             ymsVersion = state.ymsVersion.trim(),
             selectedModules = activeModules.map { it.name },
             encryptedRdbga = encryptedRdbga,
-            jdkFeatureVersion = jdkFeature
+            jdkFeatureVersion = jdkFeature,
+            ymsCloudOrigin = expectedOrigin
         )
 
         ensureUtf8ProjectEncoding(project)
@@ -254,6 +262,113 @@ object YmsRunConfigGenerator {
             ChromeCdpLauncher.syncIfAliveAndEnsureWatchdog(project)
         }
         return runnerSettings
+    }
+
+    @JvmStatic
+    fun isPluginGeneratedYmsApplicationConfig(appConfig: ApplicationConfiguration): Boolean {
+        if (appConfig.mainClassName != YMS_MAIN_CLASS) return false
+        val envs = appConfig.envs
+        return appConfig.name == DEFAULT_RUN_CONFIG_NAME ||
+            envs.containsKey(BOUND_SCOPE_ENV_KEY) ||
+            envs.containsKey("YDS_STATE")
+    }
+
+    @JvmStatic
+    @Throws(BusinessException::class)
+    fun verifySavedApplicationConfiguration(appConfig: ApplicationConfiguration) {
+        if (!isPluginGeneratedYmsApplicationConfig(appConfig)) return
+        val project = appConfig.project
+        if (project.isDisposed) return
+        val bipSettings = BipProjectSettings.getInstance(project)
+        bipSettings.hydrateFromVsCodeIfMissing(project)
+        val currentOrigin = bipSettings.effectiveYmsCloudOrigin(project)
+        val currentEnvCode = bipSettings.state.envCode.ifBlank { "dev" }
+        val workDirStr = appConfig.workingDirectory?.trim().orEmpty()
+        val ymsHomeDir = if (workDirStr.isNotEmpty()) {
+            val expanded = runCatching {
+                com.intellij.execution.util.ProgramParametersUtil.expandPathAndMacros(
+                    workDirStr,
+                    appConfig.configurationModule.module,
+                    project
+                )
+            }.getOrDefault(workDirStr).let { raw ->
+                val basePath = project.basePath.orEmpty()
+                if (basePath.isNotEmpty()) raw.replace("\$PROJECT_DIR\$", basePath) else raw
+            }
+            runCatching { java.nio.file.Paths.get(expanded).normalize() }.getOrNull()
+        } else {
+            runCatching { bipSettings.effectiveYmsHome(project) }.getOrNull()
+        }
+        verifyPreLaunchEnvironment(
+            ymsHomeDir = ymsHomeDir,
+            envs = appConfig.envs,
+            currentOrigin = currentOrigin,
+            currentEnvCode = currentEnvCode
+        )
+    }
+
+    /**
+     * Verifies on EVERY launch (including toolbar Run/Debug of a previously saved Run Configuration) that:
+     * 1. The Run Configuration's bound `(origin|envCode)` scope matches the current project settings; and
+     * 2. `<ymsHomeDir>/config`'s on-disk route & console middleware config bundle matches that same scope.
+     */
+    @JvmStatic
+    @Throws(BusinessException::class)
+    fun verifyPreLaunchEnvironment(
+        ymsHomeDir: Path?,
+        envs: Map<String, String>,
+        currentOrigin: String?,
+        currentEnvCode: String?
+    ) {
+        val effectiveProjectEnv = currentEnvCode?.trim().orEmpty().ifEmpty { "dev" }
+        val currentProjectScope = if (!currentOrigin.isNullOrBlank()) {
+            YmsConfigSyncService.computeIpNodeMappingScope(currentOrigin, effectiveProjectEnv)
+        } else {
+            ""
+        }
+
+        val boundScope = envs[BOUND_SCOPE_ENV_KEY]?.trim().orEmpty()
+        val profileEnv = envs["mw_profiles_active"]?.trim().orEmpty()
+        if (boundScope.isNotEmpty()) {
+            if (currentProjectScope.isNotEmpty() && boundScope != currentProjectScope) {
+                throw BusinessException(
+                    "已保存的 YMS 运行配置绑定环境 ($boundScope) 与当前项目环境 ($currentProjectScope) 不一致，请先在「YMS 本地启动与联调中心」重新同步并更新运行配置"
+                )
+            }
+        } else if (profileEnv.isNotEmpty() && profileEnv != effectiveProjectEnv) {
+            throw BusinessException(
+                "已保存的 YMS 运行配置环境 (mw_profiles_active=$profileEnv) 与当前项目环境 ($effectiveProjectEnv) 不一致，请重新同步并更新运行配置"
+            )
+        }
+
+        if (ymsHomeDir == null || !Files.isDirectory(ymsHomeDir)) {
+            throw BusinessException("YMS Home 工作目录不存在: ${ymsHomeDir ?: "(未配置)"}")
+        }
+
+        val targetScope = boundScope.ifEmpty { currentProjectScope }
+        if (targetScope.isEmpty()) {
+            throw BusinessException("当前项目未配置 YonBIP 工作台或 YMSCloud 地址，无法核验 YMS 启动配置作用域")
+        }
+        val sepIdx = targetScope.indexOf('|')
+        val scopeOrigin = if (sepIdx > 0) targetScope.substring(0, sepIdx) else currentOrigin.orEmpty()
+        val scopeEnv = if (sepIdx > 0 && sepIdx + 1 < targetScope.length) {
+            targetScope.substring(sepIdx + 1)
+        } else {
+            effectiveProjectEnv
+        }
+
+        val configDir = ymsHomeDir.resolve("config")
+        if (!Files.isDirectory(configDir) || !configDir.resolve(YmsConfigSyncService.IP_NODE_MAPPING_FILE).isRegularFile()) {
+            throw BusinessException("YMS 配置目录缺少路由文件 (${configDir.resolve(YmsConfigSyncService.IP_NODE_MAPPING_FILE)})，请先同步 YMS 配置")
+        }
+        val enabledModules = envs["YMS_ENABLE_MODULE"]?.trim().orEmpty()
+            .ifEmpty { envs["yms_enable_module"]?.trim().orEmpty() }
+        YmsConfigSyncService.verifyConfigBundleScope(
+            configDir = configDir,
+            expectedOrigin = scopeOrigin,
+            expectedEnvCode = scopeEnv,
+            requireConsoleConfigs = enabledModules.isNotEmpty()
+        )
     }
 
     @JvmStatic

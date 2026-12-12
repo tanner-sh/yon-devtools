@@ -33,6 +33,7 @@ object YmsHomeDeployService {
         ".ip_node_mapping.remote.json",
         ".ip_node_mapping.scope",
         ".yms_console_config.scope",
+        ".yms_console_config.manifest",
         "module_config.json",
         "logback.xml",
         "logback-spring.xml"
@@ -312,11 +313,25 @@ object YmsHomeDeployService {
 
     private fun cleanOwnedYmsConfigDir(realRoot: Path, configDir: Path, fullContainerConfirmed: Boolean) {
         if (!isStrictlyContainedDirectory(realRoot, configDir)) return
+        val manifestFile = configDir.resolve(YmsConfigSyncService.CONSOLE_CONFIG_MANIFEST_FILE)
+        val manifestOwnedFiles = if (isStrictlyContainedRegularFile(realRoot, manifestFile)) {
+            runCatching {
+                Files.readAllLines(manifestFile, java.nio.charset.StandardCharsets.UTF_8)
+                    .map { it.trim() }
+                    .filter { it.endsWith(".json") && !it.contains('/') && !it.contains('\\') && !it.contains("..") }
+                    .toSet()
+            }.getOrDefault(emptySet())
+        } else {
+            emptySet()
+        }
         Files.list(configDir).use { files ->
             for (file in files.toList()) {
                 if (!isStrictlyContainedRegularFile(realRoot, file)) continue
                 val name = file.fileName?.toString().orEmpty()
-                if (name in YMS_OWNED_CONFIG_FILES || (fullContainerConfirmed && name.endsWith(".json"))) {
+                if (name in YMS_OWNED_CONFIG_FILES ||
+                    name in manifestOwnedFiles ||
+                    (fullContainerConfirmed && name.endsWith(".json"))
+                ) {
                     Files.deleteIfExists(file)
                 }
             }

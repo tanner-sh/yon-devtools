@@ -146,4 +146,68 @@ public class YmsRunConfigGeneratorTest {
         Assert.assertTrue(parts.contains("/usr/local/bin"));
         Assert.assertEquals("Merged PATH must deduplicate entries", parts.size(), parts.stream().distinct().count());
     }
+
+    @Test
+    public void verifiesSavedRunConfigurationBoundScopeOnEveryLaunch() throws Exception {
+        Path ymsHome = tempFolder.newFolder("saved-yms-home").toPath();
+        Path configDir = Files.createDirectories(ymsHome.resolve("config"));
+
+        com.google.gson.JsonObject routeA = com.google.gson.JsonParser.parseString(
+                "{\"modA\":{\"context\":\"/modA\",\"ip_nodes\":[\"127.0.0.1:62871\"]}}"
+        ).getAsJsonObject();
+        Map<String, com.google.gson.JsonElement> consoleA = YmsConfigSyncService.parseConsoleConfigResponse("""
+                {
+                  "module_config.json": {"env": "A"},
+                  "yms_middleware.json": {"redis": "a"},
+                  "yonbip_config.json": {"tenant": "a"}
+                }
+                """);
+        YmsConfigSyncService.writeScopedIpNodeMapping(configDir, "https://env-a.yonyoucloud.com", "dev", routeA);
+        YmsConfigSyncService.writeScopedConsoleConfigs(configDir, "https://env-a.yonyoucloud.com", "dev", consoleA);
+
+        YmsRunConfigGenerator.LaunchParameters savedParams = new YmsRunConfigGenerator.LaunchParameters(
+                ymsHome,
+                ymsHome.resolve(".libraryProjects.list"),
+                "127.0.0.1",
+                62871,
+                "dev",
+                "ak",
+                "sk",
+                "25.7.0-RELEASE",
+                List.of("modA"),
+                "",
+                21,
+                "https://env-a.yonyoucloud.com"
+        );
+        Map<String, String> savedEnvs = YmsRunConfigGenerator.buildEnvironmentVariables(savedParams);
+        Assert.assertEquals("https://env-a.yonyoucloud.com|dev", savedEnvs.get(YmsRunConfigGenerator.BOUND_SCOPE_ENV_KEY));
+
+        // 1. Matching project settings & matching configDir scope -> allowed to launch
+        YmsRunConfigGenerator.verifyPreLaunchEnvironment(ymsHome, savedEnvs, "https://env-a.yonyoucloud.com/", "dev");
+
+        // 2. Project settings switched to env-b without updating the saved Run Configuration -> BLOCKED!
+        try {
+            YmsRunConfigGenerator.verifyPreLaunchEnvironment(ymsHome, savedEnvs, "https://env-b.yonyoucloud.com", "dev");
+            Assert.fail("Expected BusinessException when project origin changed after Run Configuration was saved");
+        } catch (com.tanner.base.BusinessException expected) {
+            Assert.assertTrue(expected.getMessage().contains("不一致"));
+        }
+
+        // 3. Project settings switched to prod envCode -> BLOCKED!
+        try {
+            YmsRunConfigGenerator.verifyPreLaunchEnvironment(ymsHome, savedEnvs, "https://env-a.yonyoucloud.com", "prod");
+            Assert.fail("Expected BusinessException when project envCode changed after Run Configuration was saved");
+        } catch (com.tanner.base.BusinessException expected) {
+            Assert.assertTrue(expected.getMessage().contains("不一致"));
+        }
+
+        // 4. On-disk configDir subsequently overwritten with env-b configs while saved Run Config is still env-a -> BLOCKED!
+        YmsConfigSyncService.writeScopedIpNodeMapping(configDir, "https://env-b.yonyoucloud.com", "dev", routeA);
+        try {
+            YmsRunConfigGenerator.verifyPreLaunchEnvironment(ymsHome, savedEnvs, "https://env-a.yonyoucloud.com", "dev");
+            Assert.fail("Expected BusinessException when on-disk configDir was synced to another environment");
+        } catch (com.tanner.base.BusinessException expected) {
+            Assert.assertTrue(expected.getMessage().contains("不一致"));
+        }
+    }
 }

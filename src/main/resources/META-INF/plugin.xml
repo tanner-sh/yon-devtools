@@ -284,6 +284,7 @@
                 implementationClass="com.tanner.navigation.UapConfigSyncLineMarkerProvider"/>
         <projectService serviceImplementation="com.tanner.base.UapProjectEnvironment"/>
         <projectService serviceImplementation="com.tanner.bip.config.BipProjectSettings"/>
+        <runConfigurationExtension implementation="com.tanner.bip.yms.YmsRunConfigurationExtension"/>
         <java.programPatcher implementation="com.tanner.bip.yms.YmsSecretProgramPatcher"/>
         <editorNotificationProvider implementation="com.tanner.ui.YonEnvironmentBannerProvider"/>
         <notificationGroup id="Yon DevTools" displayType="BALLOON"/>

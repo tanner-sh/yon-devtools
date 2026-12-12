@@ -14,6 +14,7 @@ import com.intellij.execution.ui.RunContentDescriptor
 import com.intellij.execution.ui.RunContentManager
 import com.intellij.execution.ui.actions.CloseAction
 import com.intellij.icons.AllIcons
+import com.intellij.openapi.Disposable
 import com.intellij.openapi.actionSystem.ActionManager
 import com.intellij.openapi.actionSystem.ActionPlaces
 import com.intellij.openapi.actionSystem.ActionUpdateThread
@@ -23,9 +24,11 @@ import com.intellij.openapi.actionSystem.DefaultActionGroup
 import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.progress.ProgressIndicator
 import com.intellij.openapi.project.Project
+import com.intellij.openapi.util.Disposer
 import com.tanner.base.BusinessException
 import java.awt.BorderLayout
 import java.nio.charset.StandardCharsets
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 import javax.swing.JPanel
@@ -43,9 +46,10 @@ object BipProcessConsoleRunner {
         DETACHED
     }
 
-    data class ProcessRunOutcome(
+    data class ProcessRunOutcome @JvmOverloads constructor(
         val exitCode: Int,
-        val terminationKind: TerminationKind
+        val terminationKind: TerminationKind,
+        val osProcess: Process? = null
     ) {
         val isNormalExit: Boolean
             get() = terminationKind == TerminationKind.NORMAL
@@ -55,6 +59,79 @@ object BipProcessConsoleRunner {
 
         val isSuccess: Boolean
             get() = terminationKind == TerminationKind.NORMAL && exitCode == 0
+    }
+
+    /**
+     * Runs [cleanupAction] immediately if [osProcess] is null or has already terminated; otherwise defers
+     * [cleanupAction] until [osProcess] actually exits in the OS, so a detached process never loses its working
+     * directory or build lock while still alive. If [disposableParent] is disposed first, forcibly terminates
+     * [osProcess] (and any child processes) before running [cleanupAction].
+     */
+    @JvmStatic
+    @JvmOverloads
+    fun runCleanupWhenProcessExits(
+        osProcess: Process?,
+        disposableParent: Disposable? = null,
+        cleanupAction: Runnable
+    ) {
+        if (osProcess == null || !osProcess.isAlive) {
+            cleanupAction.run()
+            return
+        }
+        val executed = AtomicBoolean(false)
+        var guardRef: Disposable? = null
+        val runOnce = Runnable {
+            if (executed.compareAndSet(false, true)) {
+                try {
+                    cleanupAction.run()
+                } finally {
+                    guardRef?.let { guard -> runCatching { Disposer.dispose(guard) } }
+                }
+            }
+        }
+
+        if (disposableParent != null) {
+            val guard = Disposable {
+                if (!executed.get()) {
+                    terminateProcessTreeQuietly(osProcess)
+                    if (executed.compareAndSet(false, true)) {
+                        cleanupAction.run()
+                    }
+                }
+            }
+            val registered = runCatching {
+                Disposer.register(disposableParent, guard)
+                true
+            }.getOrDefault(false)
+            if (!registered) {
+                terminateProcessTreeQuietly(osProcess)
+                runOnce.run()
+                return
+            }
+            guardRef = guard
+        }
+
+        try {
+            osProcess.onExit().whenComplete { _, _ -> runOnce.run() }
+        } catch (_: UnsupportedOperationException) {
+            Thread({
+                runCatching { osProcess.waitFor() }
+                runOnce.run()
+            }, "yon-devtools-detached-proc-cleanup").apply {
+                isDaemon = true
+                start()
+            }
+        }
+    }
+
+    private fun terminateProcessTreeQuietly(process: Process) {
+        runCatching {
+            process.toHandle().descendants().forEach { child ->
+                runCatching { child.destroyForcibly() }
+            }
+        }
+        runCatching { process.destroyForcibly() }
+        runCatching { process.waitFor(2, TimeUnit.SECONDS) }
     }
 
     /**
@@ -143,7 +220,13 @@ object BipProcessConsoleRunner {
         if (onCompleted != null) {
             handler.addProcessListener(object : ProcessListener {
                 override fun processTerminated(event: ProcessEvent) {
-                    notifyFinishedOnce(ProcessRunOutcome(event.exitCode, handler.terminationKind))
+                    notifyFinishedOnce(
+                        ProcessRunOutcome(
+                            exitCode = event.exitCode,
+                            terminationKind = handler.terminationKind,
+                            osProcess = runCatching { handler.process }.getOrNull()
+                        )
+                    )
                 }
             })
         }
@@ -154,7 +237,13 @@ object BipProcessConsoleRunner {
                 if (!handler.isProcessTerminated) {
                     handler.destroyProcess()
                 }
-                notifyFinishedOnce(ProcessRunOutcome(-1, TerminationKind.STOPPED))
+                notifyFinishedOnce(
+                    ProcessRunOutcome(
+                        exitCode = -1,
+                        terminationKind = TerminationKind.STOPPED,
+                        osProcess = runCatching { handler.process }.getOrNull()
+                    )
+                )
                 return@invokeLater
             }
             val executor: Executor = DefaultRunExecutor.getRunExecutorInstance()
