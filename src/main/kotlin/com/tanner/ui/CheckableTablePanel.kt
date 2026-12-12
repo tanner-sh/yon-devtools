@@ -77,15 +77,7 @@ class CheckableTablePanel(
 
     fun totalCount(): Int = model.rowCount
 
-    fun countChecked(): Int {
-        var count = 0
-        for (row in 0 until model.rowCount) {
-            if (model.getValueAt(row, checkColumnIndex) == true) {
-                count++
-            }
-        }
-        return count
-    }
+    fun countChecked(): Int = model.countChecked(checkColumnIndex)
 
     fun addCheckStateListener(listener: (checkedCount: Int, totalCount: Int) -> Unit) {
         checkListeners.add(listener)

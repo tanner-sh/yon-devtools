@@ -105,10 +105,9 @@ object ExtendCopyUtil {
             checkCanceled(indicator)
             val (target, sources) = entry
             if (sources.size > 1) {
-                val firstBytes = Files.readAllBytes(sources[0])
                 for (i in 1 until sources.size) {
-                    val otherBytes = Files.readAllBytes(sources[i])
-                    if (!firstBytes.contentEquals(otherBytes)) {
+                    checkCanceled(indicator)
+                    if (Files.mismatch(sources[0], sources[i]) != -1L) {
                         throw BusinessException(
                             "检测到鉴权同步目标路径冲突（文件内容不同），已中止写入：\n" +
                                 "目标路径: $target\n" +

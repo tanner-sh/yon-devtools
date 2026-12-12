@@ -1,9 +1,13 @@
 package com.tanner.datadictionary.tool
 
+import com.intellij.openapi.progress.ProgressIndicator
 import com.tanner.datadictionary.entity.AggTable
 import com.tanner.datadictionary.entity.ColumnInfo
 
-class DictionaryRenderer(tables: List<AggTable>) {
+class DictionaryRenderer @JvmOverloads constructor(
+    tables: List<AggTable>,
+    private val indicator: ProgressIndicator? = null
+) {
     private class Field(val title: String, val width: Int, val value: (ColumnInfo) -> String)
 
     private val fields = listOf(
@@ -27,7 +31,8 @@ class DictionaryRenderer(tables: List<AggTable>) {
     private val sections = tables.mapIndexed { index, table -> Section(index + 1, table) }
     private val showDirectory = sections.size > 1
 
-    fun renderHtml(): String = buildString {
+    fun renderHtml(out: Appendable): Unit = with(out) {
+        val buffer = StringBuilder(8192)
         appendLine(
             """
             <!doctype html>
@@ -78,6 +83,7 @@ class DictionaryRenderer(tables: List<AggTable>) {
             appendLine("</ol></nav>")
         }
         for (section in sections) {
+            indicator?.checkCanceled()
             appendLine("""<section id="${section.anchor}">""")
             append("<h2>")
             if (showDirectory) append("${section.number}. ")
@@ -87,17 +93,14 @@ class DictionaryRenderer(tables: List<AggTable>) {
             append("</colgroup><thead><tr>")
             for (field in fields) append("<th>${field.title}</th>")
             appendLine("</tr></thead><tbody>")
-            for (row in section.rows) {
-                append("<tr>")
-                for (field in fields) append("<td>${escape(field.value(row))}</td>")
-                appendLine("</tr>")
-            }
+            writeRows(section, buffer, markdown = false)
             appendLine("</tbody></table></section>")
         }
         appendLine("</body></html>")
     }
 
-    fun renderMarkdown(): String = buildString {
+    fun renderMarkdown(out: Appendable): Unit = with(out) {
+        val buffer = StringBuilder(8192)
         if (showDirectory) {
             appendLine("# 数据字典目录")
             appendLine()
@@ -107,6 +110,7 @@ class DictionaryRenderer(tables: List<AggTable>) {
             appendLine()
         }
         for (section in sections) {
+            indicator?.checkCanceled()
             if (showDirectory) appendLine("""<a id="${section.anchor}"></a>""")
             append("## ")
             if (showDirectory) append("${section.number}. ")
@@ -114,26 +118,54 @@ class DictionaryRenderer(tables: List<AggTable>) {
             appendLine()
             appendLine(fields.joinToString("|", "|", "|") { it.title })
             appendLine(fields.joinToString("|", "|", "|") { ":------:" })
-            for (row in section.rows) {
-                appendLine(fields.joinToString("|", "|", "|") { markdown(it.value(row)) })
-            }
+            writeRows(section, buffer, markdown = true)
             appendLine()
         }
     }
 
-    private fun markdown(value: String): String = escape(value)
-        .replace("\\", "\\\\")
-        .replace("|", "\\|")
-        .replace("[", "\\[")
-        .replace("]", "\\]")
-        .replace("\r\n", "<br>")
-        .replace("\r", "<br>")
-        .replace("\n", "<br>")
+    // Flush bounded chunks instead of allocating a document or calling the writer for every cell.
+    private fun Appendable.writeRows(section: Section, buffer: StringBuilder, markdown: Boolean) {
+        buffer.setLength(0)
+        for (row in section.rows) {
+            buffer.append(if (markdown) "|" else "<tr>")
+            for (field in fields) {
+                if (!markdown) buffer.append("<td>")
+                buffer.appendEscaped(field.value(row), markdown)
+                buffer.append(if (markdown) "|" else "</td>")
+            }
+            if (!markdown) buffer.append("</tr>")
+            buffer.appendLine()
+            if (buffer.length >= 8192) {
+                indicator?.checkCanceled()
+                append(buffer)
+                buffer.setLength(0)
+            }
+        }
+        append(buffer)
+        indicator?.checkCanceled()
+    }
 
-    private fun escape(value: String): String = value
-        .replace("&", "&amp;")
-        .replace("<", "&lt;")
-        .replace(">", "&gt;")
-        .replace("\"", "&quot;")
-        .replace("'", "&#39;")
+    private fun markdown(value: String) = buildString { appendEscaped(value, true) }
+
+    private fun escape(value: String) = buildString { appendEscaped(value, false) }
+
+    private fun StringBuilder.appendEscaped(value: String, markdown: Boolean) {
+        var start = 0
+        for (i in value.indices) {
+            val replacement = when (val ch = value[i]) {
+                '&' -> "&amp;"
+                '<' -> "&lt;"
+                '>' -> "&gt;"
+                '"' -> "&quot;"
+                '\'' -> "&#39;"
+                '\\', '|', '[', ']' -> if (markdown) "\\$ch" else continue
+                '\r' -> if (markdown) "<br>" else continue
+                '\n' -> if (!markdown) continue else if (i > 0 && value[i - 1] == '\r') "" else "<br>"
+                else -> continue
+            }
+            append(value, start, i).append(replacement)
+            start = i + 1
+        }
+        append(value, start, value.length)
+    }
 }

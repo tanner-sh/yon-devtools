@@ -21,6 +21,18 @@ public class DictionaryRendererTest {
     @Rule
     public TemporaryFolder temporaryFolder = new TemporaryFolder();
 
+    private String html(DictionaryRenderer renderer) {
+        var out = new StringBuilder();
+        renderer.renderHtml(out);
+        return out.toString();
+    }
+
+    private String markdown(DictionaryRenderer renderer) {
+        var out = new StringBuilder();
+        renderer.renderMarkdown(out);
+        return out.toString();
+    }
+
     private AggTable sampleTable() {
         AggTable table = new AggTable();
         table.setTableInfo(new TableInfo("用户表", "用户基础信息<script>"));
@@ -32,7 +44,7 @@ public class DictionaryRendererTest {
     @Test
     public void singleTableUsesPrintableGridWithoutDirectoryPage() throws Exception {
         List<AggTable> tables = List.of(sampleTable());
-        String html = new DictionaryRenderer(tables).renderHtml();
+        String html = html(new DictionaryRenderer(tables));
         assertFalse(html.contains("<nav>"));
         assertTrue(html.contains("size: A4 landscape"));
         assertTrue(html.contains("display: table-header-group"));
@@ -52,8 +64,8 @@ public class DictionaryRendererTest {
     public void multipleTablesHaveDistinctDirectoryTargets() {
         AggTable repeated = sampleTable();
         DictionaryRenderer renderer = new DictionaryRenderer(List.of(repeated, repeated));
-        String html = renderer.renderHtml();
-        String md = renderer.renderMarkdown();
+        String html = html(renderer);
+        String md = markdown(renderer);
         assertTrue(html.contains("<nav>"));
         for (int i = 1; i <= 2; i++) {
             assertTrue(md.contains("](#tbl-" + i + ")"));
@@ -72,8 +84,8 @@ public class DictionaryRendererTest {
         ColumnInfo first = new ColumnInfo(2, "id", "NUMBER", "N", null, null, null);
         table.setColumnInfoList(List.of(later, first));
         DictionaryRenderer renderer = new DictionaryRenderer(List.of(table));
-        String html = renderer.renderHtml();
-        String md = renderer.renderMarkdown();
+        String html = html(renderer);
+        String md = markdown(renderer);
         assertTrue(md.contains("|序号|列名|类型|可空|默认值|注释|枚举|"));
         assertTrue(md.contains("|2|id|NUMBER|N||||\n|9|state|NUMBER|Y||A\\|B|0=关<br>1=开|"));
         assertFalse(md.contains("<script>"));
@@ -82,6 +94,34 @@ public class DictionaryRendererTest {
         assertTrue(html.indexOf("<td>id</td>") < html.indexOf("<td>state</td>"));
         assertTrue(html.contains("<td>A|B</td><td>0=关\r\n1=开</td>"));
         assertEquals(later, table.getColumnInfoList().get(0));
+    }
+
+    @Test
+    public void bufferedRowsFlushWithoutDuplicationAndEscapeSpecialCharacters() {
+        var table = sampleTable();
+        table.setColumnInfoList(java.util.Collections.nCopies(500, new ColumnInfo(
+                1, "col", "char", "Y", "A&B", "<x>\\|[a]\r\nb", null)));
+        var renderer = new DictionaryRenderer(List.of(table, sampleTable()));
+        var html = html(renderer);
+        var md = markdown(renderer);
+        assertEquals(500, html.lines().filter(line -> line.contains("<td>col</td>")).count());
+        assertEquals(500, md.lines().filter(line -> line.startsWith("|1|col|")).count());
+        assertTrue(md.contains("A&amp;B|&lt;x&gt;\\\\\\|\\[a\\]<br>b||"));
+        assertTrue(md.contains("0=启用<br>1=停用"));
+    }
+
+    @Test
+    public void cancellationLeavesOldOutputAndRemovesTemporaryFiles() throws Exception {
+        Path dir = temporaryFolder.getRoot().toPath();
+        Path original = Files.writeString(dir.resolve("datadictionary.html"), "previous");
+        var indicator = new com.intellij.openapi.progress.EmptyProgressIndicator();
+        indicator.cancel();
+        assertThrows(com.intellij.openapi.progress.ProcessCanceledException.class,
+                () -> DataDictionaryExportTool.write(List.of(sampleTable()), dir, "html", indicator));
+        assertEquals("previous", Files.readString(original));
+        try (var files = Files.list(dir)) {
+            assertEquals(List.of(original), files.toList());
+        }
     }
 
     @Test

@@ -7,7 +7,6 @@ import com.intellij.openapi.util.Disposer
 import com.intellij.ui.jcef.JBCefApp
 import com.intellij.ui.jcef.JBCefBrowser
 import com.tanner.base.BusinessException
-import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.StandardCopyOption
@@ -21,7 +20,7 @@ import org.cef.misc.CefPdfPrintSettings
 object JcefPdfExporter {
     private val log = Logger.getInstance(JcefPdfExporter::class.java)
 
-    fun export(html: String, outputPdfPath: Path) {
+    fun export(outputPdfPath: Path, render: (Appendable) -> Unit) {
         if (!isJcefPdfAvailable()) {
             throw BusinessException("当前 IDE 无法使用 JCEF，请导出 HTML 后用浏览器打印为 PDF")
         }
@@ -29,7 +28,7 @@ object JcefPdfExporter {
         Files.createDirectories(target.parent)
         val tempPdf = Files.createTempFile(target.parent, ".datadictionary-", ".pdf")
         try {
-            printHtmlViaJcef(html, tempPdf)
+            printHtmlViaJcef(render, tempPdf)
             Files.move(tempPdf, target, StandardCopyOption.REPLACE_EXISTING)
         } finally {
             Files.deleteIfExists(tempPdf)
@@ -54,12 +53,12 @@ object JcefPdfExporter {
         }
     }
 
-    private fun printHtmlViaJcef(html: String, outputPdfPath: Path) {
+    private fun printHtmlViaJcef(render: (Appendable) -> Unit, outputPdfPath: Path) {
         val tempHtml = Files.createTempFile("yon-devtools-datadict-", ".html")
         val doneFuture = CompletableFuture<Boolean>()
         var browserRef: JBCefBrowser? = null
         try {
-            Files.writeString(tempHtml, html, StandardCharsets.UTF_8)
+            Files.newBufferedWriter(tempHtml).use(render)
             val fileUrl = tempHtml.toUri().toString()
 
             ApplicationManager.getApplication().invokeAndWait {

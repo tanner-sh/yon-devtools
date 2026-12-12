@@ -6,6 +6,7 @@ import com.tanner.datadictionary.entity.AggTable
 import com.tanner.datadictionary.entity.TableInfo
 import java.nio.file.Files
 import java.nio.file.Path
+import java.nio.file.StandardCopyOption
 import java.sql.Connection
 
 class DataDictionaryExportTool(
@@ -35,13 +36,24 @@ class DataDictionaryExportTool(
 
     companion object {
         @JvmStatic
-        fun write(tables: List<AggTable>, directory: Path, format: String) {
-            val renderer = DictionaryRenderer(tables)
+        @JvmOverloads
+        fun write(tables: List<AggTable>, directory: Path, format: String, indicator: ProgressIndicator? = null) {
+            val renderer = DictionaryRenderer(tables, indicator)
             when (format) {
-                "html" -> Files.writeString(directory.resolve("datadictionary.html"), renderer.renderHtml())
-                "markdown" -> Files.writeString(directory.resolve("datadictionary.md"), renderer.renderMarkdown())
-                "pdf" -> JcefPdfExporter.export(renderer.renderHtml(), directory.resolve("datadictionary.pdf"))
+                "html" -> writeText(directory.resolve("datadictionary.html"), renderer::renderHtml)
+                "markdown" -> writeText(directory.resolve("datadictionary.md"), renderer::renderMarkdown)
+                "pdf" -> JcefPdfExporter.export(directory.resolve("datadictionary.pdf"), renderer::renderHtml)
                 else -> throw IllegalArgumentException("不支持的导出格式: $format")
+            }
+        }
+
+        private fun writeText(target: Path, render: (Appendable) -> Unit) {
+            val temp = Files.createTempFile(target.toAbsolutePath().parent, ".datadictionary-", ".tmp")
+            try {
+                Files.newBufferedWriter(temp).use(render)
+                Files.move(temp, target, StandardCopyOption.REPLACE_EXISTING)
+            } finally {
+                Files.deleteIfExists(temp)
             }
         }
     }

@@ -16,6 +16,14 @@ open class BulkTableModel(
     private val editableColumns: Set<Int> = java.util.Set.copyOf(editableColumns)
     private val rows: MutableList<Array<Any?>> = ArrayList()
 
+    // Only compute columns used as checkboxes. A row replacement resets their counts.
+    private val checkedCounts = IntArray(columnNames.size) { -1 }
+
+    fun countChecked(column: Int): Int {
+        if (checkedCounts[column] < 0) checkedCounts[column] = rows.count { it[column] == true }
+        return checkedCounts[column]
+    }
+
     override fun getRowCount(): Int {
         return rows.size
     }
@@ -37,6 +45,10 @@ open class BulkTableModel(
     }
 
     override fun setValueAt(value: Any?, row: Int, column: Int) {
+        if (checkedCounts[column] >= 0) {
+            if (rows[row][column] == true) checkedCounts[column]--
+            if (value == true) checkedCounts[column]++
+        }
         rows[row][column] = value
         fireTableCellUpdated(row, column)
     }
@@ -46,6 +58,7 @@ open class BulkTableModel(
     }
 
     fun replaceRows(rows: List<Array<Any?>>) {
+        checkedCounts.fill(-1)
         this.rows.clear()
         for (row in rows) {
             this.rows.add(row.clone())
@@ -58,6 +71,7 @@ open class BulkTableModel(
             return
         }
         rows.clear()
+        checkedCounts.fill(0)
         fireTableDataChanged()
     }
 
@@ -68,6 +82,7 @@ open class BulkTableModel(
         for (row in rows) {
             row[column] = selected
         }
+        checkedCounts[column] = if (selected) rows.size else 0
         fireTableRowsUpdated(0, rowCount - 1)
     }
 }

@@ -317,7 +317,7 @@ class DataDictionaryExportDlg private constructor(
                 indicator.checkCanceled()
                 indicator.text = "正在组装导出数据"
                 indicator.isIndeterminate = true
-                DataDictionaryExportTool.write(tables, Path.of(targetDirPath), exportFormat)
+                DataDictionaryExportTool.write(tables, Path.of(targetDirPath), exportFormat, indicator)
             },
             onSuccess = {
                 UapNotifications.notifyFileExported(
