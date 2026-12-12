@@ -53,7 +53,17 @@ class UapRunConfigurationExtension : RunConfigurationExtension() {
         val runtimeCpPaths = params.classPath.pathList.mapNotNull { raw ->
             if (raw.isNullOrBlank()) null else runCatching { Path.of(raw) }.getOrNull()
         }
-        val consistencyError = validateConsistency(appConfig, runtimeClassPathEntries = runtimeCpPaths)
+        val vmTokens = params.vmParametersList.list
+        val effectiveVmParams = if (vmTokens.isNotEmpty()) {
+            ParametersListUtil.join(vmTokens)
+        } else {
+            appConfig.vmParameters
+        }
+        val consistencyError = validateConsistency(
+            appConfig,
+            runtimeClassPathEntries = runtimeCpPaths,
+            effectiveVmParameters = effectiveVmParams
+        )
         if (consistencyError != null) {
             throw ExecutionException(consistencyError)
         }
@@ -110,7 +120,8 @@ class UapRunConfigurationExtension : RunConfigurationExtension() {
 
     private fun validateConsistency(
         appConfig: ApplicationConfiguration,
-        runtimeClassPathEntries: List<Path>
+        runtimeClassPathEntries: List<Path>,
+        effectiveVmParameters: String? = appConfig.vmParameters
     ): String? {
         val project = appConfig.project
         val env = UapProjectEnvironment.getInstance(project) ?: return null
@@ -120,7 +131,7 @@ class UapRunConfigurationExtension : RunConfigurationExtension() {
             activeWebApp = env.activeWebApp,
             zeroMutationMode = env.zeroMutationMode,
             workingDirectory = appConfig.workingDirectory,
-            vmParameters = appConfig.vmParameters,
+            vmParameters = effectiveVmParameters,
             mainClassName = appConfig.mainClassName,
             libraryRootPaths = libraryRoots,
             lastSyncedHomePath = env.lastSyncedHomePath,
@@ -220,9 +231,18 @@ class UapRunConfigurationExtension : RunConfigurationExtension() {
                 }
             }
 
-            val serverLocation = extractVmProperty(vmParameters, "nc.server.location")
+            val serverLocationValues = extractVmPropertyValues(vmParameters, "nc.server.location")
+                .map { it.trim() }
+                .filter { it.isNotEmpty() }
+            if (serverLocationValues.size > 1) {
+                val distinctLocations = serverLocationValues.map { normalizeExistingOrAbsolute(Path.of(it)) }.distinct()
+                if (distinctLocations.size > 1) {
+                    return "运行配置包含冲突的重复参数 -Dnc.server.location（${serverLocationValues.joinToString(", ")}），请只保留一个有效值"
+                }
+            }
+            val serverLocation = serverLocationValues.lastOrNull()
             if (!serverLocation.isNullOrBlank()) {
-                val serverLocPath = normalizeExistingOrAbsolute(Path.of(serverLocation.trim()))
+                val serverLocPath = normalizeExistingOrAbsolute(Path.of(serverLocation))
                 if (serverLocPath != homeDir && serverLocPath != expectedRoot) {
                     return "运行配置参数 -Dnc.server.location 与当前项目 NC Home 不一致（参数值：$serverLocPath，当前项目：$expectedRoot），请重新保存配置"
                 }
@@ -289,8 +309,19 @@ class UapRunConfigurationExtension : RunConfigurationExtension() {
                 }
             }
 
-            // R1: Verify -Duap.hotwebs includes the selected active debug app
-            val rawHotwebs = extractVmProperty(vmParameters, "uap.hotwebs")
+            // R1: Verify -Duap.hotwebs has no conflicting duplicates and includes the selected active debug app
+            val hotwebsValues = extractVmPropertyValues(vmParameters, "uap.hotwebs")
+                .map { it.trim() }
+                .filter { it.isNotEmpty() }
+            if (hotwebsValues.size > 1) {
+                val distinctHotwebs = hotwebsValues
+                    .map { raw -> raw.split(',').map { it.trim() }.filter { it.isNotEmpty() }.toSet() }
+                    .distinct()
+                if (distinctHotwebs.size > 1) {
+                    return "运行配置包含冲突的重复参数 -Duap.hotwebs（${hotwebsValues.joinToString(", ")}），请只保留一个有效值"
+                }
+            }
+            val rawHotwebs = hotwebsValues.lastOrNull()
             if (!rawHotwebs.isNullOrBlank()) {
                 val hotwebsSet = rawHotwebs.split(',').map { it.trim() }.filter { it.isNotEmpty() }.toSet()
                 if (hotwebsSet.isNotEmpty() && activeAppName !in hotwebsSet) {
@@ -384,6 +415,9 @@ class UapRunConfigurationExtension : RunConfigurationExtension() {
             val appLibIdx = firstIndexOfRootOrChild(normalizedRuntimeCp, expectedAppLib)
             val extLibIdx = firstIndexOfRootOrChild(normalizedRuntimeCp, expectedExtLib)
 
+            if (appClassesIdx >= 0 && extClassesIdx >= 0 && appClassesIdx > extClassesIdx) {
+                return "实际启动类路径顺序异常：hotwebs/$activeAppName/WEB-INF/classes 排在 external/classes 之后，请重新执行「同步类路径」"
+            }
             if (appClassesIdx >= 0 && appLibIdx >= 0 && appClassesIdx > appLibIdx) {
                 return "实际启动类路径顺序异常：hotwebs/$activeAppName/WEB-INF/classes 排在 WEB-INF/lib 之后，请重新执行「同步类路径」"
             }
@@ -403,16 +437,25 @@ class UapRunConfigurationExtension : RunConfigurationExtension() {
         }
 
         @JvmStatic
-        fun extractVmProperty(vmParameters: String?, propertyName: String): String? {
-            if (vmParameters.isNullOrBlank()) return null
+        fun extractVmPropertyValues(vmParameters: String?, propertyName: String): List<String> {
+            if (vmParameters.isNullOrBlank()) return emptyList()
             val prefix = "-D$propertyName="
             val tokens = ParametersListUtil.parse(vmParameters)
+            val values = ArrayList<String>(2)
             for (token in tokens) {
                 if (token.startsWith(prefix)) {
-                    return token.substring(prefix.length)
+                    values.add(token.substring(prefix.length))
                 }
             }
-            return null
+            return values
+        }
+
+        /**
+         * Returns the effective JVM system property value (last occurrence wins, matching HotSpot JVM semantics).
+         */
+        @JvmStatic
+        fun extractVmProperty(vmParameters: String?, propertyName: String): String? {
+            return extractVmPropertyValues(vmParameters, propertyName).lastOrNull()
         }
 
         private fun normalizeExistingOrAbsolute(path: Path): Path {

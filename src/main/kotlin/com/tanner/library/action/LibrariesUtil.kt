@@ -11,6 +11,7 @@ import com.intellij.openapi.roots.libraries.LibraryTablesRegistrar
 import com.intellij.openapi.util.Computable
 import com.intellij.openapi.util.io.FileUtil
 import com.intellij.openapi.util.text.StringUtil
+import com.intellij.openapi.vfs.VfsUtilCore
 import com.intellij.openapi.vfs.VirtualFileManager
 import com.tanner.base.BusinessException
 import com.tanner.base.ClassPathConstantUtil
@@ -48,14 +49,32 @@ object LibrariesUtil {
         val backupPath: Path
     )
 
+    data class LibraryRootEntry(
+        val url: String,
+        val isJarDirectory: Boolean,
+        val isRecursive: Boolean = false
+    )
+
     data class LibraryRootsSnapshot(
-        val libraryRoots: Map<String, Pair<List<String>, List<String>>>,
+        val libraryRoots: Map<String, Pair<List<LibraryRootEntry>, List<LibraryRootEntry>>>,
         val existingNames: Set<String>
     )
 
+    private fun isJarDirectoryRecursive(lib: Library, dirUrl: String, rootType: OrderRootType): Boolean {
+        if (!lib.isJarDirectory(dirUrl, rootType)) return false
+        val dirVf = VirtualFileManager.getInstance().findFileByUrl(dirUrl) ?: return false
+        for (file in lib.getFiles(rootType)) {
+            val localFile = VfsUtilCore.getVirtualFileForJar(file) ?: file
+            if (localFile != dirVf && VfsUtilCore.isAncestor(dirVf, localFile, true) && localFile.parent != dirVf) {
+                return true
+            }
+        }
+        return false
+    }
+
     /**
-     * Captures the current project-level UAP library roots so a failed or cancelled Home switch
-     * can restore every NC library back to the previously active Home.
+     * Captures the current project-level UAP library roots (including jar-directory and recursion flags)
+     * so a failed or cancelled Home switch can restore every NC library back to the previously active Home.
      */
     @JvmStatic
     fun snapshotProjectLibraries(project: Project?): LibraryRootsSnapshot? {
@@ -64,14 +83,29 @@ object LibrariesUtil {
         return ApplicationManager.getApplication().runReadAction(Computable {
             if (project.isDisposed) return@Computable null
             val table = LibraryTablesRegistrar.getInstance().getLibraryTable(project)
-            val roots = LinkedHashMap<String, Pair<List<String>, List<String>>>(ncNames.size)
+            val roots = LinkedHashMap<String, Pair<List<LibraryRootEntry>, List<LibraryRootEntry>>>(ncNames.size)
             val existing = LinkedHashSet<String>()
             for (name in ncNames) {
                 val lib = table.getLibraryByName(name)
                 if (lib != null) {
                     existing.add(name)
-                    roots[name] = lib.getUrls(OrderRootType.CLASSES).toList() to
-                        lib.getUrls(OrderRootType.SOURCES).toList()
+                    val classEntries = lib.getUrls(OrderRootType.CLASSES).map { url ->
+                        val isJarDir = lib.isJarDirectory(url, OrderRootType.CLASSES)
+                        LibraryRootEntry(
+                            url = url,
+                            isJarDirectory = isJarDir,
+                            isRecursive = isJarDir && isJarDirectoryRecursive(lib, url, OrderRootType.CLASSES)
+                        )
+                    }
+                    val sourceEntries = lib.getUrls(OrderRootType.SOURCES).map { url ->
+                        val isJarDir = lib.isJarDirectory(url, OrderRootType.SOURCES)
+                        LibraryRootEntry(
+                            url = url,
+                            isJarDirectory = isJarDir,
+                            isRecursive = isJarDir && isJarDirectoryRecursive(lib, url, OrderRootType.SOURCES)
+                        )
+                    }
+                    roots[name] = classEntries to sourceEntries
                 }
             }
             LibraryRootsSnapshot(libraryRoots = roots, existingNames = existing)
@@ -79,7 +113,8 @@ object LibrariesUtil {
     }
 
     /**
-     * Restores project-level UAP library roots captured by [snapshotProjectLibraries].
+     * Restores project-level UAP library roots captured by [snapshotProjectLibraries],
+     * preserving jar-directory flags and recursion for both classes and sources.
      */
     @JvmStatic
     fun restoreProjectLibraries(project: Project?, snapshot: LibraryRootsSnapshot?) {
@@ -99,7 +134,8 @@ object LibrariesUtil {
                 }
             }
             for ((name, lib) in librariesToUpdate) {
-                val (classUrls, sourceUrls) = snapshot.libraryRoots[name] ?: (emptyList<String>() to emptyList())
+                val (classEntries, sourceEntries) = snapshot.libraryRoots[name]
+                    ?: (emptyList<LibraryRootEntry>() to emptyList())
                 val libModel = lib.modifiableModel
                 for (url in libModel.getUrls(OrderRootType.CLASSES)) {
                     libModel.removeRoot(url, OrderRootType.CLASSES)
@@ -107,11 +143,19 @@ object LibrariesUtil {
                 for (url in libModel.getUrls(OrderRootType.SOURCES)) {
                     libModel.removeRoot(url, OrderRootType.SOURCES)
                 }
-                for (url in classUrls) {
-                    libModel.addRoot(url, OrderRootType.CLASSES)
+                for (entry in classEntries) {
+                    if (entry.isJarDirectory) {
+                        libModel.addJarDirectory(entry.url, entry.isRecursive, OrderRootType.CLASSES)
+                    } else {
+                        libModel.addRoot(entry.url, OrderRootType.CLASSES)
+                    }
                 }
-                for (url in sourceUrls) {
-                    libModel.addRoot(url, OrderRootType.SOURCES)
+                for (entry in sourceEntries) {
+                    if (entry.isJarDirectory) {
+                        libModel.addJarDirectory(entry.url, entry.isRecursive, OrderRootType.SOURCES)
+                    } else {
+                        libModel.addRoot(entry.url, OrderRootType.SOURCES)
+                    }
                 }
                 WriteCommandAction.runWriteCommandAction(project, Runnable { libModel.commit() })
             }

@@ -122,10 +122,20 @@ class UapDevConfigPanel(
     val component: JPanel
     var isLibSynced: Boolean = false
 
+    private data class HomeInspectionSnapshot(
+        val homePath: String,
+        val activeApp: String,
+        val zeroMutation: Boolean,
+        val detectedVersion: String?,
+        val initorInfo: UapHomeProfileDetector.ResourceInitorInfo?,
+        val jarConflicts: UapHomeProfileDetector.JarConflictSummary?
+    )
+
     private val disposed = AtomicBoolean(false)
     private val moduleLoading = AtomicBoolean(false)
     private val moduleReloadRequested = AtomicBoolean(false)
     private val moduleLoadVersion = AtomicLong(0)
+    private val homeInspectionVersion = AtomicLong(0)
     @Volatile
     var isModulesInitialized: Boolean = false
         private set
@@ -139,6 +149,7 @@ class UapDevConfigPanel(
     private var savedSyncedSnapshot: Triple<String, String, String>? = null
     private var manualSyncedUnsavedChange: Boolean = false
     private var detectedProfile: UapHomeProfileDetector.UapHomeProfile? = null
+    private var lastInspection: HomeInspectionSnapshot? = null
     private var lastDataSourceMessage: String? = null
     private var lastDataSourceError: Boolean = false
 
@@ -239,14 +250,14 @@ class UapDevConfigPanel(
         activeWebAppCombo.addActionListener {
             if (!suppressModifyTracking) {
                 isLibSynced = false
-                updateHomeStatus(lastDataSourceMessage, lastDataSourceError)
+                refreshStatusInspectionAsync()
             }
         }
 
         zeroMutationCheckBox.addActionListener {
             if (!suppressModifyTracking) {
                 isLibSynced = false
-                updateHomeStatus(lastDataSourceMessage, lastDataSourceError)
+                refreshStatusInspectionAsync()
             }
         }
 
@@ -302,6 +313,10 @@ class UapDevConfigPanel(
     private fun updateHomeStatus(message: String?, error: Boolean) {
         lastDataSourceMessage = message
         lastDataSourceError = error
+        renderHomeStatus(message, error)
+    }
+
+    private fun renderHomeStatus(message: String?, error: Boolean) {
         val profile = detectedProfile
         if (error) {
             homeStatusLabel.foreground = JBColor.RED
@@ -313,12 +328,13 @@ class UapDevConfigPanel(
             return
         }
         val homePath = homeBrowseField.text.trim()
-        val detectedVersion = if (homePath.isNotEmpty() && File(homePath).isDirectory) {
-            UapUtil.getUapVersion(homePath)?.takeIf { it.isNotBlank() }
-        } else {
-            null
-        }
         val selectedApp = selectedActiveWebApp()
+        val zeroMutation = zeroMutationCheckBox.isSelected
+        val inspection = lastInspection?.takeIf {
+            it.homePath == homePath && it.activeApp == selectedApp && it.zeroMutation == zeroMutation
+        }
+        val detectedVersion = inspection?.detectedVersion
+            ?: lastInspection?.takeIf { it.homePath == homePath }?.detectedVersion
         val parts = ArrayList<String>(6)
         if (detectedVersion != null) {
             parts.add("识别版本：$detectedVersion")
@@ -326,19 +342,19 @@ class UapDevConfigPanel(
         var hasBlockingWarning = false
         if (profile != null && profile.containerKind != UapHomeProfileDetector.ContainerKind.UNKNOWN) {
             parts.add(profile.summaryText(selectedApp))
-            if (zeroMutationCheckBox.isSelected && profile.supportsZeroMutationHook) {
+            if (zeroMutation && profile.supportsZeroMutationHook) {
                 val activeInfo = profile.resolveActiveWebApp(selectedApp)
                 if (activeInfo != null) {
                     if (!activeInfo.hasWebXml) {
                         hasBlockingWarning = true
                     }
-                    val initorInfo = profile.detectResourceInitorTarget(activeInfo.name)
+                    val initorInfo = inspection?.initorInfo
                     if (initorInfo != null && initorInfo.targetAppName != activeInfo.name) {
                         hasBlockingWarning = true
                         parts.add("警告：ResourceInitor 硬编码扫描 ${initorInfo.targetAppName}（与 ${activeInfo.name} 不一致）")
                     }
-                    val conflicts = profile.detectJarConflicts(activeInfo.name)
-                    if (conflicts.hasConflicts()) {
+                    val conflicts = inspection?.jarConflicts
+                    if (conflicts != null && conflicts.hasConflicts()) {
                         parts.add("同名异内容 JAR: ${conflicts.differingJarCount} 个（优先 ${activeInfo.name}/WEB-INF/lib）")
                     }
                 }
@@ -351,23 +367,29 @@ class UapDevConfigPanel(
         homeStatusLabel.text = parts.joinToString("  |  ")
     }
 
-    private fun refreshHomeProfile(preserveSelection: Boolean) {
-        val homePath = homeBrowseField.text.trim()
-        val profile = if (homePath.isNotEmpty() && File(homePath).isDirectory) {
-            UapHomeProfileDetector.detect(homePath)
+    private fun resolveComboTargetApp(
+        profile: UapHomeProfileDetector.UapHomeProfile,
+        previousChoice: String
+    ): String {
+        val candidates = if (profile.primaryWebApps.isNotEmpty()) {
+            profile.primaryWebApps
         } else {
-            null
+            profile.webApps
         }
-        detectedProfile = profile
+        if (candidates.isEmpty()) return ""
+        return candidates.firstOrNull { it.name == previousChoice }?.name
+            ?: profile.defaultActiveWebApp.takeIf { d -> candidates.any { it.name == d } }
+            ?: candidates.first().name
+    }
+
+    private fun applyDetectedProfileToCombo(
+        profile: UapHomeProfileDetector.UapHomeProfile?,
+        previousChoice: String
+    ): String {
         val prevSuppress = suppressModifyTracking
         suppressModifyTracking = true
+        var selectedTarget = ""
         try {
-            val savedApp = UapProjectEnvironment.getInstance(project)?.activeWebApp.orEmpty().trim()
-            val previousChoice = if (preserveSelection) {
-                selectedActiveWebApp().ifBlank { savedApp }
-            } else {
-                savedApp
-            }
             activeWebAppCombo.removeAllItems()
             if (profile == null) {
                 activeWebAppCombo.isEnabled = false
@@ -389,16 +411,129 @@ class UapDevConfigPanel(
                     for (app in candidates) {
                         activeWebAppCombo.addItem(app.name)
                     }
-                    val target = candidates.firstOrNull { it.name == previousChoice }?.name
-                        ?: profile.defaultActiveWebApp.takeIf { d -> candidates.any { it.name == d } }
-                        ?: candidates.first().name
-                    activeWebAppCombo.selectedItem = target
+                    selectedTarget = resolveComboTargetApp(profile, previousChoice)
+                    activeWebAppCombo.selectedItem = selectedTarget
                 }
             }
         } finally {
             suppressModifyTracking = prevSuppress
         }
-        updateHomeStatus(lastDataSourceMessage, lastDataSourceError)
+        return selectedTarget
+    }
+
+    private fun refreshHomeProfile(preserveSelection: Boolean) {
+        val gen = homeInspectionVersion.incrementAndGet()
+        val homePath = homeBrowseField.text.trim()
+        val zeroMutation = zeroMutationCheckBox.isSelected
+        val savedApp = UapProjectEnvironment.getInstance(project)?.activeWebApp.orEmpty().trim()
+        val previousChoice = if (preserveSelection) {
+            selectedActiveWebApp().ifBlank { savedApp }
+        } else {
+            savedApp
+        }
+        if (homePath.isEmpty()) {
+            detectedProfile = null
+            lastInspection = null
+            applyDetectedProfileToCombo(null, previousChoice)
+            renderHomeStatus(lastDataSourceMessage, lastDataSourceError)
+            return
+        }
+        if (!lastDataSourceError) {
+            homeStatusLabel.foreground = UIUtil.getContextHelpForeground()
+            homeStatusLabel.text = "正在检测 NC Home 环境..."
+        }
+        ApplicationManager.getApplication().executeOnPooledThread {
+            if (disposed.get() || homeInspectionVersion.get() != gen) return@executeOnPooledThread
+            val isDir = File(homePath).isDirectory
+            val profile = if (isDir) UapHomeProfileDetector.detect(homePath) else null
+            if (disposed.get() || homeInspectionVersion.get() != gen) return@executeOnPooledThread
+            val version = if (isDir) UapUtil.getUapVersion(homePath)?.takeIf { it.isNotBlank() } else null
+            val targetApp = if (profile != null && !profile.isSpringBootLayout()) {
+                resolveComboTargetApp(profile, previousChoice)
+            } else {
+                ""
+            }
+            var initorInfo: UapHomeProfileDetector.ResourceInitorInfo? = null
+            var jarConflicts: UapHomeProfileDetector.JarConflictSummary? = null
+            if (profile != null && zeroMutation && profile.supportsZeroMutationHook) {
+                val activeInfo = profile.resolveActiveWebApp(targetApp)
+                if (activeInfo != null) {
+                    if (disposed.get() || homeInspectionVersion.get() != gen) return@executeOnPooledThread
+                    initorInfo = profile.detectResourceInitorTarget(activeInfo.name)
+                    if (disposed.get() || homeInspectionVersion.get() != gen) return@executeOnPooledThread
+                    jarConflicts = profile.detectJarConflicts(activeInfo.name)
+                }
+            }
+            if (disposed.get() || homeInspectionVersion.get() != gen) return@executeOnPooledThread
+            val snapshot = HomeInspectionSnapshot(
+                homePath = homePath,
+                activeApp = targetApp,
+                zeroMutation = zeroMutation,
+                detectedVersion = version,
+                initorInfo = initorInfo,
+                jarConflicts = jarConflicts
+            )
+            ApplicationManager.getApplication().invokeLater({
+                if (disposed.get() || homeInspectionVersion.get() != gen) return@invokeLater
+                if (homeBrowseField.text.trim() != homePath) return@invokeLater
+                detectedProfile = profile
+                val appliedApp = applyDetectedProfileToCombo(profile, previousChoice)
+                lastInspection = snapshot.copy(activeApp = appliedApp)
+                renderHomeStatus(lastDataSourceMessage, lastDataSourceError)
+            }, ModalityState.any())
+        }
+    }
+
+    private fun refreshStatusInspectionAsync() {
+        val gen = homeInspectionVersion.incrementAndGet()
+        val homePath = homeBrowseField.text.trim()
+        val profile = detectedProfile
+        val selectedApp = selectedActiveWebApp()
+        val zeroMutation = zeroMutationCheckBox.isSelected
+        val cachedVersion = lastInspection?.takeIf { it.homePath == homePath }?.detectedVersion
+        renderHomeStatus(lastDataSourceMessage, lastDataSourceError)
+        if (profile == null || homePath.isEmpty()) {
+            return
+        }
+        ApplicationManager.getApplication().executeOnPooledThread {
+            if (disposed.get() || homeInspectionVersion.get() != gen) return@executeOnPooledThread
+            val version = cachedVersion ?: if (File(homePath).isDirectory) {
+                UapUtil.getUapVersion(homePath)?.takeIf { it.isNotBlank() }
+            } else {
+                null
+            }
+            var initorInfo: UapHomeProfileDetector.ResourceInitorInfo? = null
+            var jarConflicts: UapHomeProfileDetector.JarConflictSummary? = null
+            if (zeroMutation && profile.supportsZeroMutationHook) {
+                val activeInfo = profile.resolveActiveWebApp(selectedApp)
+                if (activeInfo != null) {
+                    if (disposed.get() || homeInspectionVersion.get() != gen) return@executeOnPooledThread
+                    initorInfo = profile.detectResourceInitorTarget(activeInfo.name)
+                    if (disposed.get() || homeInspectionVersion.get() != gen) return@executeOnPooledThread
+                    jarConflicts = profile.detectJarConflicts(activeInfo.name)
+                }
+            }
+            if (disposed.get() || homeInspectionVersion.get() != gen) return@executeOnPooledThread
+            val snapshot = HomeInspectionSnapshot(
+                homePath = homePath,
+                activeApp = selectedApp,
+                zeroMutation = zeroMutation,
+                detectedVersion = version,
+                initorInfo = initorInfo,
+                jarConflicts = jarConflicts
+            )
+            ApplicationManager.getApplication().invokeLater({
+                if (disposed.get() || homeInspectionVersion.get() != gen) return@invokeLater
+                if (homeBrowseField.text.trim() != homePath ||
+                    selectedActiveWebApp() != selectedApp ||
+                    zeroMutationCheckBox.isSelected != zeroMutation
+                ) {
+                    return@invokeLater
+                }
+                lastInspection = snapshot
+                renderHomeStatus(lastDataSourceMessage, lastDataSourceError)
+            }, ModalityState.any())
+        }
     }
 
     fun selectedActiveWebApp(): String {
@@ -634,14 +769,29 @@ class UapDevConfigPanel(
         val prevSyncedMode = environment?.lastSyncedZeroMutationMode
         val selectedApp = selectedActiveWebApp()
         val selectedZeroMutation = zeroMutationCheckBox.isSelected
+        val detectedVersion = UapUtil.getUapVersion(homePath).orEmpty()
+        val rollbackSyncedSnapshot = if (classpathChanged) {
+            savedSyncedSnapshot ?: Triple(
+                prevSyncedHome.orEmpty(),
+                prevSyncedApp.orEmpty(),
+                prevSyncedMode.orEmpty()
+            )
+        } else {
+            Triple(prevSyncedHome.orEmpty(), prevSyncedApp.orEmpty(), prevSyncedMode.orEmpty())
+        }
         val rollbackLibSnapshot = if (classpathChanged) {
             savedLibrarySnapshot ?: LibrariesUtil.snapshotProjectLibraries(project)
         } else {
             null
         }
+        val rollbackRunConfigs = if (classpathChanged) {
+            CreatApplicationConfigurationUtil.snapshotManagedRunConfigurations(project)
+        } else {
+            emptyList()
+        }
         if (environment != null) {
             environment.uapHomePath = homePath
-            environment.uapVersion = UapUtil.getUapVersion(homePath).orEmpty()
+            environment.uapVersion = detectedVersion
             environment.activeWebApp = selectedApp
             environment.zeroMutationMode = selectedZeroMutation
         }
@@ -659,9 +809,12 @@ class UapDevConfigPanel(
                 environment.uapVersion = prevVersion.orEmpty()
                 environment.activeWebApp = prevActiveWebApp.orEmpty()
                 environment.zeroMutationMode = prevZeroMutationMode
-                environment.lastSyncedHomePath = prevSyncedHome.orEmpty()
-                environment.lastSyncedWebApp = prevSyncedApp.orEmpty()
-                environment.lastSyncedZeroMutationMode = prevSyncedMode.orEmpty()
+                environment.lastSyncedHomePath = rollbackSyncedSnapshot.first
+                environment.lastSyncedWebApp = rollbackSyncedSnapshot.second
+                environment.lastSyncedZeroMutationMode = rollbackSyncedSnapshot.third
+            }
+            if (rollbackRunConfigs.isNotEmpty()) {
+                CreatApplicationConfigurationUtil.restoreManagedRunConfigurations(rollbackRunConfigs)
             }
             if (classpathChanged && rollbackLibSnapshot != null) {
                 LibrariesUtil.restoreProjectLibraries(project, rollbackLibSnapshot)
@@ -769,16 +922,34 @@ class UapDevConfigPanel(
         val prevVersion = environment?.uapVersion
         val prevActiveWebApp = environment?.activeWebApp
         val prevZeroMutationMode = environment?.zeroMutationMode ?: true
+        val prevSyncedHome = environment?.lastSyncedHomePath
+        val prevSyncedApp = environment?.lastSyncedWebApp
+        val prevSyncedMode = environment?.lastSyncedZeroMutationMode
         val selectedApp = selectedActiveWebApp()
         val selectedZeroMutation = zeroMutationCheckBox.isSelected
+        val detectedVersion = UapUtil.getUapVersion(homePath).orEmpty()
+        val rollbackSyncedSnapshot = if (classpathChanged) {
+            savedSyncedSnapshot ?: Triple(
+                prevSyncedHome.orEmpty(),
+                prevSyncedApp.orEmpty(),
+                prevSyncedMode.orEmpty()
+            )
+        } else {
+            Triple(prevSyncedHome.orEmpty(), prevSyncedApp.orEmpty(), prevSyncedMode.orEmpty())
+        }
         val rollbackLibSnapshot = if (classpathChanged) {
             savedLibrarySnapshot ?: LibrariesUtil.snapshotProjectLibraries(project)
         } else {
             null
         }
+        val rollbackRunConfigs = if (classpathChanged) {
+            CreatApplicationConfigurationUtil.snapshotManagedRunConfigurations(project)
+        } else {
+            emptyList()
+        }
         if (environment != null) {
             environment.uapHomePath = homePath
-            environment.uapVersion = UapUtil.getUapVersion(homePath).orEmpty()
+            environment.uapVersion = detectedVersion
             environment.activeWebApp = selectedApp
             environment.zeroMutationMode = selectedZeroMutation
         }
@@ -797,6 +968,12 @@ class UapDevConfigPanel(
                 environment.uapVersion = prevVersion.orEmpty()
                 environment.activeWebApp = prevActiveWebApp.orEmpty()
                 environment.zeroMutationMode = prevZeroMutationMode
+                environment.lastSyncedHomePath = rollbackSyncedSnapshot.first
+                environment.lastSyncedWebApp = rollbackSyncedSnapshot.second
+                environment.lastSyncedZeroMutationMode = rollbackSyncedSnapshot.third
+            }
+            if (rollbackRunConfigs.isNotEmpty()) {
+                CreatApplicationConfigurationUtil.restoreManagedRunConfigurations(rollbackRunConfigs)
             }
             if (classpathChanged && rollbackLibSnapshot != null) {
                 LibrariesUtil.restoreProjectLibraries(project, rollbackLibSnapshot)
@@ -850,6 +1027,7 @@ class UapDevConfigPanel(
         if (disposed.compareAndSet(false, true)) {
             restoreUnsavedManualLibrarySyncIfNeeded()
             homeReloadTimer.stop()
+            homeInspectionVersion.incrementAndGet()
             moduleLoadVersion.incrementAndGet()
             dataSourceComponent.dispose()
         }

@@ -63,4 +63,66 @@ public class ExtendCopyUtilDynamicAppTest {
                 v82.resolve("fbip/WEB-INF/extend/yyconfig/modules/demo/action/demo.xml")
         ));
     }
+
+    @Test
+    public void rejectsMissingExplicitWebAppInsteadOfOverwritingAnotherApp() throws Exception {
+        Path home = tempFolder.newFolder("strict-app-home").toPath();
+        Path src = tempFolder.newFolder("strict-app-src").toPath();
+        Path nccloudWebXml = home.resolve("hotwebs/nccloud/WEB-INF/web.xml");
+        Files.createDirectories(nccloudWebXml.getParent());
+        Files.writeString(nccloudWebXml, "<web-app/>", StandardCharsets.UTF_8);
+
+        Path existingNccloudAction = home.resolve("hotwebs/nccloud/WEB-INF/extend/yyconfig/modules/m/action/action.xml");
+        Files.createDirectories(existingNccloudAction.getParent());
+        Files.writeString(existingNccloudAction, "<actions name='existing-nccloud'/>", StandardCharsets.UTF_8);
+
+        Path srcFile = src.resolve("yyconfig/modules/m/action/action.xml");
+        Files.createDirectories(srcFile.getParent());
+        Files.writeString(srcFile, "<actions name='for-nccloud1'/>", StandardCharsets.UTF_8);
+
+        try {
+            ExtendCopyUtil.copyToNCHome(home.toString(), srcFile, "nccloud1", null);
+            org.junit.Assert.fail("Expected BusinessException when explicit target app nccloud1 is missing");
+        } catch (com.tanner.base.BusinessException expected) {
+            assertTrue(expected.getMessage().contains("nccloud1"));
+            assertTrue(expected.getMessage().contains("nccloud"));
+        }
+
+        // nccloud's existing file must remain untouched, and nccloud1 must not be created
+        assertEquals("<actions name='existing-nccloud'/>", Files.readString(existingNccloudAction, StandardCharsets.UTF_8));
+        org.junit.Assert.assertFalse(Files.exists(home.resolve("hotwebs/nccloud1")));
+    }
+
+    @Test
+    public void rejectsDifferingSameTargetCollisionsAndDeduplicatesIdenticalContent() throws Exception {
+        Path home = tempFolder.newFolder("batch-conflict-home").toPath();
+        Path srcConflict = tempFolder.newFolder("batch-conflict-src").toPath();
+        String rel = "yyconfig/modules/m/action/test.xml";
+        Path a = srcConflict.resolve("a/src/client/" + rel);
+        Path b = srcConflict.resolve("b/src/client/" + rel);
+        Files.createDirectories(a.getParent());
+        Files.createDirectories(b.getParent());
+        Files.writeString(a, "<actions name='a'/>", StandardCharsets.UTF_8);
+        Files.writeString(b, "<actions name='b'/>", StandardCharsets.UTF_8);
+
+        try {
+            ExtendCopyUtil.copyToNCHome(home.toString(), srcConflict, null, null);
+            org.junit.Assert.fail("Expected BusinessException on differing-content target collision");
+        } catch (com.tanner.base.BusinessException expected) {
+            assertTrue(expected.getMessage().contains("冲突"));
+            assertTrue(expected.getMessage().contains("a/src/client"));
+            assertTrue(expected.getMessage().contains("b/src/client"));
+        }
+        try (var walk = Files.walk(home)) {
+            assertEquals("No files should be written before conflict check passes", 0L, walk.filter(Files::isRegularFile).count());
+        }
+
+        // Identical content in two components -> deduplicated and counted once
+        Files.writeString(b, "<actions name='a'/>", StandardCharsets.UTF_8);
+        int count = ExtendCopyUtil.copyToNCHome(home.toString(), srcConflict, null, null);
+        assertEquals(1, count);
+        try (var walk = Files.walk(home)) {
+            assertEquals(1L, walk.filter(Files::isRegularFile).count());
+        }
+    }
 }

@@ -18,14 +18,24 @@ import com.intellij.ui.dsl.builder.panel
 import com.tanner.base.BusinessException
 import com.tanner.base.ConfigureFileUtil
 import com.tanner.base.ProjectManager
+import com.tanner.base.XmlUtil
 import com.tanner.ui.UapNotifications
+import org.w3c.dom.Element
+import org.w3c.dom.Node
+import java.io.ByteArrayInputStream
 import java.io.File
+import java.io.StringWriter
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.StandardCopyOption
 import java.text.MessageFormat
 import java.util.UUID
+import javax.xml.XMLConstants
+import javax.xml.transform.OutputKeys
+import javax.xml.transform.TransformerFactory
+import javax.xml.transform.dom.DOMSource
+import javax.xml.transform.stream.StreamResult
 import javax.swing.Action
 import javax.swing.JComponent
 import javax.swing.event.DocumentEvent
@@ -202,23 +212,16 @@ class NewComponentDialog(private val event: AnActionEvent) : DialogWrapper(event
             } else {
                 null
             }
-            val oldManifestText: String? = if (manifestExisted) {
-                util.readTemplate(manifest)
-            } else {
-                null
-            }
 
             val componentTemplate = util.readTemplate("component.xml")
             val componentContent = MessageFormat.format(componentTemplate, name, display)
-            val newManifest = if (oldManifestText != null) {
-                val businessTemplate = util.readTemplate("BusinessComponet.xml")
-                val appended = MessageFormat.format(businessTemplate, name, display)
-                    .replace("<Manifest>", "")
-                oldManifestText.replace("</Manifest>", appended)
+            val newManifest = if (originalManifestBytes != null) {
+                appendComponentToManifestXml(originalManifestBytes, name, display)
             } else {
                 val manifestTemplate = util.readTemplate("manifest.xml")
                 MessageFormat.format(manifestTemplate, name, display)
             }
+            verifyManifestRegistersComponentExactlyOnce(newManifest.toByteArray(StandardCharsets.UTF_8), name)
 
             var componentDirCreated = false
             var manifestWritten = false
@@ -263,6 +266,88 @@ class NewComponentDialog(private val event: AnActionEvent) : DialogWrapper(event
                     throw e
                 }
                 throw BusinessException(e.message ?: e.javaClass.simpleName, e)
+            }
+        }
+
+        private fun appendComponentToManifestXml(
+            originalBytes: ByteArray,
+            name: String,
+            display: String
+        ): String {
+            val doc = try {
+                XmlUtil.parseWithRestrictedDoctype(ByteArrayInputStream(originalBytes))
+            } catch (e: Exception) {
+                throw BusinessException("解析现有 manifest.xml 失败: ${e.message}", e)
+            }
+            val root = doc.documentElement
+                ?: throw BusinessException("现有 manifest.xml 缺少根节点")
+            val rootName = root.localName ?: root.tagName
+            if (rootName != "Manifest") {
+                throw BusinessException("现有 manifest.xml 根节点不是 <Manifest>: <$rootName>")
+            }
+            if (countRegisteredComponents(root, name) > 0) {
+                throw BusinessException("manifest.xml 中已存在同名组件: $name")
+            }
+
+            val ns = root.namespaceURI
+            fun createEl(tag: String): Element =
+                if (ns.isNullOrBlank()) doc.createElement(tag) else doc.createElementNS(ns, tag)
+
+            val compElem = createEl("BusinessComponet")
+            compElem.setAttribute("dispname", display)
+            compElem.setAttribute("name", name)
+            for (sub in listOf("client", "private", "public", "resource", "test")) {
+                compElem.appendChild(doc.createTextNode("\n        "))
+                compElem.appendChild(createEl(sub))
+            }
+            compElem.appendChild(doc.createTextNode("\n    "))
+
+            root.appendChild(doc.createTextNode("\n    "))
+            root.appendChild(compElem)
+            root.appendChild(doc.createTextNode("\n"))
+
+            val originalHead = String(originalBytes, 0, minOf(originalBytes.size, 64), StandardCharsets.UTF_8).trimStart()
+            val includeDecl = originalHead.startsWith("<?xml")
+            val tf = TransformerFactory.newInstance()
+            runCatching { tf.setFeature(XMLConstants.FEATURE_SECURE_PROCESSING, true) }
+            val transformer = tf.newTransformer()
+            transformer.setOutputProperty(OutputKeys.OMIT_XML_DECLARATION, if (includeDecl) "no" else "yes")
+            transformer.setOutputProperty(OutputKeys.ENCODING, "UTF-8")
+            val writer = StringWriter()
+            transformer.transform(DOMSource(doc), StreamResult(writer))
+            return writer.toString()
+        }
+
+        private fun countRegisteredComponents(root: Element, targetName: String): Int {
+            var count = 0
+            var child: Node? = root.firstChild
+            while (child != null) {
+                if (child.nodeType == Node.ELEMENT_NODE) {
+                    val el = child as Element
+                    val tag = el.localName ?: el.tagName
+                    if ((tag == "BusinessComponet" || tag == "BusinessComponent") &&
+                        el.getAttribute("name") == targetName
+                    ) {
+                        count++
+                    }
+                }
+                child = child.nextSibling
+            }
+            return count
+        }
+
+        @Throws(BusinessException::class)
+        private fun verifyManifestRegistersComponentExactlyOnce(manifestBytes: ByteArray, targetName: String) {
+            val doc = try {
+                XmlUtil.parseWithRestrictedDoctype(ByteArrayInputStream(manifestBytes))
+            } catch (e: Exception) {
+                throw BusinessException("校验更新后的 manifest.xml 失败: ${e.message}", e)
+            }
+            val root = doc.documentElement
+                ?: throw BusinessException("校验更新后的 manifest.xml 失败：缺少根节点")
+            val occurrences = countRegisteredComponents(root, targetName)
+            if (occurrences != 1) {
+                throw BusinessException("校验更新后的 manifest.xml 失败：目标组件 $targetName 登记次数为 $occurrences（预期 1 次）")
             }
         }
 

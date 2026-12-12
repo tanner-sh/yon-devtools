@@ -379,7 +379,10 @@ class PatcherDialog(private val event: AnActionEvent) : DialogWrapper(event.proj
         savePathField.text = FileUtil.toSystemDependentName(defaultDir.toString())
         developerField.text = userName
         uapVersionField.text = version
-        if (version == "fbip81") {
+        val configuredActiveWebApp = environment?.activeWebApp?.trim().orEmpty()
+        if (configuredActiveWebApp.isNotEmpty()) {
+            serverNameField.text = configuredActiveWebApp
+        } else if (version == "fbip81") {
             serverNameField.text = "fbip"
         }
     }

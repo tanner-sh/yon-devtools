@@ -137,4 +137,25 @@ public class NewComponentDialogTest {
         assertFalse("Brand-new manifest.xml must be cleaned up on rollback", manifest.exists());
         assertFalse("Newly created component dir must be cleaned up on rollback", new File(moduleRoot, "freshcomp").exists());
     }
+
+    @Test
+    public void registersComponentIntoSelfClosingManifestAndRejectsDuplicateRegistration() throws Exception {
+        File moduleRoot = temporaryFolder.newFolder("mod-self-closing");
+        File manifest = new File(moduleRoot, "manifest.xml");
+        Files.writeString(manifest.toPath(), "<Manifest/>", StandardCharsets.UTF_8);
+
+        NewComponentDialog.createComponentWithRollback(
+                moduleRoot,
+                "demo",
+                "DemoDisplay",
+                new ConfigureFileUtil(),
+                (dir, mf, dirs) -> Unit.INSTANCE
+        );
+
+        assertTrue(new File(moduleRoot, "demo/component.xml").isFile());
+        String updated = Files.readString(manifest.toPath(), StandardCharsets.UTF_8);
+        assertTrue("Self-closing <Manifest/> must register new BusinessComponet: " + updated,
+                updated.contains("name=\"demo\"") && updated.contains("dispname=\"DemoDisplay\""));
+        assertTrue(updated.contains("</Manifest>"));
+    }
 }

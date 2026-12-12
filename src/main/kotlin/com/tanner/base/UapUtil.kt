@@ -19,6 +19,9 @@ object UapUtil {
      */
     @JvmStatic
     fun getUapVersion(ncHomePath: String?): String? {
+        if (ncHomePath.isNullOrBlank()) {
+            return "unknown"
+        }
         val ncscriptPath = ncHomePath + File.separator + "ncscript"
         var versionFile = File(ncscriptPath, "uapServer" + File.separator + "setup.ini")
         if (!versionFile.exists()) {
@@ -40,6 +43,9 @@ object UapUtil {
         var version = rawVersion.replace(Regex("\\s+"), "").lowercase(Locale.getDefault())
         version = version.replace(Regex("\\."), "")
         if (Pattern.matches("[0-9].*", version)) {
+            if (version.length < 2) {
+                return "unknown"
+            }
             return "nc" + version.substring(0, 2)
         } else if (version.startsWith("nccloud")) {
             if (version.length >= 13) {

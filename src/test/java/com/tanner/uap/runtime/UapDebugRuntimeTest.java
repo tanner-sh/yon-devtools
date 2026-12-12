@@ -232,6 +232,25 @@ public class UapDebugRuntimeTest {
         }
     }
 
+    @Test
+    public void contextXmlInjectionPreservesClosingTagWhitespaceAttributesCommentsAndEncoding() throws Exception {
+        String xml = "<!-- keep comment --><Context reloadable=\"true\"><WatchedResource>WEB-INF/web.xml</WatchedResource></Context >";
+        String merged = DelegatingContextConfigSource.injectListenerIntoContextXml(xml);
+        assertTrue("Must preserve WatchedResource: " + merged, merged.contains("WatchedResource"));
+        assertTrue("Must preserve reloadable attribute: " + merged, merged.contains("reloadable=\"true\""));
+        assertTrue("Must preserve XML comment: " + merged, merged.contains("keep comment"));
+        assertTrue("Must inject listener: " + merged, merged.contains(UapDebugContextLifecycleListener.class.getName()));
+
+        // Preserve non-UTF-8 encoding (e.g. GBK) via byte-level API
+        String gbkXml = "<?xml version=\"1.0\" encoding=\"GBK\"?>\n<!-- 中文注释 --><Context reloadable=\"true\"><WatchedResource>WEB-INF/web.xml</WatchedResource></Context >";
+        byte[] gbkBytes = gbkXml.getBytes(java.nio.charset.Charset.forName("GBK"));
+        byte[] mergedGbkBytes = DelegatingContextConfigSource.injectListenerIntoContextXmlBytes(gbkBytes);
+        String decodedGbk = new String(mergedGbkBytes, java.nio.charset.Charset.forName("GBK"));
+        assertTrue("Must preserve GBK comment: " + decodedGbk, decodedGbk.contains("中文注释"));
+        assertTrue("Must preserve WatchedResource: " + decodedGbk, decodedGbk.contains("WatchedResource"));
+        assertTrue("Must inject listener: " + decodedGbk, decodedGbk.contains(UapDebugContextLifecycleListener.class.getName()));
+    }
+
     private static final class FakeContext implements Context {
         private final String path;
         private final String docBase;

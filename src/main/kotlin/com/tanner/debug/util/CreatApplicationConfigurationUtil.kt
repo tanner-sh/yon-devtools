@@ -76,12 +76,64 @@ object CreatApplicationConfigurationUtil {
         runManager.selectedConfiguration = newSettings
     }
 
+    data class ManagedRunConfigSnapshot(
+        val configuration: ApplicationConfiguration,
+        val mainClassName: String?,
+        val vmParameters: String?,
+        val module: Module?,
+        val workingDirectory: String?,
+        val shortenCommandLine: ShortenCommandLine?
+    )
+
+    private data class ConfigurationPlan(
+        val mainClassName: String,
+        val vmParameters: String,
+        val module: Module,
+        val workingDirectory: String,
+        val shortenCommandLine: ShortenCommandLine
+    )
+
+    @JvmStatic
+    fun snapshotManagedRunConfigurations(project: Project?): List<ManagedRunConfigSnapshot> {
+        if (project == null || project.isDisposed) return emptyList()
+        val runManager = RunManager.getInstance(project)
+        val snapshots = ArrayList<ManagedRunConfigSnapshot>()
+        for (settings in runManager.allSettings) {
+            val conf = settings.configuration
+            if (conf is ApplicationConfiguration && isManagedUapMainClass(conf.mainClassName)) {
+                snapshots.add(
+                    ManagedRunConfigSnapshot(
+                        configuration = conf,
+                        mainClassName = conf.mainClassName,
+                        vmParameters = conf.vmParameters,
+                        module = conf.configurationModule.module,
+                        workingDirectory = conf.workingDirectory,
+                        shortenCommandLine = conf.shortenCommandLine
+                    )
+                )
+            }
+        }
+        return snapshots
+    }
+
+    @JvmStatic
+    fun restoreManagedRunConfigurations(snapshots: List<ManagedRunConfigSnapshot>) {
+        for (snap in snapshots) {
+            val conf = snap.configuration
+            conf.mainClassName = snap.mainClassName
+            conf.vmParameters = snap.vmParameters
+            conf.setModule(snap.module)
+            conf.workingDirectory = snap.workingDirectory
+            conf.shortenCommandLine = snap.shortenCommandLine
+        }
+    }
+
     @Throws(BusinessException::class)
-    private fun setConfiguration(
-        project: Project, selectModule: Module,
-        conf: ApplicationConfiguration,
+    private fun buildConfigurationPlan(
+        project: Project,
+        selectModule: Module,
         serverFlag: Boolean
-    ) {
+    ): ConfigurationPlan {
         //检查并设置nc home
         val environment: UapProjectEnvironment = UapProjectEnvironment.getInstance(project)
             ?: throw BusinessException("请先设置NC Home")
@@ -92,14 +144,21 @@ object CreatApplicationConfigurationUtil {
         val profile = UapHomeProfileDetector.detect(homePath)
         val languageLevel = LanguageLevelUtil.getEffectiveLanguageLevel(selectModule)
         val feature = languageLevel.toJavaVersion().feature
-        if (serverFlag && profile != null && profile.isSpringBootLayout()) {
+        if (profile != null && profile.isSpringBootLayout()) {
+            if (!serverFlag) {
+                throw BusinessException(
+                    "当前 NC Home 为 FBIP Spring Boot 架构，不支持重量端客户端（$CLIENT_CLASS）运行配置。" +
+                        "请先移除重量端运行配置，或切换回经典 Tomcat NC Home。"
+                )
+            }
             val appRoot = profile.effectiveAppRoot.toString()
-            conf.mainClassName = SPRING_BOOT_SERVER_CLASS
-            conf.vmParameters = getDefaultSpringBootServerVMParameters(feature, appRoot)
-            conf.setModule(selectModule)
-            conf.workingDirectory = appRoot
-            conf.shortenCommandLine = ShortenCommandLine.CLASSPATH_FILE
-            return
+            return ConfigurationPlan(
+                mainClassName = SPRING_BOOT_SERVER_CLASS,
+                vmParameters = getDefaultSpringBootServerVMParameters(feature, appRoot),
+                module = selectModule,
+                workingDirectory = appRoot,
+                shortenCommandLine = ShortenCommandLine.CLASSPATH_FILE
+            )
         }
         val propXml = PropXml()
         val filename = File(homePath).path + "/ierp/bin/prop.xml"
@@ -108,10 +167,15 @@ object CreatApplicationConfigurationUtil {
             throw BusinessException("file :prop.xml not exists!")
         }
         if (serverFlag) {
-            conf.mainClassName = serverClass
             val exModules: String? = environment.ex_modules
             val hotwebsValue = buildHotwebsPropertyValue(profile, environment.activeWebApp)
-            conf.vmParameters = getDefalutsServerVMParameters(feature, exModules, homePath, hotwebsValue)
+            return ConfigurationPlan(
+                mainClassName = serverClass,
+                vmParameters = getDefalutsServerVMParameters(feature, exModules, homePath, hotwebsValue),
+                module = selectModule,
+                workingDirectory = homePath,
+                shortenCommandLine = ShortenCommandLine.CLASSPATH_FILE
+            )
         } else {
             // ip和端口号读取home中的，没有就取默认值127.0.0.1:80
             var ipAndPort = IpAndPort()
@@ -148,16 +212,37 @@ object CreatApplicationConfigurationUtil {
             val address: String? = ipAndPort.address
             val clientIp = if (address == null || StringUtil.isEmptyOrSpaces(address)) DEFALUT_IP else address
             val clientPort = (ipAndPort.port ?: DEFALUT_PORT).toString()
-            conf.mainClassName = clientClass
-            conf.vmParameters = getDefalutsClientVMParameters(feature, clientIp, clientPort)
+            return ConfigurationPlan(
+                mainClassName = clientClass,
+                vmParameters = getDefalutsClientVMParameters(feature, clientIp, clientPort),
+                module = selectModule,
+                workingDirectory = homePath,
+                shortenCommandLine = ShortenCommandLine.CLASSPATH_FILE
+            )
         }
-        conf.setModule(selectModule)
-        conf.workingDirectory = homePath
-        conf.shortenCommandLine = ShortenCommandLine.CLASSPATH_FILE
+    }
+
+    private fun applyPlan(conf: ApplicationConfiguration, plan: ConfigurationPlan) {
+        conf.mainClassName = plan.mainClassName
+        conf.vmParameters = plan.vmParameters
+        conf.setModule(plan.module)
+        conf.workingDirectory = plan.workingDirectory
+        conf.shortenCommandLine = plan.shortenCommandLine
+    }
+
+    @Throws(BusinessException::class)
+    private fun setConfiguration(
+        project: Project, selectModule: Module,
+        conf: ApplicationConfiguration,
+        serverFlag: Boolean
+    ) {
+        val plan = buildConfigurationPlan(project, selectModule, serverFlag)
+        applyPlan(conf, plan)
     }
 
     /**
-     * 更新application
+     * 原子更新项目内所有受管 UAP 运行配置：先全部构建并校验计划，全部通过后再统一提交；
+     * 任何单项失败（例如重量端配置不兼容 Spring Boot Home 或缺失 prop.xml）均不修改已有运行配置。
      *
      * @throws BusinessException BusinessException
      */
@@ -169,6 +254,7 @@ object CreatApplicationConfigurationUtil {
             return
         }
         val runManager = RunManager.getInstance(project)
+        val targets = ArrayList<Pair<ApplicationConfiguration, ConfigurationPlan>>()
         for (settings in runManager.allSettings) {
             val conf = settings.configuration
             if (conf is ApplicationConfiguration
@@ -176,9 +262,22 @@ object CreatApplicationConfigurationUtil {
             ) {
                 val module = conf.configurationModule.module
                 if (module != null) {
-                    setConfiguration(project, module, conf, isManagedServerClass(conf.mainClassName))
+                    val plan = buildConfigurationPlan(project, module, isManagedServerClass(conf.mainClassName))
+                    targets.add(conf to plan)
                 }
             }
+        }
+        if (targets.isEmpty()) {
+            return
+        }
+        val snapshots = snapshotManagedRunConfigurations(project)
+        try {
+            for ((conf, plan) in targets) {
+                applyPlan(conf, plan)
+            }
+        } catch (t: Throwable) {
+            restoreManagedRunConfigurations(snapshots)
+            throw t
         }
     }
 

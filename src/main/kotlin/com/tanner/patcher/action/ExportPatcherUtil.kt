@@ -33,7 +33,7 @@ import java.util.regex.Pattern
 /**
  * 补丁导出工具类
  */
-class ExportPatcherUtil @Throws(BusinessException::class) constructor(
+class ExportPatcherUtil @JvmOverloads @Throws(BusinessException::class) constructor(
     project: Project?,
     selectedFiles: Array<VirtualFile>?,
     exportPath: String,
@@ -48,8 +48,16 @@ class ExportPatcherUtil @Throws(BusinessException::class) constructor(
     functionDescription: String?,
     configDescription: String?,
     developer: String?,
-    uapVersion: String?
+    uapVersion: String?,
+    explicitPackType: WebAppPackType? = null
 ) {
+
+    enum class WebAppPackType {
+        NCCLOUD,
+        FBIP,
+        NCCHR,
+        GENERIC_WEB
+    }
 
     /**
      * 导出变量
@@ -66,6 +74,8 @@ class ExportPatcherUtil @Throws(BusinessException::class) constructor(
     private val needClearSwingCache: Boolean
     private val needClearBrowserCache: Boolean
     private var webServerName: String = File.separator + "nccloud"
+    private var targetWebAppName: String = "nccloud"
+    private var packType: WebAppPackType = WebAppPackType.NCCLOUD
     private var cloudFlag: Boolean
     private var functionDescription: String
     private var configDescription: String
@@ -98,7 +108,14 @@ class ExportPatcherUtil @Throws(BusinessException::class) constructor(
             val normalizedServerName = if (webServerName.startsWith(File.separator))
                 webServerName.substring(1) else webServerName
             validateFileNamePart(normalizedServerName, "server name")
+            this.targetWebAppName = normalizedServerName
             this.webServerName = File.separator + normalizedServerName
+        }
+        this.packType = explicitPackType ?: inferWebAppPackType(this.targetWebAppName)
+        if (cloudFlag && this.packType == WebAppPackType.GENERIC_WEB) {
+            throw BusinessException(
+                "不支持的云端补丁目标应用「${this.targetWebAppName}」：无法识别打包类型（支持 nccloud* / fbip* / ncchr*，或显式指定打包类型）"
+            )
         }
         this.cloudFlag = cloudFlag
         this.projectName = projectName
@@ -334,10 +351,10 @@ class ExportPatcherUtil @Throws(BusinessException::class) constructor(
         if (project.isDisposed) {
             throw BusinessException("当前项目已关闭，已中止补丁导出")
         }
-        //创建ncm日志文件,只有ncccloud和ncchr的代码创建
-        if (webServerName.endsWith("nccloud") || webServerName.endsWith("ncchr") || webServerName.endsWith("fbip")) {
+        //创建ncm日志文件（根据打包类型判定，解耦具体备用应用名如 nccloud1 / fbip2 / ncchr_uat）
+        if (packType == WebAppPackType.NCCLOUD || packType == WebAppPackType.NCCHR || packType == WebAppPackType.FBIP) {
             //修改模块包含对应的web服务
-            moduleSet.add(webServerName.substring(1))
+            moduleSet.add(targetWebAppName)
             createNMCLog(moduleSet, classNameSet)
         }
         //导出readme
@@ -493,7 +510,7 @@ class ExportPatcherUtil @Throws(BusinessException::class) constructor(
                 relativeTarget = resolveXmlOrResourceRelativeUnderSrc(module, fromFile, stripPrefixes = listOf("client/"))
             } else if ("mapper" == root.tagName) {//mapper文件
                 var path = ""
-                if (webServerName.endsWith("ncchr")) {
+                if (packType == WebAppPackType.NCCHR) {
                     path = PATH_REPLACEMENT + PATH_HOTWEBS
                 }
                 toPath = exportPath + path + webServerName + PATH_WEB_INF + PATH_CLASSES + PATH_MAPPER
@@ -743,7 +760,7 @@ class ExportPatcherUtil @Throws(BusinessException::class) constructor(
                 "client" -> {
                     val isCloudWebClass = (javaName.contains(File.separator + "nccloud") ||
                         javaName.contains(File.separator + "fbip")) &&
-                        (webServerName.contains("nccloud") || webServerName.contains("fbip"))
+                        (packType == WebAppPackType.NCCLOUD || packType == WebAppPackType.FBIP)
                     if (isCloudWebClass) {
                         exportPath + PATH_REPLACEMENT + PATH_HOTWEBS + webServerName + PATH_WEB_INF + PATH_CLASSES
                     } else {
@@ -763,7 +780,7 @@ class ExportPatcherUtil @Throws(BusinessException::class) constructor(
                 else -> {
                     val isCloudWebClass = (javaName.contains(File.separator + "nccloud") ||
                         javaName.contains(File.separator + "fbip")) &&
-                        (webServerName.contains("nccloud") || webServerName.contains("fbip"))
+                        (packType == WebAppPackType.NCCLOUD || packType == WebAppPackType.FBIP)
                     if (isCloudWebClass) {
                         exportPath + PATH_REPLACEMENT + PATH_HOTWEBS + webServerName + PATH_WEB_INF + PATH_CLASSES
                     } else {
@@ -772,7 +789,7 @@ class ExportPatcherUtil @Throws(BusinessException::class) constructor(
                     }
                 }
             }
-        } else if (webServerName.contains("ncchr")) {
+        } else if (packType == WebAppPackType.NCCHR) {
             //hr补丁，支持云管家
             exportPath + PATH_REPLACEMENT + PATH_HOTWEBS + webServerName + PATH_WEB_INF + PATH_CLASSES
         } else { //普通web项目
@@ -1088,6 +1105,17 @@ class ExportPatcherUtil @Throws(BusinessException::class) constructor(
                 clean.startsWith("src/test/") ||
                 clean.contains("/src/test/") ||
                 clean.endsWith("/src/test")
+        }
+
+        @JvmStatic
+        fun inferWebAppPackType(rawAppName: String?): WebAppPackType {
+            val lower = rawAppName?.trim()?.lowercase().orEmpty()
+            return when {
+                lower.startsWith("nccloud") -> WebAppPackType.NCCLOUD
+                lower.startsWith("fbip") -> WebAppPackType.FBIP
+                lower.startsWith("ncchr") -> WebAppPackType.NCCHR
+                else -> WebAppPackType.GENERIC_WEB
+            }
         }
 
         private val FILE_NAME_PART_PATTERN = Regex("[\\p{L}\\p{N}._-]+")

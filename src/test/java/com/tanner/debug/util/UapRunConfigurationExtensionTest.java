@@ -324,6 +324,90 @@ public class UapRunConfigurationExtensionTest {
         return baos.toByteArray();
     }
 
+    @Test
+    public void blocksReversedWebInfClassesAndExternalClassesOrder() throws Exception {
+        Path root = createClassicHome("classes-order", "nccloud");
+        Path appClasses = root.resolve("hotwebs/nccloud/WEB-INF/classes");
+        Path extClasses = root.resolve("external/classes");
+        Files.createDirectories(appClasses);
+        Files.createDirectories(extClasses);
+        Files.write(appClasses.resolve("A.class"), "app".getBytes(StandardCharsets.UTF_8));
+        Files.write(extClasses.resolve("A.class"), "ext".getBytes(StandardCharsets.UTF_8));
+
+        // Reversed: external/classes BEFORE hotwebs/nccloud/WEB-INF/classes -> BLOCKED!
+        String reversedErr = UapRunConfigurationExtension.checkLaunchConsistency(
+                root.toString(), "nccloud", true, root.toString(),
+                "-Duap.hotwebs=nccloud",
+                CreatApplicationConfigurationUtil.SERVER_CLASS,
+                Arrays.asList(appClasses, extClasses),
+                null, null, null,
+                Arrays.asList(extClasses, appClasses)
+        );
+        assertNotNull("Reversed classes precedence must be rejected", reversedErr);
+        assertTrue(reversedErr.contains("顺序异常") && reversedErr.contains("external/classes"));
+
+        // Correct order: hotwebs/nccloud/WEB-INF/classes BEFORE external/classes -> PASSES!
+        assertNull(UapRunConfigurationExtension.checkLaunchConsistency(
+                root.toString(), "nccloud", true, root.toString(),
+                "-Duap.hotwebs=nccloud",
+                CreatApplicationConfigurationUtil.SERVER_CLASS,
+                Arrays.asList(appClasses, extClasses),
+                null, null, null,
+                Arrays.asList(appClasses, extClasses)
+        ));
+
+        // Single-sided classes directory (only appClasses) -> PASSES!
+        assertNull(UapRunConfigurationExtension.checkLaunchConsistency(
+                root.toString(), "nccloud", true, root.toString(),
+                "-Duap.hotwebs=nccloud",
+                CreatApplicationConfigurationUtil.SERVER_CLASS,
+                Collections.singletonList(appClasses),
+                null, null, null,
+                Collections.singletonList(appClasses)
+        ));
+    }
+
+    @Test
+    public void blocksConflictingDuplicateJvmPropertiesAndMatchesLastWinsSemantics() throws Exception {
+        // HotSpot JVM last-wins semantics for extractVmProperty
+        assertEquals("fbip", UapRunConfigurationExtension.extractVmProperty(
+                "-Duap.hotwebs=nccloud -Duap.hotwebs=fbip", "uap.hotwebs"));
+
+        Path homeA = createClassicHome("dup-prop-a", "nccloud", "fbip");
+        Path homeB = createClassicHome("dup-prop-b", "nccloud");
+
+        // Conflicting duplicate -Duap.hotwebs -> BLOCKED!
+        String dupHotwebsErr = UapRunConfigurationExtension.checkLaunchConsistency(
+                homeA.toString(), "nccloud", true, homeA.toString(),
+                "-Dnc.server.location=\"" + homeA + "\" -Duap.hotwebs=nccloud -Duap.hotwebs=fbip",
+                CreatApplicationConfigurationUtil.SERVER_CLASS,
+                Collections.singletonList(homeA.resolve("external/lib")),
+                null, null, null, Collections.emptyList()
+        );
+        assertNotNull(dupHotwebsErr);
+        assertTrue(dupHotwebsErr.contains("冲突的重复参数") && dupHotwebsErr.contains("uap.hotwebs"));
+
+        // Conflicting duplicate -Dnc.server.location -> BLOCKED!
+        String dupLocErr = UapRunConfigurationExtension.checkLaunchConsistency(
+                homeA.toString(), "nccloud", true, homeA.toString(),
+                "-Dnc.server.location=\"" + homeA + "\" -Dnc.server.location=\"" + homeB + "\" -Duap.hotwebs=nccloud",
+                CreatApplicationConfigurationUtil.SERVER_CLASS,
+                Collections.singletonList(homeA.resolve("external/lib")),
+                null, null, null, Collections.emptyList()
+        );
+        assertNotNull(dupLocErr);
+        assertTrue(dupLocErr.contains("冲突的重复参数") && dupLocErr.contains("nc.server.location"));
+
+        // Identical duplicates -> PASSES!
+        assertNull(UapRunConfigurationExtension.checkLaunchConsistency(
+                homeA.toString(), "nccloud", true, homeA.toString(),
+                "-Dnc.server.location=\"" + homeA + "\" -Duap.hotwebs=nccloud -Duap.hotwebs=nccloud",
+                CreatApplicationConfigurationUtil.SERVER_CLASS,
+                Collections.singletonList(homeA.resolve("external/lib")),
+                null, null, null, Collections.emptyList()
+        ));
+    }
+
     private static void writeJar(Path jarPath, String entryName) throws IOException {
         writeJarWithBytes(jarPath, entryName, new byte[]{1, 2, 3});
     }

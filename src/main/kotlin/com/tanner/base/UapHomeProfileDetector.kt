@@ -101,6 +101,36 @@ object UapHomeProfileDetector {
             return homeDir.resolve("hotwebs").resolve(fallbackName).resolve("WEB-INF").resolve("extend")
         }
 
+        /**
+         * Strict write-target resolver: only auto-selects when [configuredApp] is blank.
+         * If an explicit [configuredApp] is specified but absent from `hotwebs/`, aborts instead of
+         * silently falling back to another web application.
+         */
+        @Throws(BusinessException::class)
+        fun resolveExtendDirStrictly(configuredApp: String?): Path {
+            if (isSpringBootLayout()) {
+                return effectiveAppRoot.resolve("WEB-INF").resolve("extend")
+            }
+            val explicit = configuredApp?.trim().orEmpty()
+            if (explicit.isNotEmpty()) {
+                webApps.firstOrNull { it.name == explicit }?.let {
+                    return it.webInfDir.resolve("extend")
+                }
+                if (webApps.isNotEmpty()) {
+                    val available = webApps.joinToString(", ") { it.name }
+                    throw BusinessException(
+                        "目标 Web 应用「$explicit」在 NC Home 的 hotwebs 目录中不存在（可选应用：$available），已中止写入以避免误改其他应用"
+                    )
+                }
+                return homeDir.resolve("hotwebs").resolve(explicit).resolve("WEB-INF").resolve("extend")
+            }
+            val auto = resolveActiveWebApp(null)
+            if (auto != null) {
+                return auto.webInfDir.resolve("extend")
+            }
+            return homeDir.resolve("hotwebs").resolve("nccloud").resolve("WEB-INF").resolve("extend")
+        }
+
         fun resolveWebInfLibDir(configuredApp: String?): Path? {
             if (isSpringBootLayout()) {
                 return effectiveAppRoot.resolve("WEB-INF").resolve("lib")

@@ -629,4 +629,76 @@ public class ExportPatcherUtilTest extends HeavyPlatformTestCase {
             FileUtil.delete(output.toFile());
         }
     }
+
+    public void testAlternateWebAppGeneratesInstallPatchAndPackMetadataAndRejectsUnsupportedCloudFormat() throws Exception {
+        Path realModuleDir = Files.createTempDirectory("yon-alt-app-mod");
+        Path output = Files.createTempDirectory("yon-alt-app-out");
+        try {
+            Path xmlFile = realModuleDir.resolve("comp/src/client/yyconfig/modules/demo/action.xml");
+            Files.createDirectories(xmlFile.getParent());
+            Files.writeString(
+                    xmlFile,
+                    "<actions><action><name>demo.action</name><clazz>com.demo.Act</clazz></action></actions>",
+                    StandardCharsets.UTF_8
+            );
+            Module mod = createModule("altAppPatchMod");
+            VirtualFile moduleRootVf = LocalFileSystem.getInstance().refreshAndFindFileByNioFile(realModuleDir);
+            assertNotNull(moduleRootVf);
+            moduleRootVf.refresh(false, true);
+            PsiTestUtil.addContentRoot(mod, moduleRootVf);
+
+            VirtualFile authXmlVf = LocalFileSystem.getInstance().refreshAndFindFileByNioFile(xmlFile);
+            assertNotNull(authXmlVf);
+
+            // 1. Alternate web app nccloud1 must generate installpatch.xml & packmetadata.xml cleanly
+            ExportPatcherUtil exporter = new ExportPatcherUtil(
+                    getProject(),
+                    new VirtualFile[]{authXmlVf},
+                    output.toString(),
+                    "fixAlt01",
+                    false,
+                    "nccloud1",
+                    true,
+                    "proj",
+                    false,
+                    false,
+                    false,
+                    "desc",
+                    "cfg",
+                    "dev",
+                    "ncc2105"
+            );
+            exporter.exportPatcher(new EmptyProgressIndicator());
+            try (ZipFile zf = new ZipFile(exporter.getZipPath().toFile())) {
+                assertNotNull(zf.getEntry("README.md"));
+                assertNotNull("nccloud1 patch must include installpatch.xml", zf.getEntry("installpatch.xml"));
+                assertNotNull("nccloud1 patch must include packmetadata.xml", zf.getEntry("packmetadata.xml"));
+                assertNotNull(zf.getEntry("replacement/hotwebs/nccloud1/WEB-INF/extend/yyconfig/modules/demo/action.xml"));
+                String metadata = new String(zf.getInputStream(zf.getEntry("packmetadata.xml")).readAllBytes(), StandardCharsets.UTF_8);
+                assertTrue("packmetadata.xml must record nccloud1: " + metadata, metadata.contains("nccloud1"));
+            }
+
+            // 2. Unsupported custom cloud app name without explicit packType fails fast
+            org.junit.Assert.assertThrows(BusinessException.class, () -> new ExportPatcherUtil(
+                    getProject(),
+                    new VirtualFile[]{authXmlVf},
+                    output.toString(),
+                    "fixUnknown",
+                    false,
+                    "unknown_app",
+                    true,
+                    "proj",
+                    false,
+                    false,
+                    false,
+                    "desc",
+                    "cfg",
+                    "dev",
+                    "ncc2105"
+            ));
+        } finally {
+            FileUtil.delete(realModuleDir.toFile());
+            FileUtil.delete(output.toFile());
+        }
+    }
 }

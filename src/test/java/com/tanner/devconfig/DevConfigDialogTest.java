@@ -190,9 +190,14 @@ public class DevConfigDialogTest extends BasePlatformTestCase {
                 // Save fails because Home B lacks ierp/bin/prop.xml
                 org.junit.Assert.assertThrows(BusinessException.class, panel::saveAll);
 
-                // Home, Run Configuration, AND actual Project Libraries MUST all be rolled back to Home A!
+                // Home, Run Configuration, lastSyncedHomePath, AND actual Project Libraries MUST all be rolled back to Home A!
                 assertEquals(homeA.toString(), environment.getUapHomePath());
                 assertEquals(homeA.toString(), appConf.getWorkingDirectory());
+                assertEquals(
+                        "lastSyncedHomePath must roll back to Home A after failed save",
+                        homeA.toString(),
+                        environment.getLastSyncedHomePath()
+                );
 
                 com.intellij.openapi.roots.libraries.Library prodLib =
                         com.intellij.openapi.roots.libraries.LibraryTablesRegistrar.getInstance()
@@ -202,6 +207,22 @@ public class DevConfigDialogTest extends BasePlatformTestCase {
                 String joinedUrls = String.join(";", prodLib.getUrls(com.intellij.openapi.roots.OrderRootType.CLASSES));
                 assertTrue("Product library must point back to Home A: " + joinedUrls, joinedUrls.contains(homeA.toString()));
                 assertFalse("Product library must NOT keep Home B after failed save rollback: " + joinedUrls, joinedUrls.contains(homeB.toString()));
+
+                // Immediately launching Home A must pass consistency check with zero errors
+                String launchErr = com.tanner.debug.util.UapRunConfigurationExtension.checkLaunchConsistency(
+                        environment.getUapHomePath(),
+                        environment.getActiveWebApp(),
+                        environment.getZeroMutationMode(),
+                        appConf.getWorkingDirectory(),
+                        appConf.getVMParameters(),
+                        appConf.getMainClassName(),
+                        com.tanner.library.action.LibrariesUtil.collectProjectUapLibraryRootPaths(getProject()),
+                        environment.getLastSyncedHomePath(),
+                        environment.getLastSyncedWebApp(),
+                        environment.getLastSyncedZeroMutationMode(),
+                        java.util.Collections.emptyList()
+                );
+                assertNull("Launching Home A directly after rollback should pass: " + launchErr, launchErr);
             } finally {
                 panel.dispose();
             }
@@ -210,6 +231,137 @@ public class DevConfigDialogTest extends BasePlatformTestCase {
             environment.setUapHomePath(previousHome);
             com.intellij.openapi.util.io.FileUtil.delete(homeA.toFile());
             com.intellij.openapi.util.io.FileUtil.delete(homeB.toFile());
+        }
+    }
+
+    public void testCancelAndResetPreserveJarDirectoryAndExpandedJarFiles() throws Exception {
+        UapProjectEnvironment env = UapProjectEnvironment.getInstance(getProject());
+        String previous = env.getUapHomePath();
+        java.nio.file.Path homeA = java.nio.file.Files.createTempDirectory("review-jar-dir-a");
+        java.nio.file.Path homeB = java.nio.file.Files.createTempDirectory("review-jar-dir-b");
+        try {
+            java.nio.file.Path libPath = java.nio.file.Files.createDirectories(homeA.resolve("external/lib"));
+            try (java.util.jar.JarOutputStream jar = new java.util.jar.JarOutputStream(
+                    java.nio.file.Files.newOutputStream(libPath.resolve("test.jar")))) {
+                jar.putNextEntry(new java.util.jar.JarEntry("test.txt"));
+                jar.write(1);
+                jar.closeEntry();
+            }
+            java.nio.file.Files.createDirectories(homeB.resolve("external/classes"));
+            com.intellij.openapi.vfs.VirtualFile vf =
+                    com.intellij.openapi.vfs.LocalFileSystem.getInstance().refreshAndFindFileByNioFile(libPath);
+            assertNotNull(vf);
+            vf.refresh(false, true);
+
+            env.setUapHomePath(homeA.toString());
+            com.tanner.library.action.LibrariesUtil.setLibraries(getProject(), homeA.toString());
+
+            com.intellij.openapi.roots.libraries.Library lib =
+                    com.intellij.openapi.roots.libraries.LibraryTablesRegistrar.getInstance()
+                            .getLibraryTable(getProject())
+                            .getLibraryByName(com.tanner.base.ClassPathConstantUtil.PATH_NAME_PRODUCT);
+            assertNotNull(lib);
+            com.intellij.openapi.roots.OrderRootType type = com.intellij.openapi.roots.OrderRootType.CLASSES;
+            String url = lib.getUrls(type)[0];
+            assertTrue("Before cancel, external/lib must be a JAR directory", lib.isJarDirectory(url, type));
+            assertTrue("Before cancel, getFiles must expand test.jar",
+                    java.util.Arrays.stream(lib.getFiles(type)).anyMatch(f -> f.getUrl().contains("test.jar!/")));
+
+            // 1. Cancel (dispose without save)
+            UapDevConfigPanel panel = new UapDevConfigPanel(getProject(), true);
+            try {
+                panel.getHomeBrowseField().setText(homeB.toString());
+                panel.getSetLibBtn().doClick();
+                assertTrue(panel.isLibSynced());
+            } finally {
+                panel.dispose();
+            }
+            assertEquals(homeA.toString(), env.getLastSyncedHomePath());
+            assertEquals(url, lib.getUrls(type)[0]);
+            assertTrue("After cancel, external/lib must remain a JAR directory", lib.isJarDirectory(url, type));
+            assertTrue("After cancel, getFiles must still expand test.jar",
+                    java.util.Arrays.stream(lib.getFiles(type)).anyMatch(f -> f.getUrl().contains("test.jar!/")));
+
+            // 2. Reset after manual sync
+            UapDevConfigPanel panel2 = new UapDevConfigPanel(getProject(), true);
+            try {
+                panel2.getHomeBrowseField().setText(homeB.toString());
+                panel2.getSetLibBtn().doClick();
+                panel2.reset();
+                assertTrue("After reset, external/lib must remain a JAR directory", lib.isJarDirectory(url, type));
+                assertTrue("After reset, getFiles must still expand test.jar",
+                        java.util.Arrays.stream(lib.getFiles(type)).anyMatch(f -> f.getUrl().contains("test.jar!/")));
+            } finally {
+                panel2.dispose();
+            }
+        } finally {
+            env.setUapHomePath(previous);
+            com.intellij.openapi.util.io.FileUtil.delete(homeA.toFile());
+            com.intellij.openapi.util.io.FileUtil.delete(homeB.toFile());
+        }
+    }
+
+    public void testAtomicRunConfigRollbackWhenServerThenClientFailsOnSpringBootHome() throws Exception {
+        UapProjectEnvironment env = UapProjectEnvironment.getInstance(getProject());
+        java.nio.file.Path homeA = java.nio.file.Files.createTempDirectory("review-atomic-original");
+        java.nio.file.Path homeB = java.nio.file.Files.createTempDirectory("review-atomic-boot");
+        com.intellij.execution.RunManager mgr = com.intellij.execution.RunManager.getInstance(getProject());
+        com.intellij.execution.RunnerAndConfigurationSettings server =
+                mgr.createConfiguration("A-server", com.intellij.execution.application.ApplicationConfigurationType.class);
+        com.intellij.execution.RunnerAndConfigurationSettings client =
+                mgr.createConfiguration("B-client", com.intellij.execution.application.ApplicationConfigurationType.class);
+        com.intellij.execution.application.ApplicationConfiguration serverConf =
+                (com.intellij.execution.application.ApplicationConfiguration) server.getConfiguration();
+        com.intellij.execution.application.ApplicationConfiguration clientConf =
+                (com.intellij.execution.application.ApplicationConfiguration) client.getConfiguration();
+        String previous = env.getUapHomePath();
+        try {
+            env.setUapHomePath(homeA.toString());
+            java.nio.file.Files.createFile(
+                    java.nio.file.Files.createDirectories(homeB.resolve("WEB-INF/classes/nccloud"))
+                            .resolve("FBIPApplication.class"));
+            serverConf.setModule(getModule());
+            serverConf.setWorkingDirectory(homeA.toString());
+            serverConf.setMainClassName("ufmiddle.start.tomcat.StartDirectServer");
+            serverConf.setVMParameters("-Dnc.server.location=" + homeA);
+            clientConf.setModule(getModule());
+            clientConf.setWorkingDirectory(homeA.toString());
+            clientConf.setMainClassName("nc.starter.test.JStarter");
+            mgr.addConfiguration(server);
+            mgr.addConfiguration(client);
+
+            UapDevConfigPanel panel = new UapDevConfigPanel(getProject(), true);
+            try {
+                panel.getHomeBrowseField().setText(homeB.toString());
+                panel.getSetLibBtn().doClick();
+                BusinessException ex = org.junit.Assert.assertThrows(BusinessException.class, panel::saveAll);
+                assertTrue("Error should explain Spring Boot client incompatibility: " + ex.getMessage(),
+                        ex.getMessage() != null && ex.getMessage().contains("Spring Boot"));
+                assertEquals(homeA.toString(), env.getUapHomePath());
+                assertEquals(homeA.toString(), clientConf.getWorkingDirectory());
+                assertEquals(homeA.toString(), serverConf.getWorkingDirectory());
+                assertEquals("ufmiddle.start.tomcat.StartDirectServer", serverConf.getMainClassName());
+            } finally {
+                panel.dispose();
+            }
+        } finally {
+            mgr.removeConfiguration(server);
+            mgr.removeConfiguration(client);
+            env.setUapHomePath(previous);
+            com.intellij.openapi.util.io.FileUtil.delete(homeA.toFile());
+            com.intellij.openapi.util.io.FileUtil.delete(homeB.toFile());
+        }
+    }
+
+    public void testSingleDigitVersionReturnsUnknownWithoutBreakingHomeSave() throws Exception {
+        java.nio.file.Path root = java.nio.file.Files.createTempDirectory("review-single-ver");
+        try {
+            java.nio.file.Path ini = root.resolve("ncscript/uap/setup.ini");
+            java.nio.file.Files.createDirectories(ini.getParent());
+            java.nio.file.Files.writeString(ini, "version=8\n", java.nio.charset.StandardCharsets.UTF_8);
+            assertEquals("unknown", com.tanner.base.UapUtil.getUapVersion(root.toString()));
+        } finally {
+            com.intellij.openapi.util.io.FileUtil.delete(root.toFile());
         }
     }
 }

@@ -40,9 +40,10 @@ object ExtendCopyUtil {
     }
 
     @JvmStatic
+    @Throws(BusinessException::class)
     fun resolveTargetYyconfigRoot(homePath: String, activeWebApp: String? = null): Path {
         val profile = UapHomeProfileDetector.detect(homePath)
-        val extendDir = profile?.resolveExtendDir(activeWebApp)
+        val extendDir = profile?.resolveExtendDirStrictly(activeWebApp)
         if (extendDir != null) {
             return extendDir.resolve("yyconfig").toAbsolutePath().normalize()
         }
@@ -71,12 +72,16 @@ object ExtendCopyUtil {
                     .onEach { checkCanceled(indicator) }
                     .filter { Files.isRegularFile(it) }
                     .filter { it.fileName.toString().endsWith(".xml") }
+                    .sorted()
                     .toList()
             }
         } else {
             listOf(source)
         }
-        var copied = 0
+
+        // Pre-validate & group by target path BEFORE writing anything to disk:
+        // reject differing-content collisions across components and deduplicate identical content.
+        val groupedByTarget = LinkedHashMap<Path, MutableList<Path>>()
         for (file in files) {
             checkCanceled(indicator)
             if (!file.fileName.toString().endsWith(".xml")) {
@@ -87,8 +92,34 @@ object ExtendCopyUtil {
             if (!target.startsWith(targetRoot)) {
                 throw BusinessException("非法鉴权文件路径: $file")
             }
+            groupedByTarget.computeIfAbsent(target) { ArrayList() }.add(file)
+        }
+
+        val uniqueWrites = ArrayList<Pair<Path, Path>>(groupedByTarget.size)
+        for ((target, sources) in groupedByTarget) {
+            checkCanceled(indicator)
+            if (sources.size > 1) {
+                val firstBytes = Files.readAllBytes(sources[0])
+                for (i in 1 until sources.size) {
+                    val otherBytes = Files.readAllBytes(sources[i])
+                    if (!firstBytes.contentEquals(otherBytes)) {
+                        throw BusinessException(
+                            "检测到鉴权同步目标路径冲突（文件内容不同），已中止写入：\n" +
+                                "目标路径: $target\n" +
+                                "冲突来源:\n" +
+                                sources.joinToString("\n") { "  - $it" }
+                        )
+                    }
+                }
+            }
+            uniqueWrites.add(sources[0] to target)
+        }
+
+        var copied = 0
+        for ((srcFile, target) in uniqueWrites) {
+            checkCanceled(indicator)
             Files.createDirectories(target.parent)
-            Files.copy(file, target, StandardCopyOption.REPLACE_EXISTING)
+            Files.copy(srcFile, target, StandardCopyOption.REPLACE_EXISTING)
             copied++
         }
         return copied
