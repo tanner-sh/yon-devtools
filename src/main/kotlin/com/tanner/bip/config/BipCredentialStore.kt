@@ -15,23 +15,47 @@ object BipCredentialStore {
 
     @JvmStatic
     fun getAccessSecret(project: Project): String {
-        val stored = PasswordSafe.instance.getPassword(attributes(project, "accessSecret")).orEmpty()
-        if (stored.isNotBlank()) {
-            return stored
+        val state = BipProjectSettings.getInstance(project).state
+        val currentAk = state.accessKey.trim()
+        if (currentAk.isNotEmpty()) {
+            return getAccessSecretForKey(project, currentAk)
+        }
+        val defaultCreds = PasswordSafe.instance.get(attributes(project, "accessSecret"))
+        val defaultSk = defaultCreds?.getPasswordAsString().orEmpty().trim()
+        val defaultUserAk = defaultCreds?.userName.orEmpty().trim()
+        if (defaultSk.isNotEmpty() && (defaultUserAk.isEmpty() || defaultUserAk == "ak")) {
+            return defaultSk
         }
         val vsConfig = BipProjectSettings.readVsCodeYdsConfig(project) ?: return ""
         if (vsConfig.accessSecret.isBlank()) {
             return ""
         }
-        val state = BipProjectSettings.getInstance(project).state
-        if (state.accessKey.isBlank() || state.accessKey.trim() == vsConfig.accessKey) {
-            if (state.accessKey.isBlank() && vsConfig.accessKey.isNotBlank()) {
-                state.accessKey = vsConfig.accessKey
-            }
-            setAccessSecret(project, vsConfig.accessKey, vsConfig.accessSecret)
-            return vsConfig.accessSecret
+        if (vsConfig.accessKey.isNotBlank()) {
+            state.accessKey = vsConfig.accessKey
         }
-        return ""
+        setAccessSecret(project, vsConfig.accessKey, vsConfig.accessSecret)
+        return vsConfig.accessSecret.trim()
+    }
+
+    /**
+     * Synchronizes ONLY the project default `"accessSecret"` slot to match [accessKey]'s own stored secret
+     * (or clears the default slot if [accessKey] has no secret yet), without ever overwriting [accessKey]'s
+     * existing keyed record or deleting any previous AK's keyed record.
+     */
+    @JvmStatic
+    fun bindDefaultAccessSecretToKey(project: Project, accessKey: String) {
+        val cleanAk = accessKey.trim()
+        val defaultAttr = attributes(project, "accessSecret")
+        if (cleanAk.isEmpty()) {
+            PasswordSafe.instance.set(defaultAttr, null)
+            return
+        }
+        val ownSecret = getAccessSecretForKey(project, cleanAk).trim()
+        if (ownSecret.isNotEmpty()) {
+            PasswordSafe.instance.set(defaultAttr, Credentials(cleanAk, ownSecret))
+        } else {
+            PasswordSafe.instance.set(defaultAttr, null)
+        }
     }
 
     @JvmStatic
@@ -40,7 +64,10 @@ object BipCredentialStore {
         val cleanAk = accessKey.trim()
         val cleanSk = accessSecret.trim()
         if (cleanSk.isEmpty()) {
-            PasswordSafe.instance.set(attr, null)
+            val existingDefaultUser = PasswordSafe.instance.get(attr)?.userName.orEmpty().trim()
+            if (cleanAk.isEmpty() || existingDefaultUser.isEmpty() || existingDefaultUser == "ak" || existingDefaultUser == cleanAk) {
+                PasswordSafe.instance.set(attr, null)
+            }
             if (cleanAk.isNotEmpty()) {
                 PasswordSafe.instance.set(attributes(project, "accessSecret.key.$cleanAk"), null)
             }

@@ -216,4 +216,68 @@ public class BipMavenSettingsServiceTest {
         Assert.assertFalse(afterClear.contains("<username>"));
         Assert.assertFalse(afterClear.contains("<password>"));
     }
+
+    @Test
+    public void updatesAndClearsCompactSingleLineXmlIgnoresCommentedIdAndPreserves0600Permissions() throws Exception {
+        Path ws = tempFolder.newFolder("maven-dom-perms").toPath();
+
+        // R4a: Compact single-line XML clearing and updating must leave zero stale or duplicate password elements
+        String compactXml = "<settings xmlns=\"http://maven.apache.org/SETTINGS/1.2.0\"><servers><server><id>jfrog</id><username>old-u</username><password>old-p</password></server></servers></settings>";
+        Path compactFile = ws.resolve("compact-settings.xml");
+        Files.writeString(compactFile, compactXml, StandardCharsets.UTF_8);
+
+        Assert.assertTrue(BipMavenSettingsService.syncCredentialsInManagedSettingsXml(compactFile, "new-u", "new-p"));
+        String updatedCompact = Files.readString(compactFile, StandardCharsets.UTF_8);
+        Assert.assertFalse(updatedCompact.contains("old-p"));
+        Assert.assertTrue(updatedCompact.contains("<password>new-p</password>"));
+        Assert.assertEquals("Must contain exactly one <password> element", 1, updatedCompact.split("<password>", -1).length - 1);
+
+        Assert.assertTrue(BipMavenSettingsService.syncCredentialsInManagedSettingsXml(compactFile, null, null));
+        String clearedCompact = Files.readString(compactFile, StandardCharsets.UTF_8);
+        Assert.assertFalse(clearedCompact.contains("new-p"));
+        Assert.assertFalse(clearedCompact.contains("<password>"));
+        Assert.assertFalse(clearedCompact.contains("<username>"));
+
+        // R4b: Commented <id>jfrog</id> inside another <server> MUST NEVER cause that server to be modified
+        String commentedOtherXml = """
+                <settings xmlns="http://maven.apache.org/SETTINGS/1.2.0">
+                    <servers>
+                        <server>
+                            <!-- <id>jfrog</id> -->
+                            <id>other</id>
+                            <username>keep-other-u</username>
+                            <password>keep-other-p</password>
+                        </server>
+                        <server>
+                            <id>jfrog</id>
+                            <username>jf-u</username>
+                            <password>jf-p</password>
+                        </server>
+                    </servers>
+                </settings>
+                """;
+        Path commentFile = ws.resolve("comment-settings.xml");
+        Files.writeString(commentFile, commentedOtherXml, StandardCharsets.UTF_8);
+        Assert.assertTrue(BipMavenSettingsService.syncCredentialsInManagedSettingsXml(commentFile, "", ""));
+        String afterCommentSync = Files.readString(commentFile, StandardCharsets.UTF_8);
+        Assert.assertTrue(afterCommentSync.contains("<username>keep-other-u</username>"));
+        Assert.assertTrue(afterCommentSync.contains("<password>keep-other-p</password>"));
+        Assert.assertFalse(afterCommentSync.contains("jf-p"));
+        Assert.assertFalse(afterCommentSync.contains("jf-u"));
+
+        // R5: POSIX 0600 permissions must be preserved/enforced after rotating or clearing credentials
+        if (Files.getFileStore(ws).supportsFileAttributeView("posix")) {
+            java.util.Set<java.nio.file.attribute.PosixFilePermission> mode0600 =
+                    java.nio.file.attribute.PosixFilePermissions.fromString("rw-------");
+            Files.setPosixFilePermissions(compactFile, mode0600);
+            Assert.assertTrue(BipMavenSettingsService.syncCredentialsInManagedSettingsXml(compactFile, "u2", "p2"));
+            Assert.assertEquals(
+                    "Rotating credentials must preserve 0600 permissions (never widen to 0644)",
+                    mode0600,
+                    Files.getPosixFilePermissions(compactFile)
+            );
+            Assert.assertTrue(BipMavenSettingsService.syncCredentialsInManagedSettingsXml(compactFile, null, null));
+            Assert.assertEquals(mode0600, Files.getPosixFilePermissions(compactFile));
+        }
+    }
 }

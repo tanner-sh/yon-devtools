@@ -84,11 +84,12 @@ object YprDiscArchiveNormalizer {
     fun normalizeProducedArchives(
         producedArchives: List<Path>,
         discDirectory: Path,
-        indicator: ProgressIndicator? = null
+        indicator: ProgressIndicator? = null,
+        expectedModuleCodes: Collection<String> = emptyList()
     ): List<Path> {
         return producedArchives.map { archive ->
             indicator?.checkCanceled()
-            normalizeArchive(archive, discDirectory, indicator)
+            normalizeArchive(archive, discDirectory, indicator, expectedModuleCodes)
         }
     }
 
@@ -97,7 +98,8 @@ object YprDiscArchiveNormalizer {
     fun normalizeArchive(
         archivePath: Path,
         discDirectory: Path,
-        indicator: ProgressIndicator? = null
+        indicator: ProgressIndicator? = null,
+        expectedModuleCodes: Collection<String> = emptyList()
     ): Path {
         indicator?.checkCanceled()
         val normArchive = archivePath.toAbsolutePath().normalize()
@@ -136,6 +138,9 @@ object YprDiscArchiveNormalizer {
             }
 
             indicator?.checkCanceled()
+            // Validate raw input BEFORE normalization generates README.md / Product/.index / multilingual ypr_*.xml
+            verifyBuildDirectoryHasBusinessPayload(workingBuildDir, rawPkgName, expectedModuleCodes)
+
             val canonicalPkgName = requireSafeArchiveSegment(
                 normalizeExplodedBuildDirectory(
                     buildDir = workingBuildDir,
@@ -145,7 +150,7 @@ object YprDiscArchiveNormalizer {
                 ),
                 "出盘归档包名"
             )
-            verifyNormalizedBuildHasValidPayload(workingBuildDir, canonicalPkgName)
+            verifyBuildDirectoryHasBusinessPayload(workingBuildDir, canonicalPkgName, expectedModuleCodes)
             indicator?.checkCanceled()
 
             val normParentDir = parentDir.toAbsolutePath().normalize()
@@ -353,33 +358,103 @@ object YprDiscArchiveNormalizer {
             findSingleYprXmlUnder(dir.resolve("Patch")) != null
     }
 
-    @Throws(BusinessException::class)
-    private fun verifyNormalizedBuildHasValidPayload(buildDir: Path, packageName: String) {
-        val productYpr = findSingleYprXmlUnder(buildDir.resolve("Product"))
-        val patchYpr = findSingleYprXmlUnder(buildDir.resolve("Patch"))
-        if (productYpr == null && patchYpr == null) {
-            throw BusinessException("标准化后的制盘归档缺少 Product/Patch 清单 (ypr.xml): $packageName")
+    private val IGNORED_PAYLOAD_SYSTEM_FILES = setOf(
+        ".DS_Store",
+        "Thumbs.db",
+        "desktop.ini",
+        "_disabled_",
+        "_remote.repositories",
+        "resolver-status.properties"
+    )
+
+    private fun isGeneratedProductMetadataRelativePath(relSlash: String): Boolean {
+        val norm = relSlash.trimStart('/')
+        if (norm.startsWith("Product/.index/")) return true
+        if (norm.startsWith("Application/.index/")) return true
+        val fileName = norm.substringAfterLast('/')
+        if (fileName in IGNORED_PAYLOAD_SYSTEM_FILES || fileName.startsWith("._")) return true
+        if (norm.startsWith("Product/")) {
+            if (fileName == "README.md" || fileName == "ypr.xml" ||
+                (fileName.startsWith("ypr_") && fileName.endsWith(".xml")) ||
+                fileName == "standard.xml"
+            ) {
+                return true
+            }
         }
-        var regularFileCount = 0
-        var hasNonManifestPayload = false
-        Files.walkFileTree(buildDir, object : SimpleFileVisitor<Path>() {
+        if (norm.startsWith("Patch/")) {
+            if (fileName == "README.md" || fileName == "ypr.xml" ||
+                (fileName.startsWith("ypr_") && fileName.endsWith(".xml"))
+            ) {
+                return true
+            }
+        }
+        return false
+    }
+
+    @Throws(BusinessException::class)
+    private fun verifyBuildDirectoryHasBusinessPayload(
+        buildDir: Path,
+        packageName: String,
+        expectedModuleCodes: Collection<String>
+    ) {
+        val normBuild = buildDir.toAbsolutePath().normalize()
+        val productYpr = findSingleYprXmlUnder(normBuild.resolve("Product"))
+        val patchYpr = findSingleYprXmlUnder(normBuild.resolve("Patch"))
+        if (productYpr == null && patchYpr == null) {
+            throw BusinessException("制盘归档缺少有效的 Product/Patch 清单 (ypr.xml): $packageName")
+        }
+
+        val appRoot = normBuild.resolve("Application")
+        var businessPayloadCount = 0
+        Files.walkFileTree(normBuild, object : SimpleFileVisitor<Path>() {
             override fun visitFile(file: Path, attrs: BasicFileAttributes): FileVisitResult {
                 if (!attrs.isRegularFile) return FileVisitResult.CONTINUE
-                val name = file.fileName?.toString().orEmpty()
-                if (name == ".DS_Store" || name == "Thumbs.db") return FileVisitResult.CONTINUE
-                regularFileCount++
-                val normFile = file.toAbsolutePath().normalize()
-                if (normFile != productYpr?.toAbsolutePath()?.normalize() &&
-                    normFile != patchYpr?.toAbsolutePath()?.normalize()
-                ) {
-                    hasNonManifestPayload = true
+                val rel = normBuild.relativize(file.toAbsolutePath().normalize()).toString().replace('\\', '/')
+                if (!isGeneratedProductMetadataRelativePath(rel)) {
+                    businessPayloadCount++
                 }
                 return FileVisitResult.CONTINUE
             }
         })
-        if (regularFileCount == 0 || !hasNonManifestPayload) {
-            throw BusinessException("制盘归档 [$packageName] 不包含任何有效业务文件（仅空目录或仅有顶层清单），已拒绝发布")
+        if (businessPayloadCount == 0) {
+            throw BusinessException(
+                "制盘归档 [$packageName] 仅包含清单/索引等元数据文件，缺少任何有效应用或业务载荷，已拒绝发布"
+            )
         }
+
+        val cleanExpected = expectedModuleCodes.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        if (productYpr != null && cleanExpected.isNotEmpty()) {
+            val missingModules = cleanExpected.filter { modCode ->
+                val modDir = appRoot.resolve(modCode)
+                !modDir.isDirectory() || !hasNonMetadataPayloadUnder(normBuild, modDir)
+            }
+            if (missingModules.isNotEmpty()) {
+                throw BusinessException(
+                    "产品盘归档 [$packageName] 缺少本次所选模块的应用载荷（缺失: ${missingModules.joinToString(", ")}），已拒绝发布"
+                )
+            }
+        }
+    }
+
+    private fun hasNonMetadataPayloadUnder(buildRoot: Path, dir: Path): Boolean {
+        if (!dir.isDirectory()) return false
+        var found = false
+        Files.walkFileTree(dir, object : SimpleFileVisitor<Path>() {
+            override fun visitFile(file: Path, attrs: BasicFileAttributes): FileVisitResult {
+                if (!attrs.isRegularFile) return FileVisitResult.CONTINUE
+                val rel = buildRoot.relativize(file.toAbsolutePath().normalize()).toString().replace('\\', '/')
+                val name = file.fileName?.toString().orEmpty()
+                if (name !in IGNORED_PAYLOAD_SYSTEM_FILES &&
+                    !name.startsWith("._") &&
+                    !rel.startsWith("Application/.index/")
+                ) {
+                    found = true
+                    return FileVisitResult.TERMINATE
+                }
+                return FileVisitResult.CONTINUE
+            }
+        })
+        return found
     }
 
     private fun relocateProductInnerVersionIfNeeded(productYprXml: Path, expectedInnerVersion: String): String {

@@ -235,6 +235,41 @@ public class YprDiscArchiveNormalizerTest {
                 com.tanner.base.BusinessException.class,
                 () -> YprDiscArchiveNormalizer.normalizeArchive(emptyTar, discDir)
         );
+
+        // 3. R2: Valid tar.gz containing ONLY Product/ypr.xml (no Application/MavenRepo payload) MUST be rejected
+        //    even though normalization would otherwise generate README.md / Product/.index / ypr_*.xml!
+        Path manifestOnlySrc = Files.createDirectories(tempFolder.newFolder("manifest-only-src").toPath());
+        Path prodInner = Files.createDirectories(
+                manifestOnlySrc.resolve("Product/c-bad/10405002507/20261212100000/c-bad_10405002507_20261212100000")
+        );
+        Files.writeString(
+                prodInner.resolve("ypr.xml"),
+                """
+                <?xml version="1.0" encoding="UTF-8"?>
+                <ypr>
+                  <type>Product</type>
+                  <code>c-bad</code>
+                  <name>空盘测试</name>
+                  <showVersion>c.5.0.2507</showVersion>
+                  <version>10405002507</version>
+                  <serialNum>20261212100000</serialNum>
+                  <dependencies>
+                    <dependency><type>Application</type><code>app</code></dependency>
+                  </dependencies>
+                </ypr>
+                """,
+                StandardCharsets.UTF_8
+        );
+        Path manifestOnlyTar = outDir.resolve("c-bad_c.5.0.2507_20261212100000.tar.gz");
+        YprDiscArchiveNormalizer.writeDirectoryToTarGz(manifestOnlySrc, "c-bad_c.5.0.2507_20261212100000", manifestOnlyTar);
+        org.junit.Assert.assertThrows(
+                com.tanner.base.BusinessException.class,
+                () -> YprDiscArchiveNormalizer.normalizeArchive(manifestOnlyTar, discDir, null, List.of("app"))
+        );
+        org.junit.Assert.assertThrows(
+                com.tanner.base.BusinessException.class,
+                () -> YprDiscArchiveNormalizer.normalizeArchive(manifestOnlyTar, discDir)
+        );
     }
 
     private Path createDiscWithConfig(String code, String name, String showVersion, boolean needMultilang) throws Exception {

@@ -4,16 +4,33 @@ import com.intellij.openapi.project.Project
 import com.intellij.openapi.util.SystemInfo
 import com.intellij.openapi.util.text.StringUtil
 import com.intellij.openapi.vfs.LocalFileSystem
+import com.tanner.base.BusinessException
 import com.tanner.base.YonDevToolsPaths
 import com.tanner.bip.config.BipCredentialStore
 import com.tanner.bip.config.BipProjectSettings
+import org.w3c.dom.Document
+import org.w3c.dom.Element
+import org.w3c.dom.Node
+import org.xml.sax.InputSource
+import java.io.StringReader
+import java.io.StringWriter
 import java.nio.charset.StandardCharsets
 import java.nio.file.FileVisitResult
 import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.Paths
 import java.nio.file.SimpleFileVisitor
+import java.nio.file.StandardCopyOption
+import java.nio.file.StandardOpenOption
 import java.nio.file.attribute.BasicFileAttributes
+import java.nio.file.attribute.PosixFilePermission
+import java.nio.file.attribute.PosixFilePermissions
+import javax.xml.XMLConstants
+import javax.xml.parsers.DocumentBuilderFactory
+import javax.xml.transform.OutputKeys
+import javax.xml.transform.TransformerFactory
+import javax.xml.transform.dom.DOMSource
+import javax.xml.transform.stream.StreamResult
 import kotlin.io.path.exists
 import kotlin.io.path.isDirectory
 import kotlin.io.path.isRegularFile
@@ -161,7 +178,7 @@ object BipMavenSettingsService {
         YonDevToolsPaths.ensureProjectMavenSettingsParent(workspaceRoot)
         if (!managedSettings.isRegularFile() && legacySettings.isRegularFile()) {
             val raw = Files.readString(legacySettings, StandardCharsets.UTF_8)
-            Files.writeString(managedSettings, raw, StandardCharsets.UTF_8)
+            writeSettingsAtomically(managedSettings, raw)
         }
         upgradeExistingSettingsInPlace(managedSettings)
         return managedSettings
@@ -239,8 +256,7 @@ object BipMavenSettingsService {
         }
         val upgradedSchema = sanitizedXml.contains("SETTINGS/1.2.0") && !rawXml.contains("SETTINGS/1.2.0")
         ensureWorkDirGitignoreIfInsideWorkDir(managedFallbackTarget)
-        Files.createDirectories(managedFallbackTarget.parent)
-        Files.writeString(managedFallbackTarget, sanitizedXml, StandardCharsets.UTF_8)
+        writeSettingsAtomically(managedFallbackTarget, sanitizedXml)
         refreshSettingsInVfs(managedFallbackTarget)
         return SanitizedRootSettings(
             effectiveSettingsPath = managedFallbackTarget,
@@ -385,7 +401,7 @@ object BipMavenSettingsService {
             updated = upgradeSettingsSchemaTo120(updated)
         }
         if (updated != raw) {
-            Files.writeString(settingsFile, updated, StandardCharsets.UTF_8)
+            writeSettingsAtomically(settingsFile, updated)
             refreshSettingsInVfs(settingsFile)
             return true
         }
@@ -512,6 +528,7 @@ object BipMavenSettingsService {
     }
 
     @JvmStatic
+    @Throws(BusinessException::class)
     internal fun updateJfrogServerCredentialsInXml(
         xmlContent: String,
         username: String?,
@@ -519,51 +536,230 @@ object BipMavenSettingsService {
     ): String {
         val cleanUser = username?.trim().orEmpty()
         val cleanPass = password.orEmpty()
-        val serverBlockRegex = Regex("(?s)<server\\b[^>]*>.*?</server>")
-        val idTagRegex = Regex("(?s)<id>\\s*jfrog\\s*</id>")
-        val usernameLineRegex = Regex("(?m)^[ \\t]*<username>.*?</username>[ \\t]*\\r?\\n?")
-        val passwordLineRegex = Regex("(?m)^[ \\t]*<password>.*?</password>[ \\t]*\\r?\\n?")
+        val doc = parseMavenSettingsXml(xmlContent)
+        val root = doc.documentElement
+            ?: throw BusinessException("托管 Maven settings.xml 缺少根节点，已保留原文件")
+        if (localElementName(root) != "settings") {
+            throw BusinessException("托管 Maven settings.xml 根节点不是 <settings>，已保留原文件")
+        }
 
-        return serverBlockRegex.replace(xmlContent) { match ->
-            val block = match.value
-            if (!idTagRegex.containsMatchIn(block)) {
-                return@replace block
-            }
-            val idMatch = idTagRegex.find(block) ?: return@replace block
-            val indentMatch = Regex("(?m)^([ \\t]*)<id>\\s*jfrog\\s*</id>").find(block)
-            val indent = indentMatch?.groupValues?.get(1) ?: "            "
-            val stripped = block
-                .replace(usernameLineRegex, "")
-                .replace(passwordLineRegex, "")
+        var matchedServers = 0
+        var mutated = false
+        for (serversElem in directChildElements(root, "servers")) {
+            for (serverElem in directChildElements(serversElem, "server")) {
+                val idElem = directChildElements(serverElem, "id").firstOrNull() ?: continue
+                if (idElem.textContent.trim() != "jfrog") {
+                    continue
+                }
+                matchedServers++
+                val existingUsers = directChildElements(serverElem, "username")
+                val existingPasses = directChildElements(serverElem, "password")
+                val currentUserMatches = if (cleanUser.isEmpty()) {
+                    existingUsers.isEmpty()
+                } else {
+                    existingUsers.size == 1 && existingUsers[0].textContent == cleanUser
+                }
+                val currentPassMatches = if (cleanPass.isEmpty()) {
+                    existingPasses.isEmpty()
+                } else {
+                    existingPasses.size == 1 && existingPasses[0].textContent == cleanPass
+                }
+                if (currentUserMatches && currentPassMatches) {
+                    continue
+                }
 
-            if (cleanUser.isEmpty() && cleanPass.isEmpty()) {
-                return@replace stripped
-            }
-            val authLines = buildString {
+                // Remove every direct <username> / <password> element (and trailing whitespace-only text sibling)
+                for (elem in existingUsers + existingPasses) {
+                    removeElementWithAdjacentIndent(serverElem, elem)
+                }
+
+                val nsUri = serverElem.namespaceURI
+                val indent = detectChildIndent(serverElem, idElem)
+                var insertAfter: Node = idElem
                 if (cleanUser.isNotEmpty()) {
-                    append('\n').append(indent).append("<username>")
-                        .append(StringUtil.escapeXmlEntities(cleanUser)).append("</username>")
+                    val userElem = createChildElement(doc, nsUri, "username", cleanUser)
+                    insertAfter = insertElementAfterWithIndent(doc, serverElem, insertAfter, userElem, indent)
                 }
                 if (cleanPass.isNotEmpty()) {
-                    append('\n').append(indent).append("<password>")
-                        .append(StringUtil.escapeXmlEntities(cleanPass)).append("</password>")
+                    val passElem = createChildElement(doc, nsUri, "password", cleanPass)
+                    insertElementAfterWithIndent(doc, serverElem, insertAfter, passElem, indent)
                 }
+                mutated = true
             }
-            val strippedIdMatch = idTagRegex.find(stripped) ?: return@replace stripped
-            stripped.substring(0, strippedIdMatch.range.last + 1) +
-                authLines +
-                stripped.substring(strippedIdMatch.range.last + 1)
+        }
+        if (matchedServers == 0 || !mutated) {
+            return xmlContent
+        }
+
+        val serialized = serializeMavenSettingsXml(doc, includeXmlDeclaration = xmlContent.trimStart().startsWith("<?xml"))
+        verifyUpdatedJfrogCredentials(serialized, cleanUser, cleanPass)
+        return serialized
+    }
+
+    @Throws(BusinessException::class)
+    private fun parseMavenSettingsXml(xmlContent: String): Document {
+        return try {
+            val factory = DocumentBuilderFactory.newInstance().apply {
+                isNamespaceAware = true
+                isIgnoringComments = false
+                isExpandEntityReferences = false
+                setFeature(XMLConstants.FEATURE_SECURE_PROCESSING, true)
+                setFeature("http://apache.org/xml/features/disallow-doctype-decl", true)
+                setFeature("http://xml.org/sax/features/external-general-entities", false)
+                setFeature("http://xml.org/sax/features/external-parameter-entities", false)
+                setFeature("http://apache.org/xml/features/nonvalidating/load-external-dtd", false)
+            }
+            factory.newDocumentBuilder().parse(InputSource(StringReader(xmlContent)))
+        } catch (e: Exception) {
+            throw BusinessException("解析托管 Maven settings.xml 失败，已保留原文件: ${e.message}", e)
         }
     }
+
+    private fun localElementName(elem: Element): String =
+        elem.localName ?: elem.tagName.substringAfter(':')
+
+    private fun directChildElements(parent: Element, expectedLocalName: String): List<Element> {
+        val result = ArrayList<Element>()
+        var node: Node? = parent.firstChild
+        while (node != null) {
+            if (node.nodeType == Node.ELEMENT_NODE) {
+                val elem = node as Element
+                if (localElementName(elem) == expectedLocalName) {
+                    result.add(elem)
+                }
+            }
+            node = node.nextSibling
+        }
+        return result
+    }
+
+    private fun removeElementWithAdjacentIndent(parent: Element, elem: Element) {
+        val prev = elem.previousSibling
+        if (prev != null && prev.nodeType == Node.TEXT_NODE) {
+            val text = prev.textContent.orEmpty()
+            if (text.isBlank() && text.contains('\n')) {
+                parent.removeChild(prev)
+            }
+        }
+        parent.removeChild(elem)
+    }
+
+    private fun detectChildIndent(parent: Element, referenceElem: Element): String? {
+        val prev = referenceElem.previousSibling
+        if (prev != null && prev.nodeType == Node.TEXT_NODE) {
+            val text = prev.textContent.orEmpty()
+            val nl = text.lastIndexOf('\n')
+            if (nl >= 0) {
+                return text.substring(nl)
+            }
+        }
+        return null
+    }
+
+    private fun createChildElement(doc: Document, nsUri: String?, name: String, value: String): Element {
+        val elem = if (nsUri.isNullOrBlank()) {
+            doc.createElement(name)
+        } else {
+            doc.createElementNS(nsUri, name)
+        }
+        elem.textContent = value
+        return elem
+    }
+
+    private fun insertElementAfterWithIndent(
+        doc: Document,
+        parent: Element,
+        anchor: Node,
+        newElem: Element,
+        indent: String?
+    ): Element {
+        val next = anchor.nextSibling
+        if (indent != null) {
+            parent.insertBefore(doc.createTextNode(indent), next)
+        }
+        parent.insertBefore(newElem, next)
+        return newElem
+    }
+
+    private fun serializeMavenSettingsXml(doc: Document, includeXmlDeclaration: Boolean): String {
+        val tf = TransformerFactory.newInstance()
+        runCatching { tf.setFeature(XMLConstants.FEATURE_SECURE_PROCESSING, true) }
+        val transformer = tf.newTransformer()
+        transformer.setOutputProperty(OutputKeys.OMIT_XML_DECLARATION, if (includeXmlDeclaration) "no" else "yes")
+        transformer.setOutputProperty(OutputKeys.ENCODING, "UTF-8")
+        val writer = StringWriter()
+        transformer.transform(DOMSource(doc), StreamResult(writer))
+        return writer.toString()
+    }
+
+    @Throws(BusinessException::class)
+    private fun verifyUpdatedJfrogCredentials(xmlContent: String, expectedUser: String, expectedPass: String) {
+        val reparsed = parseMavenSettingsXml(xmlContent)
+        val root = reparsed.documentElement ?: throw BusinessException("校验更新后的 Maven settings.xml 失败：缺少根节点")
+        for (serversElem in directChildElements(root, "servers")) {
+            for (serverElem in directChildElements(serversElem, "server")) {
+                val idElem = directChildElements(serverElem, "id").firstOrNull() ?: continue
+                if (idElem.textContent.trim() != "jfrog") continue
+                val users = directChildElements(serverElem, "username")
+                val passes = directChildElements(serverElem, "password")
+                val userOk = if (expectedUser.isEmpty()) users.isEmpty() else users.size == 1 && users[0].textContent == expectedUser
+                val passOk = if (expectedPass.isEmpty()) passes.isEmpty() else passes.size == 1 && passes[0].textContent == expectedPass
+                if (!userOk || !passOk) {
+                    throw BusinessException("校验更新后的 Maven settings.xml 失败：jfrog 服务器凭据节点未达预期状态")
+                }
+            }
+        }
+    }
+
+    private val OWNER_ONLY_FILE_PERMS: Set<PosixFilePermission> =
+        PosixFilePermissions.fromString("rw-------")
 
     private fun writeSettingsAtomically(targetPath: Path, content: String) {
         val normTarget = targetPath.toAbsolutePath().normalize()
         val parent = normTarget.parent ?: throw IllegalStateException("无效 Maven settings 路径: $targetPath")
         Files.createDirectories(parent)
+
+        val supportsPosix = runCatching {
+            Files.getFileStore(parent).supportsFileAttributeView("posix")
+        }.getOrDefault(false)
+        val existingPerms = if (supportsPosix && Files.isRegularFile(normTarget)) {
+            runCatching { Files.getPosixFilePermissions(normTarget) }.getOrNull()
+        } else {
+            null
+        }
+        // Always enforce at most 0600 on managed settings files (never widen existing 0600 to 0644)
+        val desiredPerms = if (existingPerms != null) {
+            val intersected = existingPerms.intersect(OWNER_ONLY_FILE_PERMS)
+            if (PosixFilePermission.OWNER_READ in intersected && PosixFilePermission.OWNER_WRITE in intersected) {
+                intersected
+            } else {
+                OWNER_ONLY_FILE_PERMS
+            }
+        } else {
+            OWNER_ONLY_FILE_PERMS
+        }
+
         val tmp = parent.resolve(".${normTarget.fileName}.${java.util.UUID.randomUUID().toString().take(8)}.tmp")
         try {
-            Files.writeString(tmp, content, StandardCharsets.UTF_8)
-            Files.move(tmp, normTarget, java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+            if (supportsPosix) {
+                Files.createFile(tmp, PosixFilePermissions.asFileAttribute(desiredPerms))
+            } else {
+                Files.createFile(tmp)
+            }
+            Files.writeString(
+                tmp,
+                content,
+                StandardCharsets.UTF_8,
+                StandardOpenOption.WRITE,
+                StandardOpenOption.TRUNCATE_EXISTING
+            )
+            if (supportsPosix) {
+                runCatching { Files.setPosixFilePermissions(tmp, desiredPerms) }
+            }
+            Files.move(tmp, normTarget, StandardCopyOption.REPLACE_EXISTING)
+            if (supportsPosix) {
+                runCatching { Files.setPosixFilePermissions(normTarget, desiredPerms) }
+            }
         } finally {
             Files.deleteIfExists(tmp)
         }

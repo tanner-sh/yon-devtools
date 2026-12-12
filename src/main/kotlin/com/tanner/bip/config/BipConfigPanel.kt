@@ -144,6 +144,10 @@ class BipConfigPanel(private val project: Project) : Disposable {
     private var loadedManualCookieValue: String = ""
     private var manualCookieBoundFieldOrigin: String = ""
     private var manualCookieTypedForCurrentOrigin: Boolean = false
+    private var loadedAccessKey: String = ""
+    private var loadedAccessSecretValue: String = ""
+    private var accessSecretBoundFieldKey: String = ""
+    private var accessSecretTypedForCurrentKey: Boolean = false
 
     init {
         component = panel {
@@ -248,6 +252,38 @@ class BipConfigPanel(private val project: Project) : Disposable {
             }
         }
         allTextComponents().forEach { it.document.addDocumentListener(adapter) }
+        accessSecretField.document.addDocumentListener(object : DocumentAdapter() {
+            override fun textChanged(e: DocumentEvent) {
+                if (!suppressModifyTracking) {
+                    accessSecretBoundFieldKey = accessKeyField.text.trim()
+                    accessSecretTypedForCurrentKey = true
+                }
+            }
+        })
+        accessKeyField.document.addDocumentListener(object : DocumentAdapter() {
+            override fun textChanged(e: DocumentEvent) {
+                if (!suppressModifyTracking) {
+                    val liveAk = accessKeyField.text.trim()
+                    if (liveAk != accessSecretBoundFieldKey) {
+                        // AccessKey changed -> reload the target AK's own stored secret (blank if unsaved)
+                        // so a previous AK's secret loaded or typed in the form can NEVER overwrite another AK!
+                        val existingForTarget = if (liveAk.isNotEmpty()) {
+                            BipCredentialStore.getAccessSecretForKey(project, liveAk)
+                        } else {
+                            ""
+                        }
+                        suppressModifyTracking = true
+                        try {
+                            accessSecretField.text = existingForTarget
+                        } finally {
+                            suppressModifyTracking = false
+                        }
+                        accessSecretBoundFieldKey = liveAk
+                        accessSecretTypedForCurrentKey = false
+                    }
+                }
+            }
+        })
         manualCookieField.document.addDocumentListener(object : DocumentAdapter() {
             override fun textChanged(e: DocumentEvent) {
                 if (!suppressModifyTracking) {
@@ -457,7 +493,10 @@ class BipConfigPanel(private val project: Project) : Disposable {
         settings.yprCtlCustomJarPath = candidateYprCtlCustomJar
 
         // Phase 3: Persist credentials, sync managed Maven settings, and clean up obsolete sessions
-        BipCredentialStore.setAccessSecret(project, settings.accessKey, candidateAccessSecret)
+        applyAccessSecretRespectingKeyChange(
+            newAccessKey = settings.accessKey,
+            candidateAccessSecret = candidateAccessSecret
+        )
         BipCredentialStore.setMavenRepoCredentials(
             project,
             candidateMavenRepoUser,
@@ -517,6 +556,45 @@ class BipConfigPanel(private val project: Project) : Disposable {
         manualCookieTypedForCurrentOrigin = false
     }
 
+    /**
+     * Prevents an unmodified (or previously loaded) AccessSecret belonging to [loadedAccessKey] from ever
+     * overwriting another AK's existing secret when the user switches `accessKeyField` and clicks Apply.
+     */
+    private fun applyAccessSecretRespectingKeyChange(
+        newAccessKey: String,
+        candidateAccessSecret: String
+    ) {
+        val akChanged = loadedAccessKey != newAccessKey
+        val editedSpecificallyForNewKey = accessSecretTypedForCurrentKey &&
+            accessSecretBoundFieldKey == newAccessKey &&
+            (!akChanged || candidateAccessSecret != loadedAccessSecretValue)
+
+        val resolvedSecret: String
+        if (editedSpecificallyForNewKey) {
+            BipCredentialStore.setAccessSecret(project, newAccessKey, candidateAccessSecret)
+            resolvedSecret = candidateAccessSecret
+        } else if (akChanged) {
+            BipCredentialStore.bindDefaultAccessSecretToKey(project, newAccessKey)
+            resolvedSecret = if (newAccessKey.isNotEmpty()) {
+                BipCredentialStore.getAccessSecretForKey(project, newAccessKey)
+            } else {
+                ""
+            }
+            suppressModifyTracking = true
+            try {
+                accessSecretField.text = resolvedSecret
+            } finally {
+                suppressModifyTracking = false
+            }
+        } else {
+            resolvedSecret = loadedAccessSecretValue
+        }
+        loadedAccessKey = newAccessKey
+        loadedAccessSecretValue = resolvedSecret
+        accessSecretBoundFieldKey = newAccessKey
+        accessSecretTypedForCurrentKey = false
+    }
+
     fun reset() {
         suppressModifyTracking = true
         try {
@@ -527,8 +605,18 @@ class BipConfigPanel(private val project: Project) : Disposable {
             ymsCloudUrlField.text = s.ymsCloudUrl
             yprUrlField.text = s.yprUrl
             envCodeField.text = s.envCode.ifBlank { "dev" }
+            val currentAk = s.accessKey.trim()
+            val storedSecret = if (currentAk.isNotEmpty()) {
+                BipCredentialStore.getAccessSecretForKey(project, currentAk)
+            } else {
+                BipCredentialStore.getAccessSecret(project)
+            }
             accessKeyField.text = s.accessKey
-            accessSecretField.text = BipCredentialStore.getAccessSecret(project)
+            accessSecretField.text = storedSecret
+            loadedAccessKey = currentAk
+            loadedAccessSecretValue = storedSecret
+            accessSecretBoundFieldKey = currentAk
+            accessSecretTypedForCurrentKey = false
             ymsHomeBrowseField.text = s.ymsHomePath
             ymsVersionField.text = s.ymsVersion
             ymsPluginVersionField.text = s.ymsModulePluginVersion.ifBlank { "8.3.1-SNAPSHOT" }

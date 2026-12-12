@@ -520,7 +520,7 @@ object YprArtifactCollector {
         }
     }
 
-    private data class StagedReplacement(
+    internal data class StagedReplacement(
         val stagedTmp: Path,
         val target: Path,
         val isDirectory: Boolean
@@ -532,15 +532,39 @@ object YprArtifactCollector {
         val isDirectory: Boolean
     )
 
+    internal interface BatchFsOps {
+        fun move(source: Path, target: Path)
+        fun deleteTree(target: Path): Boolean
+
+        companion object {
+            val DEFAULT: BatchFsOps = object : BatchFsOps {
+                override fun move(source: Path, target: Path) {
+                    Files.move(source, target, StandardCopyOption.REPLACE_EXISTING)
+                }
+
+                override fun deleteTree(target: Path): Boolean {
+                    if (!Files.exists(target, java.nio.file.LinkOption.NOFOLLOW_LINKS)) return true
+                    if (Files.isDirectory(target, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+                        YonDevToolsPaths.deleteRecursivelyQuietly(target)
+                    } else {
+                        Files.deleteIfExists(target)
+                    }
+                    return !Files.exists(target, java.nio.file.LinkOption.NOFOLLOW_LINKS)
+                }
+            }
+        }
+    }
+
     /**
      * Atomically commits a batch of pre-staged `.tmp` files and/or directories into their final destinations.
-     * If ANY move fails mid-batch, every previously committed item is rolled back in reverse order
-     * (newly created items are deleted; replaced items are restored from their `.bak` siblings).
-     * Backups are deleted ONLY after the entire batch succeeds.
+     * Registers each item BEFORE moving `stagedTmp -> target` (immediately after moving any existing target to `.bak`),
+     * so if ANY move fails mid-batch—even when restoring the current item itself also fails—every rollback failure and
+     * every preserved backup path is verified and reported cleanly.
      */
     @Throws(BusinessException::class)
-    private fun commitBatchReplacementsAtomically(
-        stagedItems: List<StagedReplacement>
+    internal fun commitBatchReplacementsAtomically(
+        stagedItems: List<StagedReplacement>,
+        fsOps: BatchFsOps = BatchFsOps.DEFAULT
     ) {
         val committed = ArrayList<CommittedReplacement>(stagedItems.size)
         try {
@@ -558,37 +582,42 @@ object YprArtifactCollector {
                         throw BusinessException("目标目录路径被普通文件占用，无法替换: $normTarget")
                     }
                     val bak = parent.resolve(".${normTarget.fileName}.bak-${System.nanoTime()}-${UUID.randomUUID().toString().take(6)}")
-                    Files.move(normTarget, bak, StandardCopyOption.REPLACE_EXISTING)
+                    fsOps.move(normTarget, bak)
                     backupOld = bak
                 }
+                // Register recovery state IMMEDIATELY once original target has been moved aside (or before creating new target)
+                committed.add(CommittedReplacement(target = normTarget, backup = backupOld, isDirectory = item.isDirectory))
                 try {
-                    Files.move(item.stagedTmp, normTarget, StandardCopyOption.REPLACE_EXISTING)
+                    fsOps.move(item.stagedTmp, normTarget)
                 } catch (moveErr: Exception) {
-                    if (backupOld != null && Files.exists(backupOld, java.nio.file.LinkOption.NOFOLLOW_LINKS) &&
-                        !Files.exists(normTarget, java.nio.file.LinkOption.NOFOLLOW_LINKS)
-                    ) {
-                        runCatching { Files.move(backupOld, normTarget, StandardCopyOption.REPLACE_EXISTING) }
-                    }
                     throw BusinessException("提交目标失败 ($normTarget): ${moveErr.message}", moveErr)
                 }
-                committed.add(CommittedReplacement(target = normTarget, backup = backupOld, isDirectory = item.isDirectory))
             }
         } catch (err: Throwable) {
             val rollbackFailures = ArrayList<String>()
             for (entry in committed.asReversed()) {
                 try {
                     if (Files.exists(entry.target, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
-                        if (Files.isDirectory(entry.target, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
-                            YonDevToolsPaths.deleteRecursivelyQuietly(entry.target)
-                        } else {
-                            Files.deleteIfExists(entry.target)
+                        val deleted = fsOps.deleteTree(entry.target)
+                        if (!deleted || Files.exists(entry.target, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+                            val bakHint = entry.backup?.let { "（原备份保留于 $it）" } ?: ""
+                            rollbackFailures.add("未能清理失败目标 ${entry.target}$bakHint")
+                            continue
                         }
                     }
-                    if (entry.backup != null && Files.exists(entry.backup, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
-                        Files.move(entry.backup, entry.target, StandardCopyOption.REPLACE_EXISTING)
+                    if (entry.backup != null) {
+                        if (!Files.exists(entry.backup, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+                            rollbackFailures.add("${entry.target} 的备份已缺失 (${entry.backup})")
+                        } else {
+                            fsOps.move(entry.backup, entry.target)
+                            if (!Files.exists(entry.target, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+                                rollbackFailures.add("${entry.target} 还原后未就位（请检查 ${entry.backup}）")
+                            }
+                        }
                     }
                 } catch (rbErr: Exception) {
-                    rollbackFailures.add("${entry.target} (备份保留于 ${entry.backup}): ${rbErr.message}")
+                    val bakHint = entry.backup?.let { " (备份保留于 $it)" } ?: ""
+                    rollbackFailures.add("${entry.target}$bakHint: ${rbErr.message}")
                 }
             }
             if (rollbackFailures.isNotEmpty()) {
@@ -603,11 +632,7 @@ object YprArtifactCollector {
         } finally {
             for (item in stagedItems) {
                 if (Files.exists(item.stagedTmp, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
-                    if (Files.isDirectory(item.stagedTmp, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
-                        YonDevToolsPaths.deleteRecursivelyQuietly(item.stagedTmp)
-                    } else {
-                        runCatching { Files.deleteIfExists(item.stagedTmp) }
-                    }
+                    runCatching { fsOps.deleteTree(item.stagedTmp) }
                 }
             }
         }
@@ -615,11 +640,7 @@ object YprArtifactCollector {
         for (entry in committed) {
             entry.backup?.let { bak ->
                 if (Files.exists(bak, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
-                    if (Files.isDirectory(bak, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
-                        YonDevToolsPaths.deleteRecursivelyQuietly(bak)
-                    } else {
-                        runCatching { Files.deleteIfExists(bak) }
-                    }
+                    runCatching { fsOps.deleteTree(bak) }
                 }
             }
         }
@@ -734,7 +755,8 @@ object YprArtifactCollector {
         val normalizedInStaging = YprDiscArchiveNormalizer.normalizeProducedArchives(
             producedArchives = producedArchivesInStaging,
             discDirectory = stagingDiscDir,
-            indicator = indicator
+            indicator = indicator,
+            expectedModuleCodes = selectedModuleCodes
         )
         if (normalizedInStaging.isEmpty()) {
             throw BusinessException("标准化后未产出有效制盘归档，已中止发布")
@@ -875,12 +897,20 @@ object YprArtifactCollector {
         targetDir: Path,
         fileFilter: ((Path) -> Boolean)? = null
     ) {
-        Files.createDirectories(targetDir)
-        Files.walkFileTree(sourceDir, object : SimpleFileVisitor<Path>() {
+        val normSource = sourceDir.toAbsolutePath().normalize()
+        val normTarget = targetDir.toAbsolutePath().normalize()
+        Files.createDirectories(normTarget)
+        Files.walkFileTree(normSource, emptySet(), Int.MAX_VALUE, object : SimpleFileVisitor<Path>() {
             override fun preVisitDirectory(dir: Path, attrs: BasicFileAttributes): FileVisitResult {
+                if (Files.isSymbolicLink(dir)) {
+                    if (fileFilter == null) {
+                        preserveSafeRelativeSymlink(normSource, normTarget, dir)
+                    }
+                    return FileVisitResult.SKIP_SUBTREE
+                }
                 if (fileFilter == null) {
-                    val rel = sourceDir.relativize(dir)
-                    Files.createDirectories(targetDir.resolve(rel))
+                    val rel = normSource.relativize(dir)
+                    Files.createDirectories(normTarget.resolve(rel))
                 }
                 return FileVisitResult.CONTINUE
             }
@@ -888,8 +918,12 @@ object YprArtifactCollector {
             override fun visitFile(file: Path, attrs: BasicFileAttributes): FileVisitResult {
                 if (file.fileName?.toString() == ".DS_Store") return FileVisitResult.CONTINUE
                 if (fileFilter != null && !fileFilter(file)) return FileVisitResult.CONTINUE
-                val rel = sourceDir.relativize(file)
-                val dest = targetDir.resolve(rel)
+                if (Files.isSymbolicLink(file)) {
+                    preserveSafeRelativeSymlink(normSource, normTarget, file)
+                    return FileVisitResult.CONTINUE
+                }
+                val rel = normSource.relativize(file)
+                val dest = normTarget.resolve(rel)
                 Files.createDirectories(dest.parent)
                 Files.deleteIfExists(dest)
                 try {
@@ -932,21 +966,50 @@ object YprArtifactCollector {
         }
     }
     private fun copyDirectoryTree(sourceDir: Path, targetDir: Path) {
-        Files.walkFileTree(sourceDir, object : SimpleFileVisitor<Path>() {
+        val normSource = sourceDir.toAbsolutePath().normalize()
+        val normTarget = targetDir.toAbsolutePath().normalize()
+        Files.walkFileTree(normSource, emptySet(), Int.MAX_VALUE, object : SimpleFileVisitor<Path>() {
             override fun preVisitDirectory(dir: Path, attrs: BasicFileAttributes): FileVisitResult {
-                val rel = sourceDir.relativize(dir)
-                Files.createDirectories(targetDir.resolve(rel))
+                if (Files.isSymbolicLink(dir)) {
+                    preserveSafeRelativeSymlink(normSource, normTarget, dir)
+                    return FileVisitResult.SKIP_SUBTREE
+                }
+                val rel = normSource.relativize(dir)
+                Files.createDirectories(normTarget.resolve(rel))
                 return FileVisitResult.CONTINUE
             }
 
             override fun visitFile(file: Path, attrs: BasicFileAttributes): FileVisitResult {
                 if (file.fileName?.toString() == ".DS_Store") return FileVisitResult.CONTINUE
-                val rel = sourceDir.relativize(file)
-                val dest = targetDir.resolve(rel)
+                if (Files.isSymbolicLink(file)) {
+                    preserveSafeRelativeSymlink(normSource, normTarget, file)
+                    return FileVisitResult.CONTINUE
+                }
+                val rel = normSource.relativize(file)
+                val dest = normTarget.resolve(rel)
                 copyFileAtomicallyUnlinking(file, dest)
                 return FileVisitResult.CONTINUE
             }
         })
+    }
+
+    private fun preserveSafeRelativeSymlink(sourceRoot: Path, targetRoot: Path, symlinkPath: Path) {
+        val linkTarget = Files.readSymbolicLink(symlinkPath)
+        if (linkTarget.isAbsolute) {
+            throw BusinessException("目录包含绝对路径符号链接，已中止同步以保护源盘: $symlinkPath -> $linkTarget")
+        }
+        val resolvedTarget = symlinkPath.parent.resolve(linkTarget).normalize()
+        if (!resolvedTarget.startsWith(sourceRoot)) {
+            throw BusinessException("目录包含越界符号链接，已中止同步以保护源盘: $symlinkPath -> $linkTarget")
+        }
+        val rel = sourceRoot.relativize(symlinkPath)
+        val dest = targetRoot.resolve(rel).normalize()
+        if (!dest.startsWith(targetRoot)) {
+            throw BusinessException("非法的符号链接目标路径: $rel")
+        }
+        dest.parent?.let { Files.createDirectories(it) }
+        Files.deleteIfExists(dest)
+        Files.createSymbolicLink(dest, linkTarget)
     }
 
     @JvmStatic
@@ -1817,17 +1880,33 @@ object YprArtifactCollector {
 
     @JvmStatic
     fun syncDatabaseScripts(sourceDbDir: Path, targetScriptsDir: Path): Int {
-        if (!sourceDbDir.exists() || !sourceDbDir.isDirectory()) {
+        val normSource = sourceDbDir.toAbsolutePath().normalize()
+        val normTarget = targetScriptsDir.toAbsolutePath().normalize()
+        if (!normSource.exists() || !normSource.isDirectory()) {
             return 0
         }
         var copied = 0
-        Files.walkFileTree(sourceDbDir, object : SimpleFileVisitor<Path>() {
+        Files.walkFileTree(normSource, emptySet(), Int.MAX_VALUE, object : SimpleFileVisitor<Path>() {
+            override fun preVisitDirectory(dir: Path, attrs: BasicFileAttributes): FileVisitResult {
+                if (Files.isSymbolicLink(dir)) {
+                    preserveSafeRelativeSymlink(normSource, normTarget, dir)
+                    copied++
+                    return FileVisitResult.SKIP_SUBTREE
+                }
+                return FileVisitResult.CONTINUE
+            }
+
             override fun visitFile(file: Path, attrs: BasicFileAttributes): FileVisitResult {
                 if (file.fileName?.toString() == ".DS_Store") {
                     return FileVisitResult.CONTINUE
                 }
-                val rel = sourceDbDir.relativize(file)
-                val dest = targetScriptsDir.resolve(rel)
+                if (Files.isSymbolicLink(file)) {
+                    preserveSafeRelativeSymlink(normSource, normTarget, file)
+                    copied++
+                    return FileVisitResult.CONTINUE
+                }
+                val rel = normSource.relativize(file)
+                val dest = normTarget.resolve(rel)
                 copyFileAtomicallyUnlinking(file, dest)
                 copied++
                 return FileVisitResult.CONTINUE

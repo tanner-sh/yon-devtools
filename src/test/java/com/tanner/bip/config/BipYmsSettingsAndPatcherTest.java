@@ -143,4 +143,57 @@ public class BipYmsSettingsAndPatcherTest extends BasePlatformTestCase {
             state.setServerBindAddressPattern("");
         }
     }
+
+    public void testSwitchingAccessKeyRetainsTargetSecretAndDefaultReadRespectsBoundKey() throws Exception {
+        Project project = getProject();
+        BipProjectSettings.State state = BipProjectSettings.getInstance(project).getState();
+        String prevAk = state.getAccessKey();
+        BipConfigPanel panel = null;
+        try {
+            state.setAccessKey("ak-A");
+            BipCredentialStore.setAccessSecret(project, "ak-A", "sk-A-secret");
+            assertTrue(BipCredentialStore.setAccessSecretForKey(project, "ak-B", "sk-B-secret"));
+            BipCredentialStore.setAccessSecretForKey(project, "ak-C", "");
+
+            panel = new BipConfigPanel(project);
+            assertEquals("sk-A-secret", new String(panel.getAccessSecretField().getPassword()));
+
+            // 1. Switch AK from ak-A to ak-B without editing secret -> ak-B's existing secret MUST be retained, never overwritten by sk-A!
+            panel.getAccessKeyField().setText("ak-B");
+            assertEquals("sk-B-secret", new String(panel.getAccessSecretField().getPassword()));
+            panel.apply();
+
+            assertEquals("ak-B", state.getAccessKey());
+            assertEquals("sk-B-secret", BipCredentialStore.getAccessSecretForKey(project, "ak-B"));
+            assertEquals("sk-B-secret", BipCredentialStore.getAccessSecret(project));
+            assertEquals("sk-A-secret", BipCredentialStore.getAccessSecretForKey(project, "ak-A"));
+
+            // 2. Switch AK from ak-B to unsaved ak-C -> secret field clears, and default getAccessSecret(project) returns empty!
+            panel.getAccessKeyField().setText("ak-C");
+            assertEquals("", new String(panel.getAccessSecretField().getPassword()));
+            panel.apply();
+
+            assertEquals("ak-C", state.getAccessKey());
+            assertEquals("", BipCredentialStore.getAccessSecretForKey(project, "ak-C"));
+            assertEquals(
+                    "Default getAccessSecret(project) used by YMS launch MUST NOT leak previous AK's secret",
+                    "",
+                    BipCredentialStore.getAccessSecret(project)
+            );
+            assertEquals("sk-A-secret", BipCredentialStore.getAccessSecretForKey(project, "ak-A"));
+            assertEquals("sk-B-secret", BipCredentialStore.getAccessSecretForKey(project, "ak-B"));
+
+            // 3. Switch back to ak-A -> restores ak-A's secret cleanly
+            panel.getAccessKeyField().setText("ak-A");
+            panel.apply();
+            assertEquals("sk-A-secret", BipCredentialStore.getAccessSecret(project));
+        } finally {
+            if (panel != null) panel.dispose();
+            BipCredentialStore.setAccessSecret(project, "", "");
+            BipCredentialStore.setAccessSecretForKey(project, "ak-A", "");
+            BipCredentialStore.setAccessSecretForKey(project, "ak-B", "");
+            BipCredentialStore.setAccessSecretForKey(project, "ak-C", "");
+            state.setAccessKey(prevAk);
+        }
+    }
 }

@@ -889,4 +889,75 @@ public class YprArtifactCollectorAndCtlTest {
                 () -> YprArtifactCollector.packageFrontendBuildOutput(emptyFeDir, "empty-fe", discDir, "empty")
         );
     }
+
+    @Test
+    public void preservesRelativeScriptSymlinksAndReportsCurrentItemRestoreFailures() throws Exception {
+        // R8: Updating scripts/demo/new.sql must preserve unrelated relative symlink scripts/local/alias.sql -> common.sql
+        Path staging = tempFolder.newFolder("ypr-symlink-staging").toPath();
+        Path source = tempFolder.newFolder("ypr-symlink-source").toPath();
+
+        Path localScripts = Files.createDirectories(source.resolve("scripts/local"));
+        Path commonSql = Files.writeString(localScripts.resolve("common.sql"), "SELECT 'v1';", StandardCharsets.UTF_8);
+        Path aliasLink = localScripts.resolve("alias.sql");
+        Files.createSymbolicLink(aliasLink, java.nio.file.Paths.get("common.sql"));
+
+        Path newStagedScript = Files.createDirectories(staging.resolve("scripts/demo")).resolve("new.sql");
+        Files.writeString(newStagedScript, "SELECT 'new';", StandardCharsets.UTF_8);
+
+        YprArtifactCollector.syncSelectedStagedArtifactsToSourceDisc(staging, source, List.of(), true);
+
+        Path syncedAlias = source.resolve("scripts/local/alias.sql");
+        assertTrue("Unrelated relative symlink must remain a symlink after scripts sync", Files.isSymbolicLink(syncedAlias));
+        assertEquals(java.nio.file.Paths.get("common.sql"), Files.readSymbolicLink(syncedAlias));
+        Files.writeString(commonSql, "SELECT 'v2';", StandardCharsets.UTF_8);
+        assertEquals("Updates to common.sql must stay visible through alias.sql symlink",
+                "SELECT 'v2';", Files.readString(syncedAlias, StandardCharsets.UTF_8));
+        assertEquals("SELECT 'new';", Files.readString(source.resolve("scripts/demo/new.sql"), StandardCharsets.UTF_8));
+
+        // R9: When current item move fails AND immediate restore of its backup also fails, BusinessException MUST report the backup path!
+        Path txDir = tempFolder.newFolder("ypr-r9-double-fault").toPath();
+        Path target = Files.writeString(txDir.resolve("a.tar.gz"), "old-a", StandardCharsets.UTF_8);
+        Path stagedTmp = Files.writeString(txDir.resolve(".a.tar.gz.tmp"), "new-a", StandardCharsets.UTF_8);
+
+        YprArtifactCollector.BatchFsOps doubleFaultOps = new YprArtifactCollector.BatchFsOps() {
+            private int moveCalls = 0;
+
+            @Override
+            public void move(Path src, Path dst) {
+                moveCalls++;
+                if (moveCalls == 1) {
+                    // 1st move: target -> backup succeeds
+                    try {
+                        Files.move(src, dst, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+                    } catch (java.io.IOException e) {
+                        throw new RuntimeException(e);
+                    }
+                } else if (moveCalls == 2) {
+                    // 2nd move: stagedTmp -> target fails
+                    throw new RuntimeException("simulated commit move failure");
+                } else {
+                    // 3rd move: rollback backup -> target ALSO fails!
+                    throw new RuntimeException("simulated restore failure");
+                }
+            }
+
+            @Override
+            public boolean deleteTree(Path t) {
+                return YprArtifactCollector.BatchFsOps.Companion.getDEFAULT().deleteTree(t);
+            }
+        };
+
+        try {
+            YprArtifactCollector.INSTANCE.commitBatchReplacementsAtomically$yon_devtools(
+                    List.of(new YprArtifactCollector.StagedReplacement(stagedTmp, target, false)),
+                    doubleFaultOps
+            );
+            fail("Expected BusinessException on double-fault commit + restore failure");
+        } catch (BusinessException expected) {
+            assertTrue("Must report rollback failure rather than claiming full rollback: " + expected.getMessage(),
+                    expected.getMessage().contains("批量回滚部分失败"));
+            assertTrue("Must surface preserved .bak path for manual recovery: " + expected.getMessage(),
+                    expected.getMessage().contains(".a.tar.gz.bak-"));
+        }
+    }
 }
