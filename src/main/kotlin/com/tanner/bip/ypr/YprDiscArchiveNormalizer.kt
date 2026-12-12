@@ -371,24 +371,26 @@ object YprDiscArchiveNormalizer {
         val norm = relSlash.trimStart('/')
         if (norm.startsWith("Product/.index/")) return true
         if (norm.startsWith("Application/.index/")) return true
+        if (norm.startsWith("Patch/.index/")) return true
         val fileName = norm.substringAfterLast('/')
         if (fileName in IGNORED_PAYLOAD_SYSTEM_FILES || fileName.startsWith("._")) return true
-        if (norm.startsWith("Product/")) {
-            if (fileName == "README.md" || fileName == "ypr.xml" ||
-                (fileName.startsWith("ypr_") && fileName.endsWith(".xml")) ||
-                fileName == "standard.xml"
-            ) {
-                return true
-            }
-        }
-        if (norm.startsWith("Patch/")) {
-            if (fileName == "README.md" || fileName == "ypr.xml" ||
-                (fileName.startsWith("ypr_") && fileName.endsWith(".xml"))
-            ) {
-                return true
-            }
+        val isManifestOrDoc = fileName == "README.md" || fileName == "ypr.xml" ||
+            (fileName.startsWith("ypr_") && fileName.endsWith(".xml")) ||
+            fileName == "standard.xml"
+        if (isManifestOrDoc && (
+                norm.startsWith("Product/") ||
+                    norm.startsWith("Patch/") ||
+                    norm.startsWith("Application/")
+                )
+        ) {
+            return true
         }
         return false
+    }
+
+    private fun isBusinessPayloadFile(relSlash: String, fileSize: Long): Boolean {
+        if (fileSize <= 0L) return false
+        return !isGeneratedProductMetadataRelativePath(relSlash)
     }
 
     @Throws(BusinessException::class)
@@ -410,7 +412,7 @@ object YprDiscArchiveNormalizer {
             override fun visitFile(file: Path, attrs: BasicFileAttributes): FileVisitResult {
                 if (!attrs.isRegularFile) return FileVisitResult.CONTINUE
                 val rel = normBuild.relativize(file.toAbsolutePath().normalize()).toString().replace('\\', '/')
-                if (!isGeneratedProductMetadataRelativePath(rel)) {
+                if (isBusinessPayloadFile(rel, attrs.size())) {
                     businessPayloadCount++
                 }
                 return FileVisitResult.CONTINUE
@@ -426,7 +428,16 @@ object YprDiscArchiveNormalizer {
         if (productYpr != null && cleanExpected.isNotEmpty()) {
             val missingModules = cleanExpected.filter { modCode ->
                 val modDir = appRoot.resolve(modCode)
-                !modDir.isDirectory() || !hasNonMetadataPayloadUnder(normBuild, modDir)
+                if (!modDir.isDirectory()) return@filter true
+                val appYpr = findSingleYprXmlUnder(modDir)
+                if (appYpr != null) {
+                    val declaredCode = runCatching { childText(parseXml(appYpr).documentElement, "code") }
+                        .getOrDefault("")
+                    if (declaredCode.isNotBlank() && declaredCode != modCode) {
+                        return@filter true
+                    }
+                }
+                !hasNonMetadataPayloadUnder(normBuild, modDir)
             }
             if (missingModules.isNotEmpty()) {
                 throw BusinessException(
@@ -443,11 +454,7 @@ object YprDiscArchiveNormalizer {
             override fun visitFile(file: Path, attrs: BasicFileAttributes): FileVisitResult {
                 if (!attrs.isRegularFile) return FileVisitResult.CONTINUE
                 val rel = buildRoot.relativize(file.toAbsolutePath().normalize()).toString().replace('\\', '/')
-                val name = file.fileName?.toString().orEmpty()
-                if (name !in IGNORED_PAYLOAD_SYSTEM_FILES &&
-                    !name.startsWith("._") &&
-                    !rel.startsWith("Application/.index/")
-                ) {
+                if (isBusinessPayloadFile(rel, attrs.size())) {
                     found = true
                     return FileVisitResult.TERMINATE
                 }

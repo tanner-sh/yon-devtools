@@ -960,4 +960,133 @@ public class YprArtifactCollectorAndCtlTest {
                     expected.getMessage().contains(".a.tar.gz.bak-"));
         }
     }
+
+    @Test
+    public void rejectsTwoManifestEmptyProductDiscWhilePreservingOldPublishedDiscAndAllowingValidDeltaPatch() throws Exception {
+        Path root = tempFolder.newFolder("ypr-two-manifests").toPath();
+        Path disc = root.resolve("staging");
+        Path published = root.resolve("published");
+        Path existingArchive = Files.createDirectories(published.resolve("output/Product"))
+                .resolve("existing-good.tar.gz");
+        byte[] existingBytes = "original-published-disc-bytes".getBytes(StandardCharsets.UTF_8);
+        Files.write(existingArchive, existingBytes);
+
+        // 1. Only Product/ypr.xml and Application/app/.../ypr.xml (no WAR/resources/SQL) -> REJECTED!
+        Path src = root.resolve("raw");
+        Path prodXml = src.resolve("Product/c-bad/10405002507/20261212100000/c-bad_10405002507_20261212100000/ypr.xml");
+        Files.createDirectories(prodXml.getParent());
+        Files.writeString(
+                prodXml,
+                "<ypr><type>Product</type><code>c-bad</code><name>empty</name><showVersion>c.5.0.2507</showVersion>" +
+                        "<version>10405002507</version><serialNum>20261212100000</serialNum>" +
+                        "<dependencies><dependency><type>Application</type><code>app</code></dependency></dependencies></ypr>",
+                StandardCharsets.UTF_8
+        );
+        Path appXml = src.resolve("Application/app/1/2/app_1_2/ypr.xml");
+        Files.createDirectories(appXml.getParent());
+        Files.writeString(
+                appXml,
+                "<ypr><type>Application</type><code>app</code><name>app</name><version>1</version><serialNum>2</serialNum></ypr>",
+                StandardCharsets.UTF_8
+        );
+        Path tar = Files.createDirectories(disc.resolve("output/Product")).resolve("demo.tar.gz");
+        YprDiscArchiveNormalizer.writeDirectoryToTarGz(src, "demo", tar);
+
+        try {
+            YprArtifactCollector.normalizeAndPublishStagedBuild(
+                    List.of(tar), disc, published, List.of("app"), null, false
+            );
+            fail("Two-manifest archive with zero business payload must be rejected");
+        } catch (Exception expected) {
+            assertTrue("Expected BusinessException: " + expected, expected instanceof BusinessException);
+            assertTrue(expected.getMessage().contains("元数据") || expected.getMessage().contains("缺少"));
+        }
+        assertArrayEquals("Existing published archive bytes must remain untouched", existingBytes, Files.readAllBytes(existingArchive));
+        try (var stream = Files.list(published.resolve("output/Product"))) {
+            assertEquals("No new archive should be published on failure", 1L, stream.count());
+        }
+
+        // 2. Valid delta Patch archive containing actual business resource -> ALLOWED!
+        Path patchSrc = root.resolve("raw-patch");
+        Path patchXml = patchSrc.resolve("Patch/p-demo/1/2/p-demo_1_2/ypr.xml");
+        Files.createDirectories(patchXml.getParent());
+        Files.writeString(
+                patchXml,
+                "<ypr><type>Patch</type><code>p-demo</code><productCode>c-demo</productCode><name>patch</name>" +
+                        "<showVersion>c.5.0.2507</showVersion><version>1</version><serialNum>2</serialNum></ypr>",
+                StandardCharsets.UTF_8
+        );
+        Path deltaFile = patchSrc.resolve("Application/app/1/2/app_1_2/resources/patch.sql");
+        Files.createDirectories(deltaFile.getParent());
+        Files.writeString(deltaFile, "UPDATE t_demo SET v=1;", StandardCharsets.UTF_8);
+        Path patchTar = Files.createDirectories(disc.resolve("output/Patch")).resolve("p-demo_1_2.tar.gz");
+        YprDiscArchiveNormalizer.writeDirectoryToTarGz(patchSrc, "p-demo_1_2", patchTar);
+
+        List<Path> publishedPatches = YprArtifactCollector.normalizeAndPublishStagedBuild(
+                List.of(patchTar), disc, published, List.of("app"), null, false
+        );
+        assertEquals(1, publishedPatches.size());
+        assertTrue(Files.isRegularFile(publishedPatches.get(0)));
+    }
+
+    @Test
+    public void resolvesRequestedKernelVersionBeforeOlderCachedVersionAndReportsFallbackClearly() throws Exception {
+        Path localRepo = tempFolder.newFolder("m2-kernel-test").toPath();
+        Path v1Cached = YprCtlMavenResolver.computeLocalRepoJarPath(localRepo, "1.0-SNAPSHOT", YprCtlMavenResolver.ARTIFACT_ID_V1);
+        Path v2Target = YprCtlMavenResolver.computeLocalRepoJarPath(localRepo, "2.0.0-RELEASE", YprCtlMavenResolver.ARTIFACT_ID_V2);
+
+        // 1. Empty cache -> downloads requested v2
+        java.util.List<String> attempted = new java.util.ArrayList<>();
+        Path resolvedEmpty = YprCtlMavenResolver.resolveYprCtlJarFromRepo(localRepo, "2.0.0-RELEASE", (cand, expected) -> {
+            attempted.add(cand.getCoordinates());
+            try {
+                Files.createDirectories(expected.getParent());
+                Files.writeString(expected, "v2-jar", StandardCharsets.UTF_8);
+                return new kotlin.Pair<>(true, "ok");
+            } catch (Exception e) {
+                return new kotlin.Pair<>(false, e.getMessage());
+            }
+        });
+        assertEquals(v2Target, resolvedEmpty);
+        assertEquals(List.of("com.yonyou.iuap:iuap-ypr-ctl-v2:2.0.0-RELEASE"), attempted);
+
+        // 2. Both v1 and v2 cached -> returns requested v2 immediately without downloading
+        Files.createDirectories(v1Cached.getParent());
+        Files.writeString(v1Cached, "v1-jar", StandardCharsets.UTF_8);
+        attempted.clear();
+        Path resolvedBoth = YprCtlMavenResolver.resolveYprCtlJarFromRepo(localRepo, "2.0.0-RELEASE", (cand, expected) -> {
+            attempted.add(cand.getCoordinates());
+            return new kotlin.Pair<>(false, "should not be called");
+        });
+        assertEquals(v2Target, resolvedBoth);
+        assertTrue(attempted.isEmpty());
+
+        // 3. Only v1 cached, requesting v2 -> tries downloading v2 FIRST rather than silently returning v1!
+        Files.deleteIfExists(v2Target);
+        attempted.clear();
+        Path resolvedDownloadedV2 = YprCtlMavenResolver.resolveYprCtlJarFromRepo(localRepo, "2.0.0-RELEASE", (cand, expected) -> {
+            attempted.add(cand.getCoordinates());
+            try {
+                Files.createDirectories(expected.getParent());
+                Files.writeString(expected, "v2-fresh", StandardCharsets.UTF_8);
+                return new kotlin.Pair<>(true, "ok");
+            } catch (Exception e) {
+                return new kotlin.Pair<>(false, e.getMessage());
+            }
+        });
+        assertEquals(v2Target, resolvedDownloadedV2);
+        assertEquals(List.of("com.yonyou.iuap:iuap-ypr-ctl-v2:2.0.0-RELEASE"), attempted);
+
+        // 4. Offline: only v1 cached and v2 download fails -> throws clear BusinessException reporting v1 fallback option!
+        Files.deleteIfExists(v2Target);
+        try {
+            YprCtlMavenResolver.resolveYprCtlJarFromRepo(localRepo, "2.0.0-RELEASE", (cand, expected) ->
+                    new kotlin.Pair<>(false, "offline network error"));
+            fail("Must not silently downgrade to cached v1 when v2 was requested and failed");
+        } catch (BusinessException expected) {
+            assertTrue(expected.getMessage().contains("iuap-ypr-ctl-v2:2.0.0-RELEASE"));
+            assertTrue("Must clearly report available local v1 fallback: " + expected.getMessage(),
+                    expected.getMessage().contains("1.0-SNAPSHOT"));
+        }
+    }
 }

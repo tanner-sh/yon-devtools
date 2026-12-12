@@ -212,4 +212,118 @@ public class ChromeCdpProtocolTest {
                 List.of("http://127.0.0.1/", "http://localhost/")
         ));
     }
+
+    @Test
+    public void emptiedLocalRouteNeverMirrorsStaleRdbgaAndDeletesOnlyPluginWrittenRoute() {
+        JsonArray all = JsonParser.parseString("""
+                [
+                  {"name": "rdbga", "value": "old-route", "domain": "wb.invalid", "path": "/"},
+                  {"name": "rdbga", "value": "old-route", "domain": "localhost", "path": "/"}
+                ]
+                """).getAsJsonArray();
+
+        // 1. Even without prior managed record, empty local route MUST NOT mirror stale workbench rdbga to localhost
+        ChromeCdpLauncher.CookieSyncPlan planWithoutRecord = ChromeCdpLauncher.computeCookieSyncPlan(
+                all, "https://wb.invalid", "", List.of("http://localhost/"), java.util.Set.of()
+        );
+        assertNull("Stale workbench rdbga must not be mirrored when local route is empty", planWithoutRecord.getCookiesToSet());
+        assertTrue("Unknown workbench rdbga should not be deleted without ownership proof", planWithoutRecord.getCookiesToDelete().isEmpty());
+
+        // 2. When plugin previously wrote "old-route" and local route is now cleared -> deletes matching old-route on both workbench and localhost!
+        ChromeCdpLauncher.CookieSyncPlan planWithManagedRecord = ChromeCdpLauncher.computeCookieSyncPlan(
+                all, "https://wb.invalid", "", List.of("http://localhost/"), java.util.Set.of(), "old-route"
+        );
+        assertNull(planWithManagedRecord.getCookiesToSet());
+        assertEquals(2, planWithManagedRecord.getCookiesToDelete().size());
+        assertTrue(planWithManagedRecord.getCookiesToDelete().stream()
+                .anyMatch(d -> "rdbga".equals(d.getName()) && "https://wb.invalid".equals(d.getUrl())));
+        assertTrue(planWithManagedRecord.getCookiesToDelete().stream()
+                .anyMatch(d -> "rdbga".equals(d.getName()) && "http://localhost/".equals(d.getUrl())));
+
+        // 3. When user manually replaced rdbga with "user-custom-route" != lastManagedRdbga -> do NOT delete user's custom route!
+        JsonArray userCustom = JsonParser.parseString("""
+                [
+                  {"name": "rdbga", "value": "user-custom-route", "domain": "wb.invalid", "path": "/"}
+                ]
+                """).getAsJsonArray();
+        ChromeCdpLauncher.CookieSyncPlan planUserCustom = ChromeCdpLauncher.computeCookieSyncPlan(
+                userCustom, "https://wb.invalid", "", List.of("http://localhost/"), java.util.Set.of(), "old-route"
+        );
+        assertNull(planUserCustom.getCookiesToSet());
+        assertTrue("User-defined rdbga must not be deleted", planUserCustom.getCookiesToDelete().isEmpty());
+    }
+
+    @Test
+    public void verifiesDebugInstanceIdentityAndCleansUpStaleOrReusedPortMarkers() throws Exception {
+        Path profileA = java.nio.file.Files.createTempDirectory("cdp-profile-a");
+        Path profileB = java.nio.file.Files.createTempDirectory("cdp-profile-b");
+        try {
+            ChromeCdpLauncher.DebugInstanceMarker markerA = new ChromeCdpLauncher.DebugInstanceMarker(
+                    9222,
+                    12345L,
+                    profileA.toAbsolutePath().normalize().toString(),
+                    "inst-aaa",
+                    "ws://127.0.0.1:9222/devtools/browser/uuid-A"
+            );
+
+            // Exact match passes
+            assertTrue(ChromeCdpLauncher.verifyDebugInstanceIdentity(
+                    markerA,
+                    profileA,
+                    "ws://127.0.0.1:9222/devtools/browser/uuid-A",
+                    pid -> pid == 12345L,
+                    pid -> "chrome --user-data-dir=" + profileA.toAbsolutePath().normalize() + " --yon-devtools-instance=inst-aaa"
+            ));
+
+            // Another browser grabbed port 9222 -> different browserWsUrl -> REJECTED!
+            assertFalse(ChromeCdpLauncher.verifyDebugInstanceIdentity(
+                    markerA,
+                    profileA,
+                    "ws://127.0.0.1:9222/devtools/browser/uuid-B",
+                    pid -> pid == 12345L,
+                    pid -> "chrome --user-data-dir=" + profileA.toAbsolutePath().normalize() + " --yon-devtools-instance=inst-aaa"
+            ));
+
+            // Process exited -> REJECTED!
+            assertFalse(ChromeCdpLauncher.verifyDebugInstanceIdentity(
+                    markerA,
+                    profileA,
+                    "ws://127.0.0.1:9222/devtools/browser/uuid-A",
+                    pid -> false,
+                    pid -> ""
+            ));
+
+            // Wrong profile dir -> REJECTED!
+            assertFalse(ChromeCdpLauncher.verifyDebugInstanceIdentity(
+                    markerA,
+                    profileB,
+                    "ws://127.0.0.1:9222/devtools/browser/uuid-A",
+                    pid -> true,
+                    pid -> ""
+            ));
+
+            // Wrong instance token in command line -> REJECTED!
+            assertFalse(ChromeCdpLauncher.verifyDebugInstanceIdentity(
+                    markerA,
+                    profileA,
+                    "ws://127.0.0.1:9222/devtools/browser/uuid-A",
+                    pid -> true,
+                    pid -> "chrome --user-data-dir=" + profileA.toAbsolutePath().normalize() + " --yon-devtools-instance=inst-other"
+            ));
+
+            // Legacy plain-integer marker file cannot prove identity -> rejected and cleaned up!
+            Path markerFile = profileA.resolve(".cdp-port");
+            java.nio.file.Files.writeString(markerFile, "9222", java.nio.charset.StandardCharsets.UTF_8);
+            assertNull(ChromeCdpLauncher.INSTANCE.findAliveDebugPort$yon_devtools(
+                    profileA,
+                    port -> "ws://127.0.0.1:9222/devtools/browser/uuid-other",
+                    pid -> true,
+                    pid -> ""
+            ));
+            assertFalse("Unverified legacy port marker must be deleted", java.nio.file.Files.exists(markerFile));
+        } finally {
+            com.intellij.openapi.util.io.FileUtil.delete(profileA.toFile());
+            com.intellij.openapi.util.io.FileUtil.delete(profileB.toFile());
+        }
+    }
 }

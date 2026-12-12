@@ -196,4 +196,33 @@ public class BipYmsSettingsAndPatcherTest extends BasePlatformTestCase {
             state.setAccessKey(prevAk);
         }
     }
+
+    public void testYmsRunConfigGeneratorPreservesUserSameNamedRunConfig() {
+        Project project = getProject();
+        com.intellij.execution.RunManager runManager = com.intellij.execution.RunManager.getInstance(project);
+        com.intellij.execution.RunnerAndConfigurationSettings userSettings = runManager.createConfiguration(
+                com.tanner.bip.yms.YmsRunConfigGenerator.DEFAULT_RUN_CONFIG_NAME,
+                com.intellij.execution.application.ApplicationConfigurationType.class
+        );
+        com.intellij.execution.application.ApplicationConfiguration userConf =
+                (com.intellij.execution.application.ApplicationConfiguration) userSettings.getConfiguration();
+        userConf.setMainClassName("com.mycorp.CustomAppMain");
+        userConf.setWorkingDirectory("/tmp/user-custom-dir");
+        runManager.addConfiguration(userSettings);
+        try {
+            assertFalse(com.tanner.bip.yms.YmsRunConfigGenerator.isPluginGeneratedYmsApplicationConfig(userConf));
+            kotlin.Pair<com.intellij.execution.RunnerAndConfigurationSettings, String> target =
+                    com.tanner.bip.yms.YmsRunConfigGenerator.resolveManagedRunConfigurationTarget(runManager);
+            assertNull("Must NOT hijack user's same-named Java Application config", target.getFirst());
+            assertEquals(
+                    com.tanner.bip.yms.YmsRunConfigGenerator.DEFAULT_RUN_CONFIG_NAME + " (Managed)",
+                    target.getSecond()
+            );
+            // User config remains completely untouched
+            assertEquals("com.mycorp.CustomAppMain", userConf.getMainClassName());
+            assertEquals("/tmp/user-custom-dir", userConf.getWorkingDirectory());
+        } finally {
+            runManager.removeConfiguration(userSettings);
+        }
+    }
 }

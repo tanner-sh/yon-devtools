@@ -92,4 +92,137 @@ public class BipCredentialStoreAndMavenTest extends BasePlatformTestCase {
             }
         }
     }
+
+    public void testApplyRepositorySwitchUpdatesRepoUrlsAndCredentialsTogether() throws Exception {
+        Project project = getProject();
+        BipProjectSettings.State settings = BipProjectSettings.getInstance(project).getState();
+        String original = settings.getMavenRepoDomain();
+        settings.setMavenRepoDomain("https://old.invalid");
+        Path path = BipMavenSettingsService.ensureManagedSettingsXml(project, true);
+        BipConfigPanel panel = new BipConfigPanel(project);
+        try {
+            panel.getMavenRepoDomainField().setText("https://new.invalid");
+            panel.getMavenRepoUserField().setText("demo-user");
+            panel.getMavenRepoPassField().setText("demo-placeholder");
+            panel.apply();
+
+            assertEquals("https://new.invalid", settings.getMavenRepoDomain());
+            BipMavenSettingsService.ensureManagedSettingsXml(project, false);
+            String xml = Files.readString(path, StandardCharsets.UTF_8);
+            assertTrue("Repository URL must switch to new.invalid: " + xml,
+                    xml.contains("https://new.invalid/artifactory/repository/"));
+            assertTrue("Plugin repository URL must switch to new.invalid: " + xml,
+                    xml.contains("<url>https://new.invalid/artifactory/repository</url>"));
+            assertFalse("Old repository URL must not remain: " + xml, xml.contains("old.invalid"));
+            assertTrue(xml.contains("<username>demo-user</username>"));
+            assertTrue(xml.contains("<password>demo-placeholder</password>"));
+        } finally {
+            panel.dispose();
+            settings.setMavenRepoDomain(original);
+            BipCredentialStore.setMavenRepoCredentials(project, "", "");
+            Files.deleteIfExists(path);
+            if (project.getBasePath() != null) {
+                com.tanner.base.YonDevToolsPaths.deleteRecursivelyQuietly(
+                        com.tanner.base.YonDevToolsPaths.projectWorkDir(java.nio.file.Paths.get(project.getBasePath()))
+                );
+            }
+        }
+    }
+
+    public void testApplyRefusesAutoWriteOnUserDerivedManagedSettingsWithDifferentRepo() throws Exception {
+        Project project = getProject();
+        BipProjectSettings.State settings = BipProjectSettings.getInstance(project).getState();
+        String originalDomain = settings.getMavenRepoDomain();
+        Path path = BipMavenSettingsService.ensureManagedSettingsXml(project, true);
+        String userDerivedXml = BipMavenSettingsService.USER_DERIVED_SETTINGS_MARKER + "\n" +
+                BipMavenSettingsService.renderSettingsXml("https://corp-a.invalid", "old-u", "old-p");
+        Files.writeString(path, userDerivedXml, StandardCharsets.UTF_8);
+        BipConfigPanel panel = new BipConfigPanel(project);
+        try {
+            panel.getMavenRepoDomainField().setText("https://corp-b.invalid");
+            panel.getMavenRepoUserField().setText("new-u");
+            panel.getMavenRepoPassField().setText("new-p");
+
+            org.junit.Assert.assertThrows(
+                    com.intellij.openapi.options.ConfigurationException.class,
+                    panel::apply
+            );
+            assertEquals("Failed apply must preserve previous repo domain", originalDomain, settings.getMavenRepoDomain());
+            assertEquals("User-derived settings file must remain untouched", userDerivedXml, Files.readString(path, StandardCharsets.UTF_8));
+        } finally {
+            panel.dispose();
+            settings.setMavenRepoDomain(originalDomain);
+            BipCredentialStore.setMavenRepoCredentials(project, "", "");
+            Files.deleteIfExists(path);
+            if (project.getBasePath() != null) {
+                com.tanner.base.YonDevToolsPaths.deleteRecursivelyQuietly(
+                        com.tanner.base.YonDevToolsPaths.projectWorkDir(java.nio.file.Paths.get(project.getBasePath()))
+                );
+            }
+        }
+    }
+
+    public void testClearingTargetSecretAfterSwitchingAkPersistsEmptySecret() throws Exception {
+        Project project = getProject();
+        BipProjectSettings.State state = BipProjectSettings.getInstance(project).getState();
+        String old = state.getAccessKey();
+        state.setAccessKey("review-a");
+        BipCredentialStore.setAccessSecret(project, "review-a", "");
+        BipCredentialStore.setAccessSecretForKey(project, "review-b", "placeholder");
+        BipConfigPanel panel = new BipConfigPanel(project);
+        try {
+            panel.getAccessKeyField().setText("review-b");
+            assertEquals("placeholder", new String(panel.getAccessSecretField().getPassword()));
+            // Explicitly clear review-b's secret and Apply -> must persist empty secret!
+            panel.getAccessSecretField().setText("");
+            panel.apply();
+            assertEquals("", BipCredentialStore.getAccessSecretForKey(project, "review-b"));
+
+            // Switch back to review-a and then to review-b again -> stays empty
+            panel.getAccessKeyField().setText("review-a");
+            panel.getAccessKeyField().setText("review-b");
+            assertEquals("", new String(panel.getAccessSecretField().getPassword()));
+        } finally {
+            panel.dispose();
+            BipCredentialStore.setAccessSecret(project, "review-b", "");
+            BipCredentialStore.setAccessSecret(project, "review-a", "");
+            state.setAccessKey(old);
+        }
+    }
+
+    public void testFailedApplyThrowsConfigurationExceptionAndLeavesStateAndCredentialsUnchanged() throws Exception {
+        Project project = getProject();
+        BipProjectSettings.State state = BipProjectSettings.getInstance(project).getState();
+        int originalPort = state.getServerPort();
+        BipCredentialStore.setMavenRepoCredentials(project, "orig-user", "orig-pass");
+        Path path = BipMavenSettingsService.ensureManagedSettingsXml(project, true);
+        Files.writeString(path, "<wrong/>", StandardCharsets.UTF_8);
+        BipConfigPanel panel = new BipConfigPanel(project);
+        try {
+            panel.getServerPortField().setText("60007");
+            panel.getMavenRepoUserField().setText("review-updated");
+            panel.getMavenRepoPassField().setText("placeholder");
+
+            org.junit.Assert.assertThrows(
+                    com.intellij.openapi.options.ConfigurationException.class,
+                    panel::apply
+            );
+            assertEquals("Port must remain unchanged when apply fails", originalPort, state.getServerPort());
+            kotlin.Pair<String, String> creds = BipCredentialStore.getMavenRepoCredentials(project);
+            assertNotNull(creds);
+            assertEquals("Maven user must remain unchanged when apply fails", "orig-user", creds.getFirst());
+            assertEquals("Maven pass must remain unchanged when apply fails", "orig-pass", creds.getSecond());
+            assertEquals("<wrong/>", Files.readString(path, StandardCharsets.UTF_8));
+        } finally {
+            panel.dispose();
+            state.setServerPort(originalPort);
+            BipCredentialStore.setMavenRepoCredentials(project, "", "");
+            Files.deleteIfExists(path);
+            if (project.getBasePath() != null) {
+                com.tanner.base.YonDevToolsPaths.deleteRecursivelyQuietly(
+                        com.tanner.base.YonDevToolsPaths.projectWorkDir(java.nio.file.Paths.get(project.getBasePath()))
+                );
+            }
+        }
+    }
 }

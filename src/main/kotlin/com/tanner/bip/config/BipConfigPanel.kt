@@ -143,10 +143,12 @@ class BipConfigPanel(private val project: Project) : Disposable {
     private var loadedManualCookieOrigin: String = ""
     private var loadedManualCookieValue: String = ""
     private var manualCookieBoundFieldOrigin: String = ""
+    private var manualCookieBoundBaselineValue: String = ""
     private var manualCookieTypedForCurrentOrigin: Boolean = false
     private var loadedAccessKey: String = ""
     private var loadedAccessSecretValue: String = ""
     private var accessSecretBoundFieldKey: String = ""
+    private var accessSecretBoundBaselineValue: String = ""
     private var accessSecretTypedForCurrentKey: Boolean = false
 
     init {
@@ -279,6 +281,7 @@ class BipConfigPanel(private val project: Project) : Disposable {
                             suppressModifyTracking = false
                         }
                         accessSecretBoundFieldKey = liveAk
+                        accessSecretBoundBaselineValue = existingForTarget
                         accessSecretTypedForCurrentKey = false
                     }
                 }
@@ -299,13 +302,15 @@ class BipConfigPanel(private val project: Project) : Disposable {
                     if (liveOrigin != manualCookieBoundFieldOrigin) {
                         // Workbench URL changed -> swap manualCookieField to the new origin's own stored cookie (usually blank)
                         // so any cookie loaded or typed while viewing the previous URL is never carried over to the new URL!
+                        val existingForOrigin = BipCredentialStore.getManualSessionCookie(project, liveOrigin)
                         suppressModifyTracking = true
                         try {
-                            manualCookieField.text = BipCredentialStore.getManualSessionCookie(project, liveOrigin)
+                            manualCookieField.text = existingForOrigin
                         } finally {
                             suppressModifyTracking = false
                         }
                         manualCookieBoundFieldOrigin = liveOrigin
+                        manualCookieBoundBaselineValue = existingForOrigin
                         manualCookieTypedForCurrentOrigin = false
                     }
                     refreshAutoCookieStatus()
@@ -465,56 +470,142 @@ class BipConfigPanel(private val project: Project) : Disposable {
         val candidateYprCtlVersion = yprCtlVersionField.text.trim().ifBlank { BipProjectSettings.DEFAULT_YPR_CTL_VERSION }
         val candidateYprCtlCustomJar = yprCtlCustomJarField.text.trim()
 
-        // Phase 2: Commit validated state atomically
-        val settings = BipProjectSettings.getInstance(project).state
-        val previousOrigin = BipEndpointResolver.normalizeOrigin(settings.workbenchUrl).lowercase()
-        val newOrigin = BipEndpointResolver.normalizeOrigin(candidateWorkbenchUrl).lowercase()
-
-        settings.workbenchUrl = candidateWorkbenchUrl
-        settings.ymsCloudUrl = candidateYmsCloudUrl
-        settings.yprUrl = candidateYprUrl
-        settings.envCode = candidateEnvCode
-        settings.envCodeExplicitlySet = true
-        settings.accessKey = candidateAccessKey
-        settings.ymsHomePath = candidateYmsHome
-        settings.ymsVersion = candidateYmsVersion
-        settings.ymsModulePluginVersion = candidateYmsPluginVersion
-        settings.serverBindAddress = candidateBindAddress
-        settings.serverBindAddressPattern = candidateBindPattern
-        settings.serverPort = parsedPort
-        settings.externalRdbgaEntries = candidateExternalRdbga
-        settings.mavenRepoDomain = candidateMavenRepoDomain
-        settings.npmRegistryUrl = candidateNpmRegistry
-        settings.nodeExtraCaCertsPath = candidateNodeExtraCa
-        settings.npmSkipSslVerify = candidateNpmSkipSsl
-        settings.nodeBinDirectoryPath = candidateNodeDir
-        settings.chromeExecutablePath = candidateChromePath
-        settings.yprCtlVersion = candidateYprCtlVersion
-        settings.yprCtlCustomJarPath = candidateYprCtlCustomJar
-
-        // Phase 3: Persist credentials, sync managed Maven settings, and clean up obsolete sessions
-        applyAccessSecretRespectingKeyChange(
-            newAccessKey = settings.accessKey,
-            candidateAccessSecret = candidateAccessSecret
+        // Pre-validate and pre-render managed Maven settings XML BEFORE mutating project state or credentials
+        val candidateEffectiveRepoDomain = BipProjectSettings.deriveEffectiveMavenRepoDomain(
+            candidateMavenRepoDomain,
+            BipEndpointResolver.normalizeOrigin(candidateWorkbenchUrl)
         )
-        BipCredentialStore.setMavenRepoCredentials(
-            project,
-            candidateMavenRepoUser,
-            candidateMavenRepoPass
-        )
-        com.tanner.bip.deps.BipMavenSettingsService.syncExistingManagedSettingsCredentials(project)
-        if (previousOrigin.isNotEmpty() && previousOrigin != newOrigin) {
-            // Workbench platform origin changed -> purge cached auto session cookie from the old origin
-            BipCredentialStore.setAutoSessionCookie(project, "")
+        val preparedMavenUpdate = try {
+            com.tanner.bip.deps.BipMavenSettingsService.prepareManagedSettingsUpdate(
+                project = project,
+                targetRepoDomain = candidateEffectiveRepoDomain,
+                username = candidateMavenRepoUser,
+                password = candidateMavenRepoPass
+            )
+        } catch (e: Exception) {
+            throw ConfigurationException(e.message ?: "更新托管 Maven settings.xml 失败")
         }
-        applyManualCookieRespectingOriginChange(
-            previousOrigin = previousOrigin,
-            newOrigin = newOrigin,
-            rawWorkbenchUrl = settings.workbenchUrl
-        )
-        refreshAutoCookieStatus()
 
-        dirty = false
+        // Phase 2: Snapshot prior state/credentials and commit atomically with compensation on error
+        val settings = BipProjectSettings.getInstance(project).state
+        val previousState = settings.copy()
+        val previousOrigin = BipEndpointResolver.normalizeOrigin(previousState.workbenchUrl).lowercase()
+        val newOrigin = BipEndpointResolver.normalizeOrigin(candidateWorkbenchUrl).lowercase()
+        val previousMavenCreds = BipCredentialStore.getMavenRepoCredentials(project)
+        val previousDefaultAccessSecret = BipCredentialStore.getAccessSecret(project)
+        val previousTargetAccessSecret = if (candidateAccessKey.isNotEmpty()) {
+            BipCredentialStore.getAccessSecretForKey(project, candidateAccessKey)
+        } else {
+            ""
+        }
+        val previousAutoCookie = BipCredentialStore.getAutoSessionCookie(project, previousState.workbenchUrl)
+        val previousManualCookie = BipCredentialStore.getManualSessionCookie(project, candidateWorkbenchUrl)
+        var mavenXmlCommitted = false
+
+        try {
+            if (preparedMavenUpdate != null) {
+                mavenXmlCommitted = com.tanner.bip.deps.BipMavenSettingsService.commitPreparedManagedSettingsUpdate(preparedMavenUpdate)
+            }
+
+            settings.workbenchUrl = candidateWorkbenchUrl
+            settings.ymsCloudUrl = candidateYmsCloudUrl
+            settings.yprUrl = candidateYprUrl
+            settings.envCode = candidateEnvCode
+            settings.envCodeExplicitlySet = true
+            settings.accessKey = candidateAccessKey
+            settings.ymsHomePath = candidateYmsHome
+            settings.ymsVersion = candidateYmsVersion
+            settings.ymsModulePluginVersion = candidateYmsPluginVersion
+            settings.serverBindAddress = candidateBindAddress
+            settings.serverBindAddressPattern = candidateBindPattern
+            settings.serverPort = parsedPort
+            settings.externalRdbgaEntries = candidateExternalRdbga
+            settings.mavenRepoDomain = candidateMavenRepoDomain
+            settings.npmRegistryUrl = candidateNpmRegistry
+            settings.nodeExtraCaCertsPath = candidateNodeExtraCa
+            settings.npmSkipSslVerify = candidateNpmSkipSsl
+            settings.nodeBinDirectoryPath = candidateNodeDir
+            settings.chromeExecutablePath = candidateChromePath
+            settings.yprCtlVersion = candidateYprCtlVersion
+            settings.yprCtlCustomJarPath = candidateYprCtlCustomJar
+
+            // Phase 3: Persist credentials and clean up obsolete sessions
+            applyAccessSecretRespectingKeyChange(
+                newAccessKey = settings.accessKey,
+                candidateAccessSecret = candidateAccessSecret
+            )
+            BipCredentialStore.setMavenRepoCredentials(
+                project,
+                candidateMavenRepoUser,
+                candidateMavenRepoPass
+            )
+            if (previousOrigin.isNotEmpty() && previousOrigin != newOrigin) {
+                // Workbench platform origin changed -> purge cached auto session cookie from the old origin
+                BipCredentialStore.setAutoSessionCookie(project, "")
+            }
+            applyManualCookieRespectingOriginChange(
+                previousOrigin = previousOrigin,
+                newOrigin = newOrigin,
+                rawWorkbenchUrl = settings.workbenchUrl
+            )
+            refreshAutoCookieStatus()
+
+            dirty = false
+        } catch (t: Throwable) {
+            if (mavenXmlCommitted) {
+                com.tanner.bip.deps.BipMavenSettingsService.rollbackManagedSettingsUpdate(preparedMavenUpdate)
+            }
+            restoreStateFields(settings, previousState)
+            runCatching {
+                BipCredentialStore.setMavenRepoCredentials(
+                    project,
+                    previousMavenCreds?.first.orEmpty(),
+                    previousMavenCreds?.second.orEmpty()
+                )
+            }
+            runCatching {
+                if (candidateAccessKey.isNotEmpty()) {
+                    BipCredentialStore.setAccessSecretForKey(project, candidateAccessKey, previousTargetAccessSecret)
+                }
+                BipCredentialStore.setAccessSecret(project, previousState.accessKey, previousDefaultAccessSecret)
+            }
+            runCatching {
+                if (previousOrigin.isNotEmpty() && previousOrigin != newOrigin && previousAutoCookie.isNotEmpty()) {
+                    BipCredentialStore.setAutoSessionCookie(project, previousAutoCookie, previousState.workbenchUrl)
+                }
+                if (candidateWorkbenchUrl.isNotEmpty()) {
+                    BipCredentialStore.setManualSessionCookie(project, previousManualCookie, candidateWorkbenchUrl)
+                }
+            }
+            if (t is ConfigurationException) {
+                throw t
+            }
+            throw ConfigurationException(t.message ?: "保存 YonBIP 配置失败")
+        }
+    }
+
+    private fun restoreStateFields(target: BipProjectSettings.State, snapshot: BipProjectSettings.State) {
+        target.workbenchUrl = snapshot.workbenchUrl
+        target.ymsCloudUrl = snapshot.ymsCloudUrl
+        target.yprUrl = snapshot.yprUrl
+        target.envCode = snapshot.envCode
+        target.envCodeExplicitlySet = snapshot.envCodeExplicitlySet
+        target.accessKey = snapshot.accessKey
+        target.ymsHomePath = snapshot.ymsHomePath
+        target.ymsVersion = snapshot.ymsVersion
+        target.ymsModulePluginVersion = snapshot.ymsModulePluginVersion
+        target.serverBindAddress = snapshot.serverBindAddress
+        target.serverBindAddressPattern = snapshot.serverBindAddressPattern
+        target.serverPort = snapshot.serverPort
+        target.externalRdbgaEntries = snapshot.externalRdbgaEntries
+        target.mavenRepoDomain = snapshot.mavenRepoDomain
+        target.npmRegistryUrl = snapshot.npmRegistryUrl
+        target.nodeExtraCaCertsPath = snapshot.nodeExtraCaCertsPath
+        target.npmSkipSslVerify = snapshot.npmSkipSslVerify
+        target.nodeBinDirectoryPath = snapshot.nodeBinDirectoryPath
+        target.chromeExecutablePath = snapshot.chromeExecutablePath
+        target.yprCtlVersion = snapshot.yprCtlVersion
+        target.yprCtlCustomJarPath = snapshot.yprCtlCustomJarPath
     }
 
     /**
@@ -532,7 +623,7 @@ class BipConfigPanel(private val project: Project) : Disposable {
 
         val enteredSpecificallyForNewOrigin = manualCookieTypedForCurrentOrigin &&
             manualCookieBoundFieldOrigin == newOrigin &&
-            (!originChanged || currentFieldCookie != loadedManualCookieValue)
+            currentFieldCookie != manualCookieBoundBaselineValue
 
         if (enteredSpecificallyForNewOrigin) {
             BipCredentialStore.setManualSessionCookie(
@@ -553,6 +644,7 @@ class BipConfigPanel(private val project: Project) : Disposable {
         }
         loadedManualCookieOrigin = newOrigin
         manualCookieBoundFieldOrigin = newOrigin
+        manualCookieBoundBaselineValue = loadedManualCookieValue
         manualCookieTypedForCurrentOrigin = false
     }
 
@@ -567,7 +659,7 @@ class BipConfigPanel(private val project: Project) : Disposable {
         val akChanged = loadedAccessKey != newAccessKey
         val editedSpecificallyForNewKey = accessSecretTypedForCurrentKey &&
             accessSecretBoundFieldKey == newAccessKey &&
-            (!akChanged || candidateAccessSecret != loadedAccessSecretValue)
+            candidateAccessSecret != accessSecretBoundBaselineValue
 
         val resolvedSecret: String
         if (editedSpecificallyForNewKey) {
@@ -592,6 +684,7 @@ class BipConfigPanel(private val project: Project) : Disposable {
         loadedAccessKey = newAccessKey
         loadedAccessSecretValue = resolvedSecret
         accessSecretBoundFieldKey = newAccessKey
+        accessSecretBoundBaselineValue = resolvedSecret
         accessSecretTypedForCurrentKey = false
     }
 
@@ -616,6 +709,7 @@ class BipConfigPanel(private val project: Project) : Disposable {
             loadedAccessKey = currentAk
             loadedAccessSecretValue = storedSecret
             accessSecretBoundFieldKey = currentAk
+            accessSecretBoundBaselineValue = storedSecret
             accessSecretTypedForCurrentKey = false
             ymsHomeBrowseField.text = s.ymsHomePath
             ymsVersionField.text = s.ymsVersion
@@ -641,6 +735,7 @@ class BipConfigPanel(private val project: Project) : Disposable {
             loadedManualCookieOrigin = normOrigin
             loadedManualCookieValue = storedManual
             manualCookieBoundFieldOrigin = normOrigin
+            manualCookieBoundBaselineValue = storedManual
             manualCookieTypedForCurrentOrigin = false
             manualCookieField.text = storedManual
             refreshAutoCookieStatus()

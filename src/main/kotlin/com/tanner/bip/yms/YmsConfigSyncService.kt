@@ -492,6 +492,7 @@ object YmsConfigSyncService {
         val expectedScope = computeIpNodeMappingScope(expectedOrigin, expectedEnvCode)
         val mappingFile = configDir.resolve(IP_NODE_MAPPING_FILE)
         if (mappingFile.isRegularFile()) {
+            validateIpNodeMappingFile(mappingFile)
             val routeScope = readScopeMarker(configDir.resolve(IP_NODE_MAPPING_SCOPE_FILE))
             if (routeScope != expectedScope) {
                 throw BusinessException(
@@ -514,6 +515,54 @@ object YmsConfigSyncService {
                 throw BusinessException(
                     "YMS 配置中心文件 (yonbip_config / yms_middleware) 的环境作用域与当前项目环境 ($expectedOrigin | ${expectedEnvCode ?: "dev"}) 不一致，已阻止混用旧环境配置启动"
                 )
+            }
+        }
+    }
+
+    @JvmStatic
+    @Throws(BusinessException::class)
+    fun validateIpNodeMappingFile(mappingFile: Path) {
+        if (!mappingFile.isRegularFile()) {
+            throw BusinessException("YMS 路由配置文件不存在: $mappingFile")
+        }
+        val raw = try {
+            Files.readString(mappingFile, StandardCharsets.UTF_8).trim()
+        } catch (e: Exception) {
+            throw BusinessException("读取 YMS 路由配置 (ip_node_mapping.json) 失败: ${e.message}", e)
+        }
+        if (raw.isEmpty()) {
+            throw BusinessException("YMS 路由配置 (ip_node_mapping.json) 内容为空，请先重新同步 YMS 配置")
+        }
+        val parsed = try {
+            JsonParser.parseString(raw)
+        } catch (e: Exception) {
+            throw BusinessException("YMS 路由配置 (ip_node_mapping.json) JSON 格式损坏，请先重新同步 YMS 配置: ${e.message}", e)
+        }
+        if (!parsed.isJsonObject) {
+            throw BusinessException("YMS 路由配置 (ip_node_mapping.json) 顶层必须是 JSON 对象，请先重新同步 YMS 配置")
+        }
+        val rootObj = parsed.asJsonObject
+        for ((moduleKey, value) in rootObj.entrySet()) {
+            if (!value.isJsonObject) {
+                throw BusinessException("YMS 路由配置 (ip_node_mapping.json) 中模块 [$moduleKey] 必须是 JSON 对象，请先重新同步 YMS 配置")
+            }
+            val entryObj = value.asJsonObject
+            if (entryObj.has("context")) {
+                val ctx = entryObj.get("context")
+                if (!ctx.isJsonPrimitive || !ctx.asJsonPrimitive.isString) {
+                    throw BusinessException("YMS 路由配置 (ip_node_mapping.json) 中模块 [$moduleKey] 的 context 字段无效，请先重新同步 YMS 配置")
+                }
+            }
+            if (entryObj.has("ip_nodes")) {
+                val nodes = entryObj.get("ip_nodes")
+                if (!nodes.isJsonArray) {
+                    throw BusinessException("YMS 路由配置 (ip_node_mapping.json) 中模块 [$moduleKey] 的 ip_nodes 必须是数组，请先重新同步 YMS 配置")
+                }
+                for (nodeEl in nodes.asJsonArray) {
+                    if (!nodeEl.isJsonPrimitive || !nodeEl.asJsonPrimitive.isString || nodeEl.asString.isBlank()) {
+                        throw BusinessException("YMS 路由配置 (ip_node_mapping.json) 中模块 [$moduleKey] 的 ip_nodes 包含无效节点地址，请先重新同步 YMS 配置")
+                    }
+                }
             }
         }
     }

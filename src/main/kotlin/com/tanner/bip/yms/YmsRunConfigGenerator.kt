@@ -229,16 +229,13 @@ object YmsRunConfigGenerator {
             ymsCloudOrigin = expectedOrigin
         )
 
-        ensureUtf8ProjectEncoding(project)
-        val launcherModule = ensureLauncherBootstrapModule(project, ymsHome, ymsJar)
         val runManager = RunManager.getInstance(project)
-        val existing = runManager.findConfigurationByName(DEFAULT_RUN_CONFIG_NAME)
-        if (existing != null && existing.configuration !is ApplicationConfiguration) {
-            throw BusinessException("已存在同名但非 Java Application 类型的运行配置: $DEFAULT_RUN_CONFIG_NAME")
-        }
+        val (existingManagedSettings, resolvedConfigName) = resolveManagedRunConfigurationTarget(runManager)
+        val launcherModule = ensureLauncherBootstrapModule(project, ymsHome, ymsJar)
+        ensureUtf8ProjectEncoding(project)
 
-        val runnerSettings = existing
-            ?: runManager.createConfiguration(DEFAULT_RUN_CONFIG_NAME, ApplicationConfigurationType::class.java)
+        val runnerSettings = existingManagedSettings
+            ?: runManager.createConfiguration(resolvedConfigName, ApplicationConfigurationType::class.java)
         val appConf = runnerSettings.configuration as ApplicationConfiguration
         appConf.mainClassName = YMS_MAIN_CLASS
         appConf.setModule(launcherModule)
@@ -251,7 +248,7 @@ object YmsRunConfigGenerator {
         appConf.isPassParentEnvs = true
         appConf.shortenCommandLine = resolveShortenCommandLine(jdkFeature)
 
-        if (existing == null) {
+        if (existingManagedSettings == null) {
             runManager.addConfiguration(runnerSettings)
         }
         val runManagerEx = RunManagerEx.getInstanceEx(project)
@@ -268,9 +265,45 @@ object YmsRunConfigGenerator {
     fun isPluginGeneratedYmsApplicationConfig(appConfig: ApplicationConfiguration): Boolean {
         if (appConfig.mainClassName != YMS_MAIN_CLASS) return false
         val envs = appConfig.envs
-        return appConfig.name == DEFAULT_RUN_CONFIG_NAME ||
-            envs.containsKey(BOUND_SCOPE_ENV_KEY) ||
-            envs.containsKey("YDS_STATE")
+        val modName = appConfig.configurationModule.moduleName.orEmpty()
+        return envs.containsKey(BOUND_SCOPE_ENV_KEY) ||
+            envs.containsKey("YDS_STATE") ||
+            modName == LAUNCHER_MODULE_NAME ||
+            modName.startsWith("$LAUNCHER_MODULE_NAME-managed")
+    }
+
+    /**
+     * Resolves an existing plugin-owned YMS Run Configuration or allocates a non-conflicting managed name
+     * so user-owned configurations sharing [DEFAULT_RUN_CONFIG_NAME] are never overwritten.
+     */
+    @JvmStatic
+    fun resolveManagedRunConfigurationTarget(runManager: RunManager): Pair<RunnerAndConfigurationSettings?, String> {
+        val defaultExisting = runManager.findConfigurationByName(DEFAULT_RUN_CONFIG_NAME)
+        if (defaultExisting == null) {
+            return null to DEFAULT_RUN_CONFIG_NAME
+        }
+        val defaultApp = defaultExisting.configuration as? ApplicationConfiguration
+        if (defaultApp != null && isPluginGeneratedYmsApplicationConfig(defaultApp)) {
+            return defaultExisting to DEFAULT_RUN_CONFIG_NAME
+        }
+        // User owns DEFAULT_RUN_CONFIG_NAME -> preserve it untouched and use a dedicated managed name
+        var suffix = 1
+        while (true) {
+            val candidateName = if (suffix == 1) {
+                "$DEFAULT_RUN_CONFIG_NAME (Managed)"
+            } else {
+                "$DEFAULT_RUN_CONFIG_NAME (Managed $suffix)"
+            }
+            val existing = runManager.findConfigurationByName(candidateName)
+            if (existing == null) {
+                return null to candidateName
+            }
+            val app = existing.configuration as? ApplicationConfiguration
+            if (app != null && isPluginGeneratedYmsApplicationConfig(app)) {
+                return existing to candidateName
+            }
+            suffix++
+        }
     }
 
     @JvmStatic
@@ -367,9 +400,11 @@ object YmsRunConfigGenerator {
         }
 
         val configDir = ymsHomeDir.resolve("config")
-        if (!Files.isDirectory(configDir) || !configDir.resolve(YmsConfigSyncService.IP_NODE_MAPPING_FILE).isRegularFile()) {
-            throw BusinessException("YMS 配置目录缺少路由文件 (${configDir.resolve(YmsConfigSyncService.IP_NODE_MAPPING_FILE)})，请先同步 YMS 配置")
+        val mappingFile = configDir.resolve(YmsConfigSyncService.IP_NODE_MAPPING_FILE)
+        if (!Files.isDirectory(configDir) || !mappingFile.isRegularFile()) {
+            throw BusinessException("YMS 配置目录缺少路由文件 ($mappingFile)，请先同步 YMS 配置")
         }
+        YmsConfigSyncService.validateIpNodeMappingFile(mappingFile)
         val enabledModules = envs["YMS_ENABLE_MODULE"]?.trim().orEmpty()
             .ifEmpty { envs["yms_enable_module"]?.trim().orEmpty() }
         YmsConfigSyncService.verifyConfigBundleScope(
@@ -392,21 +427,54 @@ object YmsRunConfigGenerator {
         }
     }
 
+    internal fun isPluginOwnedLauncherModule(mod: Module): Boolean {
+        val rootManager = ModuleRootManager.getInstance(mod)
+        val hasBootstrapLib = rootManager.orderEntries
+            .filterIsInstance<com.intellij.openapi.roots.LibraryOrderEntry>()
+            .any { it.libraryName == "yms-bootstrap-jar" }
+        return hasBootstrapLib && rootManager.contentRoots.isEmpty()
+    }
+
     private fun ensureLauncherBootstrapModule(project: Project, ymsHome: Path, ymsJar: Path): Module {
         var resolvedModule: Module? = null
         val workspaceRoot = YonDevToolsPaths.projectRoot(project) ?: ymsHome
-        val targetImlPath = YonDevToolsPaths.ensureProjectYmsBootstrapImlPath(workspaceRoot, LAUNCHER_MODULE_NAME)
-            .toAbsolutePath()
-            .normalize()
-        val legacyImlPath = ymsHome.resolve(".idea-$LAUNCHER_MODULE_NAME.iml").toAbsolutePath().normalize()
         val task = Runnable {
             WriteCommandAction.runWriteCommandAction(project) {
                 VirtualFileManager.getInstance().syncRefresh()
                 val moduleManager = ModuleManager.getInstance(project)
-                var mod = moduleManager.findModuleByName(LAUNCHER_MODULE_NAME)
+
+                var chosenName = LAUNCHER_MODULE_NAME
+                var targetImlPath = YonDevToolsPaths.ensureProjectYmsBootstrapImlPath(workspaceRoot, chosenName)
+                    .toAbsolutePath()
+                    .normalize()
+                var legacyImlPath = ymsHome.resolve(".idea-$chosenName.iml").toAbsolutePath().normalize()
+                var mod = moduleManager.findModuleByName(chosenName)
+
+                if (mod != null && !isPluginOwnedLauncherModule(mod)) {
+                    // Existing module belongs to the user -> preserve it untouched and allocate a dedicated managed module name
+                    var suffix = 1
+                    while (true) {
+                        chosenName = if (suffix == 1) {
+                            "$LAUNCHER_MODULE_NAME-managed"
+                        } else {
+                            "$LAUNCHER_MODULE_NAME-managed-$suffix"
+                        }
+                        targetImlPath = YonDevToolsPaths.ensureProjectYmsBootstrapImlPath(workspaceRoot, chosenName)
+                            .toAbsolutePath()
+                            .normalize()
+                        legacyImlPath = ymsHome.resolve(".idea-$chosenName.iml").toAbsolutePath().normalize()
+                        val candidate = moduleManager.findModuleByName(chosenName)
+                        if (candidate == null || isPluginOwnedLauncherModule(candidate)) {
+                            mod = candidate
+                            break
+                        }
+                        suffix++
+                    }
+                }
+
                 if (mod != null && (legacyImlPath.isRegularFile() || !targetImlPath.isRegularFile())) {
                     val modifiable = moduleManager.getModifiableModel()
-                    modifiable.disposeModule(mod)
+                    modifiable.disposeModule(mod!!)
                     modifiable.commit()
                     mod = null
                 }
@@ -416,7 +484,8 @@ object YmsRunConfigGenerator {
                     modifiable.commit()
                 }
                 runCatching { Files.deleteIfExists(legacyImlPath) }
-                val rootModel = ModuleRootManager.getInstance(mod).modifiableModel
+                val finalMod = mod!!
+                val rootModel = ModuleRootManager.getInstance(finalMod).modifiableModel
                 rootModel.inheritSdk()
                 rootModel.orderEntries
                     .filterIsInstance<com.intellij.openapi.roots.LibraryOrderEntry>()
@@ -429,7 +498,7 @@ object YmsRunConfigGenerator {
                 libMod.commit()
                 libTable.commit()
                 rootModel.commit()
-                resolvedModule = mod
+                resolvedModule = finalMod
             }
         }
         val app = ApplicationManager.getApplication()

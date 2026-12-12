@@ -226,15 +226,17 @@ object EngineScriptDownloader {
         )
         var backupDir: Path? = null
         try {
-            val count = extractZipSafely(
+            val extractedCount = extractZipSafely(
                 zipBytes = zipBytes,
                 targetDirectory = tempExtractDir,
                 projectCode = projectCode,
                 logicalTargetDirectory = normalizedTarget
             )
-            if (count <= 0) {
-                throw BusinessException("下载的平台脚本 ZIP 包为空 (0 个脚本文件)，已中止替换以保护本地已有脚本")
+            val validPayloadCount = countValidScriptPayloadFiles(tempExtractDir)
+            if (extractedCount <= 0 || validPayloadCount <= 0) {
+                throw BusinessException("下载的平台脚本 ZIP 包不包含有效脚本文件（仅含空文件、占位符或系统文件），已中止替换以保护本地已有脚本")
             }
+            val count = validPayloadCount
             if (cleanExistingTarget) {
                 if (normalizedTarget.exists()) {
                     val candidateBackup = stagingParent.resolve(
@@ -441,7 +443,7 @@ object EngineScriptDownloader {
                         else -> cleanEntryName
                     }
                 }
-                if (cleanEntryName.isEmpty()) {
+                if (cleanEntryName.isEmpty() || isIgnoredSystemZipEntry(cleanEntryName)) {
                     zis.closeEntry()
                     continue
                 }
@@ -460,6 +462,69 @@ object EngineScriptDownloader {
             }
         }
         return extractedFiles
+    }
+
+    private val IGNORED_OS_JUNK_FILES = setOf(
+        ".DS_Store",
+        "Thumbs.db",
+        "desktop.ini"
+    )
+
+    private val PLACEHOLDER_FILES = setOf(
+        ".gitkeep",
+        ".keep",
+        ".placeholder",
+        "README.md"
+    )
+
+    private val VALID_SCRIPT_EXTENSIONS = setOf(
+        ".sql", ".xml", ".json", ".yaml", ".yml", ".properties", ".csv", ".dml", ".ddl", ".txt", ".zip", ".jar"
+    )
+
+    private fun isIgnoredSystemZipEntry(cleanEntryName: String): Boolean {
+        val norm = cleanEntryName.trimStart('/')
+        if (norm == "__MACOSX" || norm.startsWith("__MACOSX/")) return true
+        val fileName = norm.substringAfterLast('/')
+        return fileName in IGNORED_OS_JUNK_FILES || fileName.startsWith("._")
+    }
+
+    @JvmStatic
+    fun countValidScriptPayloadFiles(rootDir: Path): Int {
+        if (!Files.isDirectory(rootDir)) return 0
+        var validCount = 0
+        Files.walkFileTree(rootDir, object : java.nio.file.SimpleFileVisitor<Path>() {
+            override fun visitFile(
+                file: Path,
+                attrs: java.nio.file.attribute.BasicFileAttributes
+            ): java.nio.file.FileVisitResult {
+                if (!attrs.isRegularFile || attrs.size() <= 0L) {
+                    return java.nio.file.FileVisitResult.CONTINUE
+                }
+                val relSlash = rootDir.relativize(file).toString().replace('\\', '/')
+                if (isIgnoredSystemZipEntry(relSlash)) {
+                    return java.nio.file.FileVisitResult.CONTINUE
+                }
+                val fileName = file.fileName?.toString().orEmpty()
+                if (fileName in PLACEHOLDER_FILES || fileName.startsWith(".")) {
+                    return java.nio.file.FileVisitResult.CONTINUE
+                }
+                val lowerName = fileName.lowercase()
+                val hasSupportedExt = VALID_SCRIPT_EXTENSIONS.any { lowerName.endsWith(it) }
+                if (!hasSupportedExt) {
+                    return java.nio.file.FileVisitResult.CONTINUE
+                }
+                val isBinaryExt = lowerName.endsWith(".zip") || lowerName.endsWith(".jar")
+                if (!isBinaryExt) {
+                    val content = runCatching { Files.readString(file, StandardCharsets.UTF_8) }.getOrNull()
+                    if (content != null && content.isBlank()) {
+                        return java.nio.file.FileVisitResult.CONTINUE
+                    }
+                }
+                validCount++
+                return java.nio.file.FileVisitResult.CONTINUE
+            }
+        })
+        return validCount
     }
 
     /**

@@ -500,6 +500,10 @@ class YprDiscCenterDialog(private val project: Project) : DialogWrapper(project,
                     val settingsXml = BipMavenSettingsService.ensureAndBindProjectMavenSettings(project, overwriteExisting = false)
                     val yprCtlJar = YprCtlMavenResolver.resolveYprCtlJar(project, indicator)
                     val isLegacyV1 = YprCtlMavenResolver.isLegacyV1YprCtlJar(yprCtlJar)
+                    val kernelSummary = YprCtlMavenResolver.describeResolvedKernel(yprCtlJar)
+                    indicator.text = "已选用制盘内核：$kernelSummary"
+                    com.intellij.openapi.diagnostic.Logger.getInstance(YprDiscCenterDialog::class.java)
+                        .info("YPR build [$mode] using kernel: $kernelSummary")
 
                     val stagingDiscDir = YprArtifactCollector.createIsolatedStagingDisc(
                         workspaceRoot = workspaceRoot,

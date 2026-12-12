@@ -277,6 +277,40 @@ public class EngineScriptDownloaderTest {
         }
     }
 
+    @Test
+    public void rejectsDsStorePlaceholderOrEmptyScriptZipWithoutReplacingExistingScripts() throws Exception {
+        Path root = tempFolder.newFolder("ds-store-scripts").toPath();
+        Path target = root.resolve("scripts");
+        Path existing = target.resolve("db/prior.sql");
+        Files.createDirectories(existing.getParent());
+        Files.writeString(existing, "select 1;", StandardCharsets.UTF_8);
+
+        // 1. Only .DS_Store
+        byte[] dsStoreOnly = createZip(".DS_Store", "mac-junk");
+        try {
+            EngineScriptDownloader.extractAndReplaceTargetSafely(dsStoreOnly, target, root, "demo", true);
+            fail("ZIP containing only .DS_Store must be rejected");
+        } catch (BusinessException expected) {
+            assertTrue(Files.isRegularFile(existing));
+            assertEquals("select 1;", Files.readString(existing, StandardCharsets.UTF_8));
+        }
+
+        // 2. Only __MACOSX + .gitkeep + 0-byte SQL file + whitespace SQL file
+        byte[] junkOnly = createZip(
+                "__MACOSX/._init.sql", "junk",
+                "db/.gitkeep", "",
+                "db/empty.sql", "",
+                "db/blank.sql", "   \n\t  "
+        );
+        try {
+            EngineScriptDownloader.extractAndReplaceTargetSafely(junkOnly, target, root, "demo", true);
+            fail("ZIP containing only OS junk / placeholders / blank SQL must be rejected");
+        } catch (BusinessException expected) {
+            assertTrue(Files.isRegularFile(existing));
+            assertEquals("select 1;", Files.readString(existing, StandardCharsets.UTF_8));
+        }
+    }
+
     private byte[] createZip(String... pathAndContentPairs) throws Exception {
         ByteArrayOutputStream baos = new ByteArrayOutputStream();
         try (ZipOutputStream zos = new ZipOutputStream(baos, StandardCharsets.UTF_8)) {

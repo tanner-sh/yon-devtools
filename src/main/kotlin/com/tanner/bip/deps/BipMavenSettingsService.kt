@@ -48,7 +48,16 @@ object BipMavenSettingsService {
     private const val YONYOU_PUBLIC_REPO_URL: String = "https://repo.yyrd.com/artifactory/yonyou-public/"
     private const val YONYOU_REMOTE_CACHE_ID: String = "maven-yonyou-remote-cache"
     private const val YONYOU_REMOTE_CACHE_URL: String = "https://repo.yyrd.com/artifactory/maven-yonyou-remote-cache/"
+    internal const val USER_DERIVED_SETTINGS_MARKER: String = "<!-- yon-devtools:derived-from-user-settings -->"
     private val LEGACY_SETTINGS_NS_REGEX = Regex("http://maven\\.apache\\.org/SETTINGS/1\\.[01]\\.0")
+
+    data class PreparedManagedSettingsUpdate(
+        val targetPath: Path,
+        val originalContent: String,
+        val updatedContent: String
+    ) {
+        val hasChanges: Boolean get() = updatedContent != originalContent
+    }
     private val LEGACY_SETTINGS_XSD_REGEX = Regex("https?://maven\\.apache\\.org/xsd/settings-1\\.[01]\\.0\\.xsd")
 
     data class SanitizedRootSettings(
@@ -253,6 +262,9 @@ object BipMavenSettingsService {
         }
         if (requiresSchema120Upgrade(sanitizedXml)) {
             sanitizedXml = upgradeSettingsSchemaTo120(sanitizedXml)
+        }
+        if (!sanitizedXml.contains(USER_DERIVED_SETTINGS_MARKER)) {
+            sanitizedXml = injectUserDerivedMarker(sanitizedXml)
         }
         val upgradedSchema = sanitizedXml.contains("SETTINGS/1.2.0") && !rawXml.contains("SETTINGS/1.2.0")
         ensureWorkDirGitignoreIfInsideWorkDir(managedFallbackTarget)
@@ -491,24 +503,111 @@ object BipMavenSettingsService {
             refreshSettingsInVfs(targetPath)
         } else {
             upgradeExistingSettingsInPlace(targetPath)
+            val effectiveDomain = resolveRecommendedMavenRepoDomain(project)
             val creds = BipCredentialStore.getMavenRepoCredentials(project)
-            syncCredentialsInManagedSettingsXml(targetPath, creds?.first, creds?.second)
+            syncManagedSettingsXml(targetPath, effectiveDomain, creds?.first, creds?.second)
         }
         return targetPath
     }
 
+    private fun injectUserDerivedMarker(xmlContent: String): String {
+        val declEnd = xmlContent.indexOf("?>")
+        return if (xmlContent.trimStart().startsWith("<?xml") && declEnd >= 0) {
+            xmlContent.substring(0, declEnd + 2) + "\n$USER_DERIVED_SETTINGS_MARKER" + xmlContent.substring(declEnd + 2)
+        } else {
+            "$USER_DERIVED_SETTINGS_MARKER\n$xmlContent"
+        }
+    }
+
     /**
-     * Synchronizes ONLY the plugin-managed `<server><id>jfrog</id>...</server>` credentials inside
-     * `.yon-devtools/maven/settings.xml` whenever credentials are updated or cleared, preserving any
-     * other user-defined `<server>` entries and never touching non-managed project XML files.
+     * Pre-parses, validates ownership, and pre-renders updates to `.yon-devtools/maven/settings.xml`
+     * (both `jfrog` repository/pluginRepository URLs and `jfrog` server credentials) WITHOUT mutating disk,
+     * so callers can validate everything before committing project state or credentials.
      */
     @JvmStatic
-    fun syncExistingManagedSettingsCredentials(project: Project): Boolean {
-        val basePath = project.basePath?.takeIf { it.isNotBlank() } ?: return false
+    @Throws(BusinessException::class)
+    fun prepareManagedSettingsUpdate(
+        project: Project,
+        targetRepoDomain: String?,
+        username: String?,
+        password: String?
+    ): PreparedManagedSettingsUpdate? {
+        val basePath = project.basePath?.takeIf { it.isNotBlank() } ?: return null
         val managedPath = YonDevToolsPaths.projectMavenSettingsPath(Paths.get(basePath))
-        if (!managedPath.isRegularFile()) return false
+        if (!managedPath.isRegularFile()) return null
+        val raw = try {
+            Files.readString(managedPath, StandardCharsets.UTF_8)
+        } catch (e: Exception) {
+            throw BusinessException("读取托管 Maven settings.xml 失败: ${e.message}", e)
+        }
+        val updated = updateManagedSettingsRepositoryAndCredentialsInXml(
+            xmlContent = raw,
+            targetRepoDomain = targetRepoDomain,
+            username = username,
+            password = password
+        )
+        return PreparedManagedSettingsUpdate(
+            targetPath = managedPath,
+            originalContent = raw,
+            updatedContent = updated
+        )
+    }
+
+    @JvmStatic
+    @Throws(BusinessException::class)
+    fun commitPreparedManagedSettingsUpdate(prepared: PreparedManagedSettingsUpdate?): Boolean {
+        if (prepared == null || !prepared.hasChanges) return false
+        try {
+            writeSettingsAtomically(prepared.targetPath, prepared.updatedContent)
+            refreshSettingsInVfs(prepared.targetPath)
+            return true
+        } catch (e: Exception) {
+            throw BusinessException("写入托管 Maven settings.xml 失败: ${e.message}", e)
+        }
+    }
+
+    @JvmStatic
+    fun rollbackManagedSettingsUpdate(prepared: PreparedManagedSettingsUpdate?) {
+        if (prepared == null || !prepared.hasChanges) return
+        runCatching {
+            writeSettingsAtomically(prepared.targetPath, prepared.originalContent)
+            refreshSettingsInVfs(prepared.targetPath)
+        }
+    }
+
+    /**
+     * Synchronizes both the plugin-managed `jfrog` repository/pluginRepository URLs and
+     * `<server><id>jfrog</id>...</server>` credentials inside `.yon-devtools/maven/settings.xml`.
+     */
+    @JvmStatic
+    @Throws(BusinessException::class)
+    fun syncExistingManagedSettingsCredentials(project: Project): Boolean {
+        val effectiveDomain = resolveRecommendedMavenRepoDomain(project)
         val creds = BipCredentialStore.getMavenRepoCredentials(project)
-        return syncCredentialsInManagedSettingsXml(managedPath, creds?.first, creds?.second)
+        val prepared = prepareManagedSettingsUpdate(project, effectiveDomain, creds?.first, creds?.second)
+            ?: return false
+        return commitPreparedManagedSettingsUpdate(prepared)
+    }
+
+    @JvmStatic
+    @Throws(BusinessException::class)
+    fun syncManagedSettingsXml(
+        managedSettingsFile: Path,
+        targetRepoDomain: String?,
+        username: String?,
+        password: String?
+    ): Boolean {
+        if (!managedSettingsFile.isRegularFile()) return false
+        val raw = try {
+            Files.readString(managedSettingsFile, StandardCharsets.UTF_8)
+        } catch (e: Exception) {
+            throw BusinessException("读取托管 Maven settings.xml 失败: ${e.message}", e)
+        }
+        val updated = updateManagedSettingsRepositoryAndCredentialsInXml(raw, targetRepoDomain, username, password)
+        if (updated == raw) return false
+        writeSettingsAtomically(managedSettingsFile, updated)
+        refreshSettingsInVfs(managedSettingsFile)
+        return true
     }
 
     @JvmStatic
@@ -534,8 +633,27 @@ object BipMavenSettingsService {
         username: String?,
         password: String?
     ): String {
+        return updateManagedSettingsRepositoryAndCredentialsInXml(
+            xmlContent = xmlContent,
+            targetRepoDomain = null,
+            username = username,
+            password = password
+        )
+    }
+
+    @JvmStatic
+    @Throws(BusinessException::class)
+    internal fun updateManagedSettingsRepositoryAndCredentialsInXml(
+        xmlContent: String,
+        targetRepoDomain: String?,
+        username: String?,
+        password: String?
+    ): String {
         val cleanUser = username?.trim().orEmpty()
         val cleanPass = password.orEmpty()
+        val normalizedTargetDomain = targetRepoDomain?.trim()?.takeIf { it.isNotEmpty() }?.let { normalizeRepoDomain(it) }
+        val isUserDerived = xmlContent.contains(USER_DERIVED_SETTINGS_MARKER)
+
         val doc = parseMavenSettingsXml(xmlContent)
         val root = doc.documentElement
             ?: throw BusinessException("托管 Maven settings.xml 缺少根节点，已保留原文件")
@@ -543,8 +661,78 @@ object BipMavenSettingsService {
             throw BusinessException("托管 Maven settings.xml 根节点不是 <settings>，已保留原文件")
         }
 
-        var matchedServers = 0
         var mutated = false
+        var updatedRepoUrls = false
+
+        if (normalizedTargetDomain != null) {
+            val expectedRepoUrl = "$normalizedTargetDomain/artifactory/repository/"
+            val expectedPluginRepoUrl = "$normalizedTargetDomain/artifactory/repository"
+            val jfrogRepos = ArrayList<Pair<Element, Boolean>>()
+            for (profilesElem in directChildElements(root, "profiles")) {
+                for (profileElem in directChildElements(profilesElem, "profile")) {
+                    for (reposElem in directChildElements(profileElem, "repositories")) {
+                        for (repoElem in directChildElements(reposElem, "repository")) {
+                            val idElem = directChildElements(repoElem, "id").firstOrNull() ?: continue
+                            if (idElem.textContent.trim() == "jfrog") {
+                                jfrogRepos.add(repoElem to false)
+                            }
+                        }
+                    }
+                    for (pluginReposElem in directChildElements(profileElem, "pluginRepositories")) {
+                        for (pluginRepoElem in directChildElements(pluginReposElem, "pluginRepository")) {
+                            val idElem = directChildElements(pluginRepoElem, "id").firstOrNull() ?: continue
+                            if (idElem.textContent.trim() == "jfrog") {
+                                jfrogRepos.add(pluginRepoElem to true)
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (jfrogRepos.isNotEmpty()) {
+                val existingUrls = jfrogRepos.mapNotNull { (elem, _) ->
+                    directChildElements(elem, "url").firstOrNull()?.textContent?.trim()?.takeIf { it.isNotEmpty() }
+                }
+                val allMatchTarget = existingUrls.isNotEmpty() && existingUrls.all { url ->
+                    normalizeRepoDomain(url).equals(normalizedTargetDomain, ignoreCase = true)
+                }
+                val allManagedArtifactoryUrls = existingUrls.isNotEmpty() && existingUrls.all { url ->
+                    url.trimEnd('/').endsWith("/artifactory/repository", ignoreCase = true)
+                }
+
+                if (!allMatchTarget) {
+                    if (isUserDerived || !allManagedArtifactoryUrls) {
+                        throw BusinessException(
+                            "当前托管 Maven settings.xml 派生自用户配置或包含自定义 jfrog 仓库地址，无法确认仓库归属，已停止自动写入凭据。" +
+                                "请通过「重新生成 Maven settings.xml」重新绑定后再应用。"
+                        )
+                    }
+                    for ((repoElem, isPluginRepo) in jfrogRepos) {
+                        val urlElem = directChildElements(repoElem, "url").firstOrNull() ?: continue
+                        val targetUrl = if (isPluginRepo) expectedPluginRepoUrl else expectedRepoUrl
+                        if (urlElem.textContent.trim() != targetUrl) {
+                            urlElem.textContent = targetUrl
+                            mutated = true
+                            updatedRepoUrls = true
+                        }
+                    }
+                }
+            } else if (isUserDerived && (cleanUser.isNotEmpty() || cleanPass.isNotEmpty())) {
+                val hasJfrogServer = directChildElements(root, "servers").any { serversElem ->
+                    directChildElements(serversElem, "server").any { serverElem ->
+                        directChildElements(serverElem, "id").firstOrNull()?.textContent?.trim() == "jfrog"
+                    }
+                }
+                if (hasJfrogServer) {
+                    throw BusinessException(
+                        "当前托管 Maven settings.xml 派生自用户配置且未找到托管 jfrog 仓库声明，无法确认凭据归属，已停止自动写入。" +
+                            "请重新绑定或重新生成托管 Maven settings.xml。"
+                    )
+                }
+            }
+        }
+
+        var matchedServers = 0
         for (serversElem in directChildElements(root, "servers")) {
             for (serverElem in directChildElements(serversElem, "server")) {
                 val idElem = directChildElements(serverElem, "id").firstOrNull() ?: continue
@@ -587,13 +775,56 @@ object BipMavenSettingsService {
                 mutated = true
             }
         }
-        if (matchedServers == 0 || !mutated) {
+        if (!mutated) {
             return xmlContent
         }
 
-        val serialized = serializeMavenSettingsXml(doc, includeXmlDeclaration = xmlContent.trimStart().startsWith("<?xml"))
-        verifyUpdatedJfrogCredentials(serialized, cleanUser, cleanPass)
+        var serialized = serializeMavenSettingsXml(doc, includeXmlDeclaration = xmlContent.trimStart().startsWith("<?xml"))
+        if (updatedRepoUrls && normalizedTargetDomain != null && normalizedTargetDomain.startsWith("http://", ignoreCase = true)) {
+            if (requiresHttpBlockerOverride(serialized)) {
+                serialized = injectHttpBlockerMirrorOverride(serialized)
+            }
+            if (requiresSchema120Upgrade(serialized)) {
+                serialized = upgradeSettingsSchemaTo120(serialized)
+            }
+        }
+        if (matchedServers > 0) {
+            verifyUpdatedJfrogCredentials(serialized, cleanUser, cleanPass)
+        }
+        if (updatedRepoUrls && normalizedTargetDomain != null) {
+            verifyUpdatedJfrogRepoUrls(serialized, normalizedTargetDomain)
+        }
         return serialized
+    }
+
+    @Throws(BusinessException::class)
+    private fun verifyUpdatedJfrogRepoUrls(xmlContent: String, expectedNormalizedDomain: String) {
+        val reparsed = parseMavenSettingsXml(xmlContent)
+        val root = reparsed.documentElement ?: throw BusinessException("校验更新后的 Maven settings.xml 失败：缺少根节点")
+        val expectedRepoUrl = "$expectedNormalizedDomain/artifactory/repository/"
+        val expectedPluginRepoUrl = "$expectedNormalizedDomain/artifactory/repository"
+        for (profilesElem in directChildElements(root, "profiles")) {
+            for (profileElem in directChildElements(profilesElem, "profile")) {
+                for (reposElem in directChildElements(profileElem, "repositories")) {
+                    for (repoElem in directChildElements(reposElem, "repository")) {
+                        if (directChildElements(repoElem, "id").firstOrNull()?.textContent?.trim() != "jfrog") continue
+                        val actual = directChildElements(repoElem, "url").firstOrNull()?.textContent?.trim().orEmpty()
+                        if (actual != expectedRepoUrl) {
+                            throw BusinessException("校验更新后的 Maven settings.xml 失败：jfrog 仓库地址未更新为 $expectedRepoUrl")
+                        }
+                    }
+                }
+                for (pluginReposElem in directChildElements(profileElem, "pluginRepositories")) {
+                    for (pluginRepoElem in directChildElements(pluginReposElem, "pluginRepository")) {
+                        if (directChildElements(pluginRepoElem, "id").firstOrNull()?.textContent?.trim() != "jfrog") continue
+                        val actual = directChildElements(pluginRepoElem, "url").firstOrNull()?.textContent?.trim().orEmpty()
+                        if (actual != expectedPluginRepoUrl) {
+                            throw BusinessException("校验更新后的 Maven settings.xml 失败：jfrog 插件仓库地址未更新为 $expectedPluginRepoUrl")
+                        }
+                    }
+                }
+            }
+        }
     }
 
     @Throws(BusinessException::class)

@@ -314,31 +314,39 @@ object YmsHomeDeployService {
                 deleteDirectoryIfEmptyAndContained(realTarget, realTarget.resolve("external"))
             }
         }
-        cleanOwnedYmsModulesDir(realTarget, realTarget.resolve("modules"), hasBootstrapMarkers || isDedicatedYmsHomeDir)
-        cleanOwnedYmsConfigDir(realTarget, configDir, hasBootstrapMarkers || isDedicatedYmsHomeDir)
-        cleanOwnedYmsLogsDir(realTarget, realTarget.resolve("logs"), hasBootstrapMarkers || isDedicatedYmsHomeDir)
+        cleanOwnedYmsModulesDir(realTarget, realTarget.resolve("modules"))
+        cleanOwnedYmsConfigDir(realTarget, configDir)
+        cleanOwnedYmsLogsDir(realTarget, realTarget.resolve("logs"))
     }
 
-    private fun cleanOwnedYmsModulesDir(realRoot: Path, modulesDir: Path, fullContainerConfirmed: Boolean) {
+    private fun cleanOwnedYmsModulesDir(realRoot: Path, modulesDir: Path) {
         if (!isStrictlyContainedDirectory(realRoot, modulesDir)) return
         Files.list(modulesDir).use { topDirs ->
             for (topDir in topDirs.toList()) {
                 if (!isStrictlyContainedDirectory(realRoot, topDir)) continue
-                val hasYmsSubModule = Files.list(topDir).use { subDirs ->
-                    subDirs.anyMatch { sub ->
-                        isStrictlyContainedDirectory(realRoot, sub) &&
-                            isStrictlyContainedRegularFile(realRoot, sub.resolve("WEB-INF/classes/iuap-yms-module/module.xml"))
+                if (isStrictlyContainedRegularFile(realRoot, topDir.resolve("module.xml")) ||
+                    isStrictlyContainedRegularFile(realRoot, topDir.resolve("WEB-INF/classes/iuap-yms-module/module.xml"))
+                ) {
+                    deleteRecursivelyContained(realRoot, topDir)
+                    continue
+                }
+                Files.list(topDir).use { subDirs ->
+                    for (sub in subDirs.toList()) {
+                        if (isStrictlyContainedDirectory(realRoot, sub) &&
+                            (isStrictlyContainedRegularFile(realRoot, sub.resolve("WEB-INF/classes/iuap-yms-module/module.xml")) ||
+                                isStrictlyContainedRegularFile(realRoot, sub.resolve("module.xml")))
+                        ) {
+                            deleteRecursivelyContained(realRoot, sub)
+                        }
                     }
                 }
-                if (hasYmsSubModule || fullContainerConfirmed) {
-                    deleteRecursivelyContained(realRoot, topDir)
-                }
+                deleteDirectoryIfEmptyAndContained(realRoot, topDir)
             }
         }
         deleteDirectoryIfEmptyAndContained(realRoot, modulesDir)
     }
 
-    private fun cleanOwnedYmsConfigDir(realRoot: Path, configDir: Path, fullContainerConfirmed: Boolean) {
+    private fun cleanOwnedYmsConfigDir(realRoot: Path, configDir: Path) {
         if (!isStrictlyContainedDirectory(realRoot, configDir)) return
         val manifestFile = configDir.resolve(YmsConfigSyncService.CONSOLE_CONFIG_MANIFEST_FILE)
         val manifestOwnedFiles = if (isStrictlyContainedRegularFile(realRoot, manifestFile)) {
@@ -355,10 +363,7 @@ object YmsHomeDeployService {
             for (file in files.toList()) {
                 if (!isStrictlyContainedRegularFile(realRoot, file)) continue
                 val name = file.fileName?.toString().orEmpty()
-                if (name in YMS_OWNED_CONFIG_FILES ||
-                    name in manifestOwnedFiles ||
-                    (fullContainerConfirmed && name.endsWith(".json"))
-                ) {
+                if (name in YMS_OWNED_CONFIG_FILES || name in manifestOwnedFiles) {
                     Files.deleteIfExists(file)
                 }
             }
@@ -366,15 +371,13 @@ object YmsHomeDeployService {
         deleteDirectoryIfEmptyAndContained(realRoot, configDir)
     }
 
-    private fun cleanOwnedYmsLogsDir(realRoot: Path, logsDir: Path, fullContainerConfirmed: Boolean) {
+    private fun cleanOwnedYmsLogsDir(realRoot: Path, logsDir: Path) {
         if (!isStrictlyContainedDirectory(realRoot, logsDir)) return
         Files.list(logsDir).use { files ->
             for (file in files.toList()) {
                 if (!isStrictlyContainedRegularFile(realRoot, file)) continue
                 val name = file.fileName?.toString().orEmpty()
-                if (name.startsWith("yms") || name.startsWith("remote-service-trace") ||
-                    (fullContainerConfirmed && (name.endsWith(".log") || name.contains(".log.")))
-                ) {
+                if (name.startsWith("yms") || name.startsWith("remote-service-trace")) {
                     Files.deleteIfExists(file)
                 }
             }

@@ -26,6 +26,7 @@ import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.Paths
 import java.time.Duration
+import java.util.UUID
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CompletionStage
 import java.util.concurrent.ConcurrentHashMap
@@ -44,15 +45,25 @@ import kotlin.io.path.isRegularFile
 object ChromeCdpLauncher {
 
     const val SESSION_TOKEN_COOKIE_NAME: String = "yht_access_token"
+    const val INSTANCE_ARG_PREFIX: String = "--yon-devtools-instance="
     private const val CDP_PORT_START: Int = 9222
     private const val CDP_PORT_END: Int = 9399
     private const val PORT_MARKER_FILE: String = ".cdp-port"
     private val IPV4_LITERAL_REGEX = Regex("^\\d{1,3}(\\.\\d{1,3}){3}$")
     private val gson = Gson()
-    private val activePortsByProfile = ConcurrentHashMap<String, Int>()
+    private val activeMarkersByProfile = ConcurrentHashMap<String, DebugInstanceMarker>()
     private val activeWatchdogsByProfile = ConcurrentHashMap<String, ScheduledFuture<*>>()
     private val mirroredCookieKeysByProfile = ConcurrentHashMap<String, Set<Pair<String, String>>>()
+    private val lastManagedRdbgaByProfile = ConcurrentHashMap<String, String>()
     private val persistedSessionCookiesByProfile = ConcurrentHashMap<String, String>()
+
+    data class DebugInstanceMarker(
+        val port: Int,
+        val pid: Long,
+        val profileDir: String,
+        val instanceId: String,
+        val browserWsUrl: String
+    )
 
     private val localHttpClient: HttpClient by lazy {
         HttpClient.newBuilder()
@@ -99,15 +110,27 @@ object ChromeCdpLauncher {
         } else {
             val chromeExe = resolveChromeExecutable(bipSettings.state.chromeExecutablePath)
             port = allocateDebugPort()
-            val args = buildChromeArguments(port, profileDir, "about:blank")
-            try {
+            val instanceId = UUID.randomUUID().toString()
+            val args = buildChromeArguments(port, profileDir, "about:blank", instanceId)
+            val launchedProcess = try {
                 GeneralCommandLine(chromeExe.toAbsolutePath().toString())
                     .withParameters(args)
                     .createProcess()
             } catch (e: Exception) {
                 throw BusinessException("启动独立 Chrome 实例失败 (${chromeExe}): ${e.message}")
             }
-            rememberDebugPort(profileDir, port)
+            val pid = runCatching { launchedProcess.pid() }.getOrDefault(-1L)
+            val browserWsUrl = awaitBrowserWebSocketUrl(port)
+            rememberDebugInstance(
+                profileDir = profileDir,
+                marker = DebugInstanceMarker(
+                    port = port,
+                    pid = pid,
+                    profileDir = profileDir.toAbsolutePath().normalize().toString(),
+                    instanceId = instanceId,
+                    browserWsUrl = browserWsUrl
+                )
+            )
             reused = false
         }
 
@@ -120,6 +143,10 @@ object ChromeCdpLauncher {
             navigateUrl = targetUrl,
             base64Rdbga = resolvedRdbga.base64
         )
+        val profileKey = profileDir.toAbsolutePath().normalize().toString()
+        if (resolvedRdbga.base64.isNotBlank()) {
+            lastManagedRdbgaByProfile[profileKey] = resolvedRdbga.base64
+        }
         runCatching { syncCookiesOnce(project, port) }
         ensureCookieSyncWatchdog(project)
 
@@ -240,12 +267,14 @@ object ChromeCdpLauncher {
             val profileKey = resolveProfileDirectory(project).toAbsolutePath().normalize().toString()
             persistWorkbenchSessionCookieIfChanged(project, profileKey, allCookies, workbenchOrigin)
             val previousKeys = mirroredCookieKeysByProfile[profileKey].orEmpty()
+            val previousManagedRdbga = lastManagedRdbgaByProfile[profileKey]
             val plan = computeCookieSyncPlan(
                 allCookies = allCookies,
                 workbenchOrigin = workbenchOrigin,
                 base64Rdbga = resolvedRdbga.base64,
                 localOrigins = localOrigins,
-                previouslyMirroredKeys = previousKeys
+                previouslyMirroredKeys = previousKeys,
+                lastManagedRdbga = previousManagedRdbga
             )
             mirroredCookieKeysByProfile[profileKey] = plan.activeMirroredKeys
             if (plan.cookiesToDelete.isNotEmpty()) {
@@ -263,6 +292,11 @@ object ChromeCdpLauncher {
             if (toSet != null && toSet.size() > 0) {
                 val setParams = JsonObject().apply { add("cookies", toSet) }
                 session.send("Storage.setCookies", setParams)
+            }
+            if (resolvedRdbga.base64.isNotBlank()) {
+                lastManagedRdbgaByProfile[profileKey] = resolvedRdbga.base64
+            } else {
+                lastManagedRdbgaByProfile.remove(profileKey)
             }
         }
     }
@@ -324,12 +358,14 @@ object ChromeCdpLauncher {
     ).cookiesToSet
 
     @JvmStatic
+    @JvmOverloads
     fun computeCookieSyncPlan(
         allCookies: JsonArray,
         workbenchOrigin: String,
         base64Rdbga: String,
         localOrigins: List<String>,
-        previouslyMirroredKeys: Set<Pair<String, String>> = emptySet()
+        previouslyMirroredKeys: Set<Pair<String, String>> = emptySet(),
+        lastManagedRdbga: String? = null
     ): CookieSyncPlan {
         val normalizedOrigin = BipEndpointResolver.normalizeOrigin(workbenchOrigin)
         val targetHost = runCatching { URI.create(normalizedOrigin).host?.lowercase() }.getOrNull()
@@ -372,9 +408,10 @@ object ChromeCdpLauncher {
             }
         }
 
+        val deletions = mutableListOf<LocalCookieDeletion>()
         var workbenchNeedsRdbga = false
+        val rdbgaKey = RdbgaCodec.COOKIE_NAME to "/"
         if (base64Rdbga.isNotBlank()) {
-            val rdbgaKey = RdbgaCodec.COOKIE_NAME to "/"
             val currentWbRdbga = sourceByKey[rdbgaKey]?.value
             if (currentWbRdbga != base64Rdbga) {
                 workbenchNeedsRdbga = true
@@ -387,9 +424,26 @@ object ChromeCdpLauncher {
                 httpOnly = false,
                 expires = null
             )
+        } else {
+            // Local debug route is empty -> NEVER mirror any stale workbench rdbga onto local dev origins!
+            val currentWbRdbga = sourceByKey.remove(rdbgaKey)?.value
+            val managedOld = lastManagedRdbga?.trim().orEmpty()
+            if (managedOld.isNotEmpty()) {
+                // Only remove rdbga when it still matches the exact value previously written by this plugin
+                // so a user-defined rdbga cookie is never clobbered.
+                if (currentWbRdbga == managedOld) {
+                    deletions.add(LocalCookieDeletion(RdbgaCodec.COOKIE_NAME, normalizedOrigin, "/"))
+                }
+                for (localUrl in localOrigins) {
+                    val localHost = runCatching { URI.create(localUrl).host?.lowercase() }.getOrNull().orEmpty()
+                    if (localHost.isEmpty()) continue
+                    if (existingByHostAndKey[Triple(localHost, RdbgaCodec.COOKIE_NAME, "/")] == managedOld) {
+                        deletions.add(LocalCookieDeletion(RdbgaCodec.COOKIE_NAME, localUrl, "/"))
+                    }
+                }
+            }
         }
 
-        val deletions = mutableListOf<LocalCookieDeletion>()
         val revokedKeys = previouslyMirroredKeys.filter { it !in sourceByKey }
         if (revokedKeys.isNotEmpty()) {
             for (localUrl in localOrigins) {
@@ -397,7 +451,10 @@ object ChromeCdpLauncher {
                 if (localHost.isEmpty()) continue
                 for ((revokedName, revokedPath) in revokedKeys) {
                     if (Triple(localHost, revokedName, revokedPath) in existingByHostAndKey) {
-                        deletions.add(LocalCookieDeletion(revokedName, localUrl, revokedPath))
+                        val candidateDel = LocalCookieDeletion(revokedName, localUrl, revokedPath)
+                        if (candidateDel !in deletions) {
+                            deletions.add(candidateDel)
+                        }
                     }
                 }
             }
@@ -472,23 +529,28 @@ object ChromeCdpLauncher {
     }
 
     @JvmStatic
+    @JvmOverloads
     fun buildChromeArguments(
         port: Int,
         profileDir: Path,
-        initialUrl: String = "about:blank"
-    ): List<String> = listOf(
-        "--remote-debugging-port=$port",
-        "--user-data-dir=${profileDir.toAbsolutePath()}",
-        "--remote-allow-origins=*",
-        "--no-first-run",
-        "--no-default-browser-check",
-        "--test-type",
-        "--ignore-certificate-errors",
-        "--disable-web-security",
-        "--allow-running-insecure-content",
-        "--disable-features=SameSiteByDefaultCookies,CookiesWithoutSameSiteMustBeSecure,BlockInsecurePrivateNetworkRequests,PrivateNetworkAccessRespectPreflightResults",
-        initialUrl
-    )
+        initialUrl: String = "about:blank",
+        instanceId: String? = null
+    ): List<String> = buildList {
+        add("--remote-debugging-port=$port")
+        add("--user-data-dir=${profileDir.toAbsolutePath()}")
+        add("--remote-allow-origins=*")
+        add("--no-first-run")
+        add("--no-default-browser-check")
+        add("--test-type")
+        add("--ignore-certificate-errors")
+        add("--disable-web-security")
+        add("--allow-running-insecure-content")
+        add("--disable-features=SameSiteByDefaultCookies,CookiesWithoutSameSiteMustBeSecure,BlockInsecurePrivateNetworkRequests,PrivateNetworkAccessRespectPreflightResults")
+        if (!instanceId.isNullOrBlank()) {
+            add("$INSTANCE_ARG_PREFIX$instanceId")
+        }
+        add(initialUrl)
+    }
 
     @JvmStatic
     fun buildSetRdbgaCookiePayload(
@@ -686,8 +748,9 @@ object ChromeCdpLauncher {
             throw BusinessException("当前项目的独立联调 Chrome 仍在运行，请先关闭该 Chrome 窗口后再清理浏览器缓存")
         }
         val key = profileDir.toAbsolutePath().normalize().toString()
-        activePortsByProfile.remove(key)
+        activeMarkersByProfile.remove(key)
         mirroredCookieKeysByProfile.remove(key)
+        lastManagedRdbgaByProfile.remove(key)
         persistedSessionCookiesByProfile.remove(key)
         runCatching { BipCredentialStore.setAutoSessionCookie(project, "") }
         YonDevToolsPaths.deleteRecursivelyQuietly(profileDir)
@@ -710,37 +773,150 @@ object ChromeCdpLauncher {
         }.getOrNull()
     }
 
-    private fun findAliveDebugPort(profileDir: Path): Int? {
-        val key = profileDir.toAbsolutePath().normalize().toString()
-        val cached = activePortsByProfile[key]
-        if (cached != null && isCdpEndpointAlive(cached)) {
-            return cached
+    @JvmStatic
+    fun verifyDebugInstanceIdentity(
+        marker: DebugInstanceMarker,
+        expectedProfileDir: Path,
+        liveBrowserWsUrl: String?,
+        processAliveChecker: (Long) -> Boolean = { pid ->
+            ProcessHandle.of(pid).map { it.isAlive }.orElse(false)
+        },
+        processCommandLineProvider: (Long) -> String? = { pid ->
+            ProcessHandle.of(pid).map { handle ->
+                val info = handle.info()
+                val args = info.arguments().orElse(null)?.joinToString(" ").orEmpty()
+                val cmd = info.commandLine().orElse("").orEmpty()
+                if (cmd.isNotBlank()) cmd else args
+            }.orElse(null)
         }
-        val marker = profileDir.resolve(PORT_MARKER_FILE)
-        if (marker.isRegularFile()) {
-            val saved = runCatching { Files.readString(marker, StandardCharsets.UTF_8).trim().toIntOrNull() }
-                .getOrNull()
-            if (saved != null && isCdpEndpointAlive(saved)) {
-                activePortsByProfile[key] = saved
-                return saved
+    ): Boolean {
+        if (marker.port <= 0) return false
+        val expectedNorm = expectedProfileDir.toAbsolutePath().normalize().toString()
+        if (marker.profileDir != expectedNorm) return false
+        if (marker.instanceId.isBlank() || marker.browserWsUrl.isBlank()) return false
+        if (liveBrowserWsUrl.isNullOrBlank() || liveBrowserWsUrl != marker.browserWsUrl) return false
+        if (marker.pid > 0L) {
+            if (!processAliveChecker(marker.pid)) return false
+            val cmdLine = runCatching { processCommandLineProvider(marker.pid) }.getOrNull().orEmpty()
+            if (cmdLine.isNotBlank()) {
+                if (cmdLine.contains("--user-data-dir=") && !cmdLine.contains(expectedNorm)) {
+                    return false
+                }
+                if (cmdLine.contains(INSTANCE_ARG_PREFIX) &&
+                    !cmdLine.contains("$INSTANCE_ARG_PREFIX${marker.instanceId}")
+                ) {
+                    return false
+                }
             }
         }
-        activePortsByProfile.remove(key)
+        return true
+    }
+
+    internal fun parseDebugInstanceMarker(raw: String): DebugInstanceMarker? {
+        val trimmed = raw.trim()
+        if (!trimmed.startsWith("{")) return null
+        return runCatching {
+            val obj = JsonParser.parseString(trimmed).asJsonObject
+            val port = obj.get("port")?.asInt ?: return null
+            val pid = obj.get("pid")?.asLong ?: -1L
+            val profileDir = obj.get("profileDir")?.asString.orEmpty()
+            val instanceId = obj.get("instanceId")?.asString.orEmpty()
+            val browserWsUrl = obj.get("browserWsUrl")?.asString.orEmpty()
+            if (port <= 0 || profileDir.isBlank() || instanceId.isBlank() || browserWsUrl.isBlank()) {
+                null
+            } else {
+                DebugInstanceMarker(port, pid, profileDir, instanceId, browserWsUrl)
+            }
+        }.getOrNull()
+    }
+
+    internal fun serializeDebugInstanceMarker(marker: DebugInstanceMarker): String {
+        val obj = JsonObject().apply {
+            addProperty("port", marker.port)
+            addProperty("pid", marker.pid)
+            addProperty("profileDir", marker.profileDir)
+            addProperty("instanceId", marker.instanceId)
+            addProperty("browserWsUrl", marker.browserWsUrl)
+        }
+        return gson.toJson(obj)
+    }
+
+    internal fun findAliveDebugPort(
+        profileDir: Path,
+        browserWsUrlFetcher: (Int) -> String? = ::fetchBrowserWebSocketUrl,
+        processAliveChecker: (Long) -> Boolean = { pid ->
+            ProcessHandle.of(pid).map { it.isAlive }.orElse(false)
+        },
+        processCommandLineProvider: (Long) -> String? = { pid ->
+            ProcessHandle.of(pid).map { handle ->
+                val info = handle.info()
+                val args = info.arguments().orElse(null)?.joinToString(" ").orEmpty()
+                val cmd = info.commandLine().orElse("").orEmpty()
+                if (cmd.isNotBlank()) cmd else args
+            }.orElse(null)
+        }
+    ): Int? {
+        val normProfile = profileDir.toAbsolutePath().normalize()
+        val key = normProfile.toString()
+        val markerFile = normProfile.resolve(PORT_MARKER_FILE)
+
+        val cached = activeMarkersByProfile[key]
+        if (cached != null) {
+            val liveWs = browserWsUrlFetcher(cached.port)
+            if (verifyDebugInstanceIdentity(cached, normProfile, liveWs, processAliveChecker, processCommandLineProvider)) {
+                return cached.port
+            }
+            activeMarkersByProfile.remove(key, cached)
+        }
+
+        if (markerFile.isRegularFile()) {
+            val raw = runCatching { Files.readString(markerFile, StandardCharsets.UTF_8) }.getOrNull().orEmpty()
+            val parsed = parseDebugInstanceMarker(raw)
+            if (parsed != null) {
+                val liveWs = browserWsUrlFetcher(parsed.port)
+                if (verifyDebugInstanceIdentity(parsed, normProfile, liveWs, processAliveChecker, processCommandLineProvider)) {
+                    activeMarkersByProfile[key] = parsed
+                    return parsed.port
+                }
+            }
+            // Marker is legacy/unverified/stale (e.g. port now owned by another browser or process exited) -> clean up!
+            runCatching { Files.deleteIfExists(markerFile) }
+        }
+        activeMarkersByProfile.remove(key)
         return null
     }
 
-    private fun rememberDebugPort(profileDir: Path, port: Int) {
-        val key = profileDir.toAbsolutePath().normalize().toString()
-        activePortsByProfile[key] = port
+    internal fun rememberDebugInstance(profileDir: Path, marker: DebugInstanceMarker) {
+        val normProfile = profileDir.toAbsolutePath().normalize()
+        val key = normProfile.toString()
+        activeMarkersByProfile[key] = marker
         runCatching {
-            Files.createDirectories(profileDir)
-            Files.writeString(profileDir.resolve(PORT_MARKER_FILE), port.toString(), StandardCharsets.UTF_8)
+            Files.createDirectories(normProfile)
+            Files.writeString(
+                normProfile.resolve(PORT_MARKER_FILE),
+                serializeDebugInstanceMarker(marker),
+                StandardCharsets.UTF_8
+            )
         }
     }
 
-    private fun isCdpEndpointAlive(port: Int): Boolean {
-        val body = httpGetLocal("http://127.0.0.1:$port/json/version", timeoutMs = 700) ?: return false
-        return body.contains("webSocketDebuggerUrl")
+    private fun fetchBrowserWebSocketUrl(port: Int): String? {
+        val body = httpGetLocal("http://127.0.0.1:$port/json/version", timeoutMs = 700) ?: return null
+        return runCatching {
+            JsonParser.parseString(body).asJsonObject.get("webSocketDebuggerUrl")?.asString
+        }.getOrNull()?.takeIf { it.isNotBlank() }
+    }
+
+    private fun awaitBrowserWebSocketUrl(port: Int): String {
+        val deadline = System.currentTimeMillis() + 10_000L
+        while (System.currentTimeMillis() < deadline) {
+            val wsUrl = fetchBrowserWebSocketUrl(port)
+            if (!wsUrl.isNullOrBlank()) {
+                return wsUrl
+            }
+            Thread.sleep(200)
+        }
+        return ""
     }
 
     private fun allocateDebugPort(): Int {

@@ -1,6 +1,7 @@
 package com.tanner.bip.ypr
 
 import com.intellij.execution.configurations.GeneralCommandLine
+import com.intellij.openapi.diagnostic.Logger
 import com.intellij.openapi.progress.ProgressIndicator
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.util.SystemInfo
@@ -36,6 +37,14 @@ object YprCtlMavenResolver {
     const val YONYOU_PUBLIC_SNAPSHOTS_REPO: String =
         "yonyou-snapshots::::https://repo.yyrd.com/artifactory/iUAP-Snapshots/"
     private const val V1_START_CLASS_MARKER: String = "CommandClientApplication"
+    private val LOG = Logger.getInstance(YprCtlMavenResolver::class.java)
+
+    data class KernelCandidate(
+        val artifactId: String,
+        val version: String
+    ) {
+        val coordinates: String get() = "$GROUP_ID:$artifactId:$version"
+    }
 
     enum class YprBuildMode(val displayLabel: String) {
         PRODUCT_DISC("完整旗舰版安装盘 (product)"),
@@ -87,6 +96,69 @@ object YprCtlMavenResolver {
     }
 
     @JvmStatic
+    fun describeResolvedKernel(yprCtlJar: Path): String {
+        val legacyV1 = isLegacyV1YprCtlJar(yprCtlJar)
+        val kind = if (legacyV1) "v1 (legacy Spring Shell)" else "v2"
+        val fileName = yprCtlJar.fileName?.toString().orEmpty()
+        return "$kind [$fileName] (${yprCtlJar.toAbsolutePath().normalize()})"
+    }
+
+    /**
+     * Resolves the requested YPR kernel version strictly before considering older cached versions:
+     * 1. Use local cache ONLY if the requested primary version is already cached.
+     * 2. Otherwise attempt to download the requested primary version first.
+     * 3. Never silently downgrade to a cached older version (e.g. v1) when v2 was requested, because v1 omits
+     *    QP `--modules` / `--patchUsage` flags; instead report any available local fallback clearly.
+     */
+    @JvmStatic
+    @Throws(BusinessException::class)
+    fun resolveYprCtlJarFromRepo(
+        localRepo: Path,
+        configuredVersion: String,
+        downloader: (KernelCandidate, Path) -> Pair<Boolean, String>
+    ): Path {
+        val cleanVer = configuredVersion.trim().ifEmpty { BipProjectSettings.DEFAULT_YPR_CTL_VERSION }
+        val primary = if (cleanVer == "1.0-SNAPSHOT") {
+            KernelCandidate(ARTIFACT_ID_V1, "1.0-SNAPSHOT")
+        } else {
+            KernelCandidate(ARTIFACT_ID_V2, cleanVer)
+        }
+        val fallback = if (primary.artifactId == ARTIFACT_ID_V1) {
+            KernelCandidate(ARTIFACT_ID_V2, "1.0.0-RELEASE")
+        } else {
+            KernelCandidate(ARTIFACT_ID_V1, "1.0-SNAPSHOT")
+        }
+
+        // 1. Check local cache ONLY for the explicitly requested primary version
+        val primaryCached = computeLocalRepoJarPath(localRepo, primary.version, primary.artifactId)
+        if (primaryCached.isRegularFile()) {
+            LOG.info("Using cached YPR kernel ${primary.coordinates}: ${describeResolvedKernel(primaryCached)}")
+            return primaryCached
+        }
+
+        // 2. Attempt to download the requested primary version before looking at any fallback cache
+        val (downloaded, tail) = downloader(primary, primaryCached)
+        if (downloaded && primaryCached.isRegularFile()) {
+            LOG.info("Downloaded YPR kernel ${primary.coordinates}: ${describeResolvedKernel(primaryCached)}")
+            return primaryCached
+        }
+
+        // 3. Requested version unavailable -> report clear failure + any available local fallback option
+        val fallbackCached = computeLocalRepoJarPath(localRepo, fallback.version, fallback.artifactId)
+        val fallbackHint = if (fallbackCached.isRegularFile()) {
+            "\n检测到本地 Maven 缓存存在可用的回退版本 ${fallback.coordinates}（$fallbackCached）。" +
+                "为避免制盘参数行为静默降级（v1 内核不支持 QP 按模块过滤），插件未自动替换。" +
+                "如需在离线环境回退使用，请将设置中的「制盘内核版本」改为 ${fallback.version}，或在「自定义本地 JAR」中指定该路径。"
+        } else {
+            "\n若处于纯内网离线环境，可在旗舰版设置页手动指定本地 iuap-ypr-ctl JAR 路径。"
+        }
+        val tailBlock = if (tail.isNotBlank()) "\n$tail" else ""
+        throw BusinessException(
+            "解析指定制盘内核 ${primary.coordinates} 失败（本地未缓存且仓库拉取失败）。$fallbackHint$tailBlock"
+        )
+    }
+
+    @JvmStatic
     @Throws(BusinessException::class)
     fun resolveYprCtlJar(
         project: Project,
@@ -99,6 +171,7 @@ object YprCtlMavenResolver {
             if (!jar.isRegularFile()) {
                 throw BusinessException("配置的自定义 iuap-ypr-ctl JAR 文件不存在: $customPath")
             }
+            LOG.info("Using custom YPR kernel: ${describeResolvedKernel(jar)}")
             return jar
         }
 
@@ -106,39 +179,21 @@ object YprCtlMavenResolver {
         val workDir = Paths.get(project.basePath ?: ".")
         val projectLocalJar = workDir.resolve("disk/iuap-ypr-ctl.jar")
         if (projectLocalJar.isRegularFile()) {
+            LOG.info("Using project-local YPR kernel: ${describeResolvedKernel(projectLocalJar)}")
             return projectLocalJar
         }
 
         val configuredVer = state.yprCtlVersion.trim().ifEmpty { BipProjectSettings.DEFAULT_YPR_CTL_VERSION }
         val localRepo = BipMavenRunner.resolveLocalMavenRepository(project)
 
-        // Check local Maven cache first (both v2 and official v1 1.0-SNAPSHOT)
-        val candidates = buildList {
-            if (configuredVer == "1.0-SNAPSHOT") {
-                add(ARTIFACT_ID_V1 to "1.0-SNAPSHOT")
-                add(ARTIFACT_ID_V2 to "1.0.0-RELEASE")
-            } else {
-                add(ARTIFACT_ID_V2 to configuredVer)
-                add(ARTIFACT_ID_V1 to "1.0-SNAPSHOT")
-            }
-        }
-        for ((artId, ver) in candidates) {
-            val cached = computeLocalRepoJarPath(localRepo, ver, artId)
-            if (cached.isRegularFile()) {
-                return cached
-            }
-        }
-
-        val settingsXml = BipMavenSettingsService.ensureAndBindProjectMavenSettings(project, overwriteExisting = false)
-        var lastTail = ""
-        for ((artId, ver) in candidates) {
-            val expectedJar = computeLocalRepoJarPath(localRepo, ver, artId)
-            indicator?.text = "正在从用友 Maven 仓库按需拉取制盘内核 $artId:$ver …"
+        return resolveYprCtlJarFromRepo(localRepo, configuredVer) { candidate, expectedJar ->
+            val settingsXml = BipMavenSettingsService.ensureAndBindProjectMavenSettings(project, overwriteExisting = false)
+            indicator?.text = "正在从用友 Maven 仓库按需拉取制盘内核 ${candidate.artifactId}:${candidate.version} …"
             val args = buildList {
                 add("dependency:get")
-                add("-Dartifact=$GROUP_ID:$artId:$ver:jar")
+                add("-Dartifact=${candidate.coordinates}:jar")
                 add("-Dtransitive=false")
-                if (artId == ARTIFACT_ID_V1) {
+                if (candidate.artifactId == ARTIFACT_ID_V1) {
                     add("-DremoteRepositories=$YONYOU_PUBLIC_SNAPSHOTS_REPO")
                 }
             }
@@ -149,15 +204,9 @@ object YprCtlMavenResolver {
                 explicitSettingsXml = settingsXml
             )
             val output = BipProcessConsoleRunner.runCapturing(cmd, indicator, timeoutMs = 5 * 60 * 1000)
-            if (output.exitCode == 0 && expectedJar.isRegularFile()) {
-                return expectedJar
-            }
-            lastTail = (output.stdoutLines + output.stderrLines).takeLast(20).joinToString("\n")
+            val tail = (output.stdoutLines + output.stderrLines).takeLast(20).joinToString("\n")
+            (output.exitCode == 0 && expectedJar.isRegularFile()) to tail
         }
-
-        throw BusinessException(
-            "从 Maven 仓库拉取旗舰版制盘工具 ($ARTIFACT_ID_V1 / $ARTIFACT_ID_V2) 失败。若处于纯内网离线环境，可在旗舰版设置页手动指定本地 iuap-ypr-ctl JAR 路径。\n$lastTail"
-        )
     }
 
     @JvmStatic

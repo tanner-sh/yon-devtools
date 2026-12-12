@@ -558,4 +558,90 @@ public class YmsConfigSyncServiceTest {
             Assert.assertTrue(expected.getMessage().contains("yonbip_config.json"));
         }
     }
+
+    @Test
+    public void cleanYmsHomePreservesCustomJsonNonYmsModulesAndCustomLogs() throws Exception {
+        Path root = temp.newFolder("yms-home").toPath();
+        Files.writeString(root.resolve("yms.jar"), "test", StandardCharsets.UTF_8);
+        Path configDir = Files.createDirectories(root.resolve("config"));
+        Path customJson = configDir.resolve("my-custom.json");
+        Files.writeString(customJson, "{\"keep\":true}", StandardCharsets.UTF_8);
+        Path managedJson = configDir.resolve("module_config.json");
+        Files.writeString(managedJson, "{}", StandardCharsets.UTF_8);
+        Files.writeString(configDir.resolve(".yms_console_config.manifest"), "module_config.json\n", StandardCharsets.UTF_8);
+
+        // Deployed YMS module + user custom directory under modules/
+        Path ymsModXml = root.resolve("modules/grp/demo-mod/WEB-INF/classes/iuap-yms-module/module.xml");
+        Files.createDirectories(ymsModXml.getParent());
+        Files.writeString(ymsModXml, "<module name=\"demo\" context=\"/demo\"/>", StandardCharsets.UTF_8);
+        Path customModFile = root.resolve("modules/custom-user-dir/notes.txt");
+        Files.createDirectories(customModFile.getParent());
+        Files.writeString(customModFile, "user-keep", StandardCharsets.UTF_8);
+
+        // YMS log + user custom log
+        Path logsDir = Files.createDirectories(root.resolve("logs"));
+        Path ymsLog = logsDir.resolve("yms-app.log");
+        Path customLog = logsDir.resolve("my-custom.log");
+        Files.writeString(ymsLog, "yms", StandardCharsets.UTF_8);
+        Files.writeString(customLog, "custom", StandardCharsets.UTF_8);
+
+        YmsHomeDeployService.cleanYmsHomeDirectory(root, null, null);
+
+        Assert.assertFalse("Plugin-owned yms.jar must be deleted", Files.exists(root.resolve("yms.jar")));
+        Assert.assertFalse("Manifest-owned module_config.json must be deleted", Files.exists(managedJson));
+        Assert.assertTrue("User custom JSON must be preserved", Files.exists(customJson));
+        Assert.assertFalse("YMS deployed module must be deleted", Files.exists(ymsModXml));
+        Assert.assertTrue("User custom directory under modules/ must be preserved", Files.exists(customModFile));
+        Assert.assertFalse("YMS log must be deleted", Files.exists(ymsLog));
+        Assert.assertTrue("User custom log must be preserved", Files.exists(customLog));
+    }
+
+    @Test
+    public void rejectsCorruptedEmptyArrayOrInvalidFieldIpNodeMappingOnPreLaunch() throws Exception {
+        Path root = temp.newFolder("yms-route-validate").toPath();
+        Path cfg = Files.createDirectories(root.resolve("config"));
+        String host = "https://example.invalid";
+        YmsConfigSyncService.writeScopedConsoleConfigs(
+                cfg, host, "dev",
+                Map.of(
+                        "module_config.json", new JsonObject(),
+                        "yms_middleware.json", new JsonObject(),
+                        "yonbip_config.json", new JsonObject()
+                )
+        );
+        YmsConfigSyncService.writeScopedIpNodeMapping(cfg, host, "dev", new JsonObject());
+
+        // 1. Valid object passes
+        YmsRunConfigGenerator.verifyPreLaunchEnvironment(
+                root, Map.of("mw_profiles_active", "dev", "YMS_ENABLE_MODULE", "app"), host, "dev");
+
+        // 2. Truncated object "{" -> REJECTED
+        Files.writeString(cfg.resolve("ip_node_mapping.json"), "{", StandardCharsets.UTF_8);
+        Assert.assertThrows(BusinessException.class, () ->
+                YmsRunConfigGenerator.verifyPreLaunchEnvironment(
+                        root, Map.of("mw_profiles_active", "dev", "YMS_ENABLE_MODULE", "app"), host, "dev"));
+
+        // 3. Empty file -> REJECTED
+        Files.writeString(cfg.resolve("ip_node_mapping.json"), "   ", StandardCharsets.UTF_8);
+        Assert.assertThrows(BusinessException.class, () ->
+                YmsRunConfigGenerator.verifyPreLaunchEnvironment(
+                        root, Map.of("mw_profiles_active", "dev", "YMS_ENABLE_MODULE", "app"), host, "dev"));
+
+        // 4. JSON array "[]" -> REJECTED
+        Files.writeString(cfg.resolve("ip_node_mapping.json"), "[]", StandardCharsets.UTF_8);
+        Assert.assertThrows(BusinessException.class, () ->
+                YmsRunConfigGenerator.verifyPreLaunchEnvironment(
+                        root, Map.of("mw_profiles_active", "dev", "YMS_ENABLE_MODULE", "app"), host, "dev"));
+
+        // 5. Invalid ip_nodes field type -> REJECTED
+        Files.writeString(cfg.resolve("ip_node_mapping.json"), "{\"app\":{\"context\":\"/app\",\"ip_nodes\":\"not-array\"}}", StandardCharsets.UTF_8);
+        Assert.assertThrows(BusinessException.class, () ->
+                YmsRunConfigGenerator.verifyPreLaunchEnvironment(
+                        root, Map.of("mw_profiles_active", "dev", "YMS_ENABLE_MODULE", "app"), host, "dev"));
+
+        // 6. Valid route object with context & ip_nodes -> PASSES
+        Files.writeString(cfg.resolve("ip_node_mapping.json"), "{\"app\":{\"context\":\"/app\",\"ip_nodes\":[\"127.0.0.1:62871\"]}}", StandardCharsets.UTF_8);
+        YmsRunConfigGenerator.verifyPreLaunchEnvironment(
+                root, Map.of("mw_profiles_active", "dev", "YMS_ENABLE_MODULE", "app"), host, "dev");
+    }
 }
