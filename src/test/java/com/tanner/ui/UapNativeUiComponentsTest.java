@@ -395,4 +395,34 @@ public class UapNativeUiComponentsTest extends BasePlatformTestCase {
             YonProjectStackDetector.invalidateCache(getProject());
         }
     }
+
+    public void testDataSourcePasswordRevealToggleAndCopyDecryptedPassword() throws Exception {
+        UapDataSourceComponent dsComponent = new UapDataSourceComponent(
+                getProject(),
+                UapDataSourceComponent.Mode.MANAGER
+        );
+        try {
+            dsComponent.getPwdText().setText("decrypted-secret-2026");
+            assertFalse("Manager mode password field must remain read-only", dsComponent.getPwdText().isEditable());
+            assertTrue("Manager mode password field must remain selectable/enabled", dsComponent.getPwdText().isEnabled());
+            assertTrue("Password must be masked by default", dsComponent.getPwdText().getEchoChar() != 0);
+
+            // Toggle reveal -> echoChar becomes 0 (plaintext visible)
+            dsComponent.getTogglePwdBtn().doClick();
+            assertEquals("Echo char must be 0 when password is revealed", 0, dsComponent.getPwdText().getEchoChar());
+
+            // Copy button puts decrypted password into clipboard
+            dsComponent.getCopyPwdBtn().doClick();
+            String copied = com.intellij.openapi.ide.CopyPasteManager.getInstance()
+                    .getContents(java.awt.datatransfer.DataFlavor.stringFlavor);
+            assertEquals("decrypted-secret-2026", copied);
+
+            // Toggle hide or begin new load -> masks password again
+            dsComponent.beginDataSourceLoad();
+            assertTrue("New datasource load must automatically re-mask password", dsComponent.getPwdText().getEchoChar() != 0);
+            assertFalse(dsComponent.getTogglePwdBtn().isSelected());
+        } finally {
+            dsComponent.dispose();
+        }
+    }
 }

@@ -2,6 +2,7 @@ package com.tanner.devconfig.ui
 
 import com.intellij.icons.AllIcons
 import com.intellij.openapi.Disposable
+import com.intellij.openapi.ide.CopyPasteManager
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.ui.ComboBox
 import com.intellij.openapi.ui.MessageType
@@ -34,8 +35,10 @@ import com.tanner.prop.entity.DataSourceMeta
 import com.tanner.prop.entity.ToolUtils
 import com.tanner.ui.UapBackgroundTasks
 import com.tanner.ui.UapNotifications
+import java.awt.BorderLayout
 import java.awt.Dimension
 import java.awt.FlowLayout
+import java.awt.datatransfer.StringSelection
 import java.awt.event.ItemEvent
 import java.util.LinkedHashMap
 import java.util.concurrent.atomic.AtomicBoolean
@@ -45,6 +48,7 @@ import javax.swing.JCheckBox
 import javax.swing.JComboBox
 import javax.swing.JPanel
 import javax.swing.JTextField
+import javax.swing.JToggleButton
 import javax.swing.ListSelectionModel
 import javax.swing.event.DocumentEvent
 import javax.swing.table.DefaultTableModel
@@ -87,6 +91,17 @@ class UapDataSourceComponent @JvmOverloads constructor(
     val oidText: JBTextField = JBTextField()
     val userText: JBTextField = JBTextField()
     val pwdText: JBPasswordField = JBPasswordField()
+    private val defaultPwdEchoChar: Char = pwdText.echoChar.takeIf { it != 0.toChar() } ?: '\u2022'
+    val togglePwdBtn: JToggleButton = JToggleButton(AllIcons.Actions.Show).apply {
+        toolTipText = "显示解密后的明文密码"
+        isFocusable = false
+        margin = JBUI.insets(2, 4)
+    }
+    val copyPwdBtn: JButton = JButton(AllIcons.Actions.Copy).apply {
+        toolTipText = "复制解密后的明文密码"
+        isFocusable = false
+        margin = JBUI.insets(2, 4)
+    }
     val baseChx: JBCheckBox = JBCheckBox("基准库").apply { isEnabled = false }
     val devChx: JBCheckBox = JBCheckBox("开发库 (design)").apply { isEnabled = false }
 
@@ -149,7 +164,6 @@ class UapDataSourceComponent @JvmOverloads constructor(
             field.isEditable = false
         }
         pwdText.isEditable = false
-        pwdText.isEnabled = false
         dbTypeBox.isEnabled = false
         driverBox.isEnabled = false
     }
@@ -240,7 +254,17 @@ class UapDataSourceComponent @JvmOverloads constructor(
             row("用户名：") {
                 cell(userText).align(AlignX.FILL).resizableColumn()
                 label("密码：")
-                cell(pwdText).align(AlignX.FILL).resizableColumn()
+                val pwdActions = JPanel(FlowLayout(FlowLayout.RIGHT, JBUI.scale(2), 0)).apply {
+                    isOpaque = false
+                    add(togglePwdBtn)
+                    add(copyPwdBtn)
+                }
+                val pwdContainer = JPanel(BorderLayout(JBUI.scale(4), 0)).apply {
+                    isOpaque = false
+                    add(pwdText, BorderLayout.CENTER)
+                    add(pwdActions, BorderLayout.EAST)
+                }
+                cell(pwdContainer).align(AlignX.FILL).resizableColumn()
             }.layout(RowLayout.PARENT_GRID)
         }
     }
@@ -261,6 +285,7 @@ class UapDataSourceComponent @JvmOverloads constructor(
                 }
                 populatingFields = true
                 try {
+                    setPasswordVisible(false)
                     if (!dsName.isNullOrBlank() && dsMetaMap.containsKey(dsName)) {
                         currMeta = dsMetaMap[dsName]
                         DataSourceUtil.fillDataSourceMeta(this)
@@ -315,6 +340,28 @@ class UapDataSourceComponent @JvmOverloads constructor(
                     parentComponent = component,
                     onExited = { reloadAsync() }
                 )
+            }
+        }
+
+        togglePwdBtn.addActionListener {
+            setPasswordVisible(togglePwdBtn.isSelected)
+        }
+        copyPwdBtn.addActionListener {
+            val plain = String(pwdText.password)
+            if (plain.isEmpty()) {
+                val msg = "当前数据源密码为空或未解密"
+                if (copyPwdBtn.isShowing) {
+                    UapNotifications.showInlineBalloon(copyPwdBtn, msg, MessageType.WARNING)
+                } else {
+                    UapNotifications.warn(projectContext, "无法复制密码", msg)
+                }
+            } else {
+                CopyPasteManager.getInstance().setContents(StringSelection(plain))
+                if (copyPwdBtn.isShowing) {
+                    UapNotifications.showInlineBalloon(copyPwdBtn, "已复制解密后的明文密码到剪贴板", MessageType.INFO)
+                } else {
+                    UapNotifications.info(projectContext, "已复制密码", "解密后的明文密码已复制到剪贴板")
+                }
             }
         }
 
@@ -611,7 +658,16 @@ class UapDataSourceComponent @JvmOverloads constructor(
 
     override fun getDriverInfoMap(): MutableMap<String, DriverInfo> = driverMap
 
+    fun setPasswordVisible(visible: Boolean) {
+        if (togglePwdBtn.isSelected != visible) {
+            togglePwdBtn.isSelected = visible
+        }
+        pwdText.echoChar = if (visible) 0.toChar() else defaultPwdEchoChar
+        togglePwdBtn.toolTipText = if (visible) "隐藏明文密码" else "显示解密后的明文密码"
+    }
+
     override fun beginDataSourceLoad(): Long {
+        setPasswordVisible(false)
         loadedHome = null
         loadedXmlBytes = null
         if (mode == Mode.MANAGER) {
@@ -655,6 +711,8 @@ class UapDataSourceComponent @JvmOverloads constructor(
         dbBox.isEnabled = enabled
         testBtn.isEnabled = enabled
         refreshBtn.isEnabled = enabled
+        togglePwdBtn.isEnabled = enabled
+        copyPwdBtn.isEnabled = enabled
         // Keep SysConfig launcher always clickable when not mid-load so users can initialize a fresh NC Home
         sysConfigBtn.isEnabled = enabled
         if (mode == Mode.SELECTOR) {
