@@ -21,14 +21,15 @@ object ClassPathConstantUtil {
     var libPathMap: MutableMap<String, String> = HashMap()
 
     /**
-     * nc 类路径 顺序不可更改
-     *
-     * @return
+     * nc 类路径顺序：NCCloud_Library 优先于 Product_Common_Library，
+     * 保证零侵入模式下选中目标 Web 应用的 WEB-INF/{classes,lib}（及 external/classes 补丁）
+     * 优先于历史迁移到 external/lib 的公共 JAR。
      */
     @JvmStatic
     fun getNCLibrary(): MutableList<String> {
         val ncLibraries = ArrayList<String>()
         ncLibraries.add(PATH_NAME_ANT)
+        ncLibraries.add(PATH_NAME_NCCLOUD)
         ncLibraries.add(PATH_NAME_PRODUCT)
         ncLibraries.add(PATH_NAME_MIDDLEWARE)
         ncLibraries.add(PATH_NAME_FRAMEWORK)
@@ -36,7 +37,6 @@ object ClassPathConstantUtil {
         ncLibraries.add(PATH_NAME_CLIENT)
         ncLibraries.add(PATH_NAME_PRIVATE)
         ncLibraries.add(PATH_NAME_LANG)
-        ncLibraries.add(PATH_NAME_NCCLOUD)
         ncLibraries.add(PATH_NAME_EJB)
         ncLibraries.add(PATH_NAME_RESOURCES)
         return ncLibraries

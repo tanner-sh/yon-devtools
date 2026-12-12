@@ -1,4 +1,6 @@
+import org.gradle.api.tasks.bundling.Jar
 import org.gradle.api.tasks.compile.JavaCompile
+import org.gradle.language.jvm.tasks.ProcessResources
 import org.jetbrains.intellij.platform.gradle.IntelliJPlatformType
 import org.jetbrains.intellij.platform.gradle.TestFrameworkType
 import org.jetbrains.kotlin.gradle.dsl.JvmDefaultMode
@@ -38,6 +40,24 @@ kotlin {
     }
 }
 
+val uapRuntimeStubs = sourceSets.create("uapRuntimeStubs") {
+    java.setSrcDirs(listOf("src/uapRuntimeStubs/java"))
+}
+
+val uapRuntime = sourceSets.create("uapRuntime") {
+    java.setSrcDirs(listOf("src/uapRuntime/java"))
+    compileClasspath += uapRuntimeStubs.output
+}
+
+val uapRuntimeJar = tasks.register<Jar>("uapRuntimeJar") {
+    archiveBaseName.set("uap-debug-runtime")
+    archiveVersion.set("")
+    from(uapRuntime.output)
+    exclude("META-INF/plugin.xml")
+    isPreserveFileTimestamps = false
+    isReproducibleFileOrder = true
+}
+
 dependencies {
     intellijPlatform {
         intellijIdeaCommunity("2024.3.6")
@@ -47,6 +67,8 @@ dependencies {
     }
 
     testImplementation("junit:junit:4.13.2")
+    testImplementation(uapRuntime.output)
+    testImplementation(uapRuntimeStubs.output)
 }
 
 intellijPlatform {
@@ -92,6 +114,23 @@ tasks.withType<JavaCompile>().configureEach {
     options.release = 21
     options.encoding = "UTF-8"
     options.compilerArgs.addAll(listOf("-Xlint:deprecation", "-Xlint:unchecked"))
+}
+
+tasks.named<JavaCompile>("compileUapRuntimeStubsJava") {
+    options.release = 8
+    options.compilerArgs.add("-Xlint:-options")
+}
+
+tasks.named<JavaCompile>("compileUapRuntimeJava") {
+    options.release = 8
+    options.compilerArgs.add("-Xlint:-options")
+}
+
+tasks.named<ProcessResources>("processResources") {
+    dependsOn(uapRuntimeJar)
+    from(uapRuntimeJar) {
+        into("runtime")
+    }
 }
 
 tasks.withType<Test>().configureEach {

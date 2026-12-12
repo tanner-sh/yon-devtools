@@ -5,6 +5,7 @@ import com.intellij.openapi.actionSystem.CommonDataKeys
 import com.intellij.openapi.progress.ProgressIndicator
 import com.intellij.openapi.util.text.StringUtil
 import com.tanner.base.BusinessException
+import com.tanner.base.UapHomeProfileDetector
 import com.tanner.base.UapProjectEnvironment
 import java.io.File
 import java.nio.file.Files
@@ -22,18 +23,40 @@ object ExtendCopyUtil {
     @JvmStatic
     @Throws(Exception::class)
     fun copyToNCHome(event: AnActionEvent): Int {
-        val homePath = UapProjectEnvironment.getInstance(event.project)?.uapHomePath
+        val env = UapProjectEnvironment.getInstance(event.project)
+        val homePath = env?.uapHomePath
         if (StringUtil.isEmptyOrSpaces(homePath)) {
             throw BusinessException("Not set NC Home")
         }
         val selected = event.getData(CommonDataKeys.VIRTUAL_FILE)
             ?: throw BusinessException("请选择鉴权文件或目录")
-        return copyToNCHome(homePath, Path.of(selected.path), null)
+        return copyToNCHome(homePath, Path.of(selected.path), env?.activeWebApp, null)
     }
 
     @JvmStatic
     @Throws(Exception::class)
     fun copyToNCHome(homePath: String?, selected: Path?, indicator: ProgressIndicator?): Int {
+        return copyToNCHome(homePath, selected, null, indicator)
+    }
+
+    @JvmStatic
+    fun resolveTargetYyconfigRoot(homePath: String, activeWebApp: String? = null): Path {
+        val profile = UapHomeProfileDetector.detect(homePath)
+        val extendDir = profile?.resolveExtendDir(activeWebApp)
+        if (extendDir != null) {
+            return extendDir.resolve("yyconfig").toAbsolutePath().normalize()
+        }
+        return Path.of(homePath + HOME_CONFIG_FILE_PATH).toAbsolutePath().normalize()
+    }
+
+    @JvmStatic
+    @Throws(Exception::class)
+    fun copyToNCHome(
+        homePath: String?,
+        selected: Path?,
+        activeWebApp: String?,
+        indicator: ProgressIndicator?
+    ): Int {
         if (StringUtil.isEmptyOrSpaces(homePath)) {
             throw BusinessException("Not set NC Home")
         }
@@ -41,7 +64,7 @@ object ExtendCopyUtil {
             throw BusinessException("请选择鉴权文件或目录")
         }
         val source = selected.toAbsolutePath().normalize()
-        val targetRoot = Path.of(homePath + HOME_CONFIG_FILE_PATH).toAbsolutePath().normalize()
+        val targetRoot = resolveTargetYyconfigRoot(homePath!!, activeWebApp)
         val files: List<Path> = if (Files.isDirectory(source)) {
             Files.walk(source).use { stream ->
                 stream.asSequence()

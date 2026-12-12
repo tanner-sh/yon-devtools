@@ -30,7 +30,7 @@ class CopyExtendAction : AbstractAnAction() {
             onUiRestore = null,
             backgroundWork = { indicator ->
                 try {
-                    ExtendCopyUtil.copyToNCHome(homePath, source, indicator)
+                    ExtendCopyUtil.copyToNCHome(homePath, source, environment.activeWebApp, indicator)
                 } catch (e: RuntimeException) {
                     throw e
                 } catch (e: Exception) {

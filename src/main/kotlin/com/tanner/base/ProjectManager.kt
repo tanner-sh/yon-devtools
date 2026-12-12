@@ -60,6 +60,7 @@ class ProjectManager {
                     ModuleRootModificationUtil.addDependency(module, library)
                 }
             }
+            ensureNcLibraryOrder(module)
         }
         val app: Application? = ApplicationManager.getApplication()
         if (app == null || app.isDispatchThread) {
@@ -86,6 +87,7 @@ class ProjectManager {
                         ModuleRootModificationUtil.addDependency(module, library)
                     }
                 }
+                ensureNcLibraryOrder(module)
             }
         }
         val app: Application? = ApplicationManager.getApplication()
@@ -103,6 +105,37 @@ class ProjectManager {
             }
         }
         return false
+    }
+
+    /**
+     * Ensures [ClassPathConstantUtil.PATH_NAME_NCCLOUD] precedes [ClassPathConstantUtil.PATH_NAME_PRODUCT]
+     * in existing modules whose dependencies were created under the legacy order.
+     */
+    private fun ensureNcLibraryOrder(module: Module) {
+        val currentEntries = ModuleRootManager.getInstance(module).orderEntries
+        val productIdx = currentEntries.indexOfFirst {
+            it is LibraryOrderEntry && it.libraryName == ClassPathConstantUtil.PATH_NAME_PRODUCT
+        }
+        val nccloudIdx = currentEntries.indexOfFirst {
+            it is LibraryOrderEntry && it.libraryName == ClassPathConstantUtil.PATH_NAME_NCCLOUD
+        }
+        if (productIdx < 0 || nccloudIdx < 0 || nccloudIdx < productIdx) {
+            return
+        }
+        ModuleRootModificationUtil.updateModel(module) { model ->
+            val entries = model.orderEntries.toMutableList()
+            val pIdx = entries.indexOfFirst {
+                it is LibraryOrderEntry && it.libraryName == ClassPathConstantUtil.PATH_NAME_PRODUCT
+            }
+            val nIdx = entries.indexOfFirst {
+                it is LibraryOrderEntry && it.libraryName == ClassPathConstantUtil.PATH_NAME_NCCLOUD
+            }
+            if (pIdx >= 0 && nIdx > pIdx) {
+                val nccloudEntry = entries.removeAt(nIdx)
+                entries.add(pIdx, nccloudEntry)
+                model.rearrangeOrderEntries(entries.toTypedArray())
+            }
+        }
     }
 
     fun <T> getService(project: Project?, clazz: Class<T>): T? {

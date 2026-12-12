@@ -11,6 +11,7 @@ import com.intellij.openapi.project.Project
 import com.intellij.openapi.util.text.StringUtil
 import com.tanner.base.BaseUtil
 import com.tanner.base.BusinessException
+import com.tanner.base.UapHomeProfileDetector
 import com.tanner.base.UapProjectEnvironment
 import com.tanner.prop.entity.ClusterInfo
 import com.tanner.prop.entity.DomainInfo
@@ -23,8 +24,20 @@ object CreatApplicationConfigurationUtil {
 
     const val DEFALUT_PORT: Int = 80
     const val DEFALUT_IP: String = "127.0.0.1"
-    private const val serverClass = "ufmiddle.start.tomcat.StartDirectServer"
-    private const val clientClass = "nc.starter.test.JStarter"
+    const val SERVER_CLASS: String = "ufmiddle.start.tomcat.StartDirectServer"
+    const val SPRING_BOOT_SERVER_CLASS: String = "nccloud.FBIPApplication"
+    const val CLIENT_CLASS: String = "nc.starter.test.JStarter"
+
+    private const val serverClass = SERVER_CLASS
+    private const val clientClass = CLIENT_CLASS
+
+    @JvmStatic
+    fun isManagedServerClass(mainClassName: String?): Boolean =
+        mainClassName == SERVER_CLASS || mainClassName == SPRING_BOOT_SERVER_CLASS
+
+    @JvmStatic
+    fun isManagedUapMainClass(mainClassName: String?): Boolean =
+        isManagedServerClass(mainClassName) || mainClassName == CLIENT_CLASS
 
     /**
      * 设置启动application
@@ -42,12 +55,13 @@ object CreatApplicationConfigurationUtil {
         val selectModule: Module = BaseUtil.getModule(event)
         configName = selectModule.name + configName
         val existing = runManager.findConfigurationByName(configName)
-        val expectedMainClass = if (serverFlag) serverClass else clientClass
         if (existing != null) {
             val existingApplication = existing.configuration
-            if (existingApplication !is ApplicationConfiguration
-                || expectedMainClass != existingApplication.mainClassName
-            ) {
+            val matchesKind = existingApplication is ApplicationConfiguration && (
+                (serverFlag && isManagedServerClass(existingApplication.mainClassName)) ||
+                    (!serverFlag && clientClass == existingApplication.mainClassName)
+                )
+            if (!matchesKind) {
                 throw BusinessException("已存在同名的非 UAP 运行配置: $configName")
             }
         }
@@ -75,18 +89,29 @@ object CreatApplicationConfigurationUtil {
         if (homePath == null || StringUtil.isEmptyOrSpaces(homePath)) {
             throw BusinessException("请先设置NC Home")
         }
+        val profile = UapHomeProfileDetector.detect(homePath)
+        val languageLevel = LanguageLevelUtil.getEffectiveLanguageLevel(selectModule)
+        val feature = languageLevel.toJavaVersion().feature
+        if (serverFlag && profile != null && profile.isSpringBootLayout()) {
+            val appRoot = profile.effectiveAppRoot.toString()
+            conf.mainClassName = SPRING_BOOT_SERVER_CLASS
+            conf.vmParameters = getDefaultSpringBootServerVMParameters(feature, appRoot)
+            conf.setModule(selectModule)
+            conf.workingDirectory = appRoot
+            conf.shortenCommandLine = ShortenCommandLine.CLASSPATH_FILE
+            return
+        }
         val propXml = PropXml()
         val filename = File(homePath).path + "/ierp/bin/prop.xml"
         val file = File(filename)
         if (!file.exists()) {
             throw BusinessException("file :prop.xml not exists!")
         }
-        val languageLevel = LanguageLevelUtil.getEffectiveLanguageLevel(selectModule)
-        val feature = languageLevel.toJavaVersion().feature
         if (serverFlag) {
             conf.mainClassName = serverClass
             val exModules: String? = environment.ex_modules
-            conf.vmParameters = getDefalutsServerVMParameters(feature, exModules, homePath)
+            val hotwebsValue = buildHotwebsPropertyValue(profile, environment.activeWebApp)
+            conf.vmParameters = getDefalutsServerVMParameters(feature, exModules, homePath, hotwebsValue)
         } else {
             // ip和端口号读取home中的，没有就取默认值127.0.0.1:80
             var ipAndPort = IpAndPort()
@@ -147,24 +172,48 @@ object CreatApplicationConfigurationUtil {
         for (settings in runManager.allSettings) {
             val conf = settings.configuration
             if (conf is ApplicationConfiguration
-                && (serverClass == conf.mainClassName || clientClass == conf.mainClassName)
+                && isManagedUapMainClass(conf.mainClassName)
             ) {
                 val module = conf.configurationModule.module
                 if (module != null) {
-                    setConfiguration(project, module, conf, serverClass == conf.mainClassName)
+                    setConfiguration(project, module, conf, isManagedServerClass(conf.mainClassName))
                 }
             }
         }
     }
 
-    private fun getDefalutsServerVMParameters(feature: Int, exModules: String?, homePath: String): String {
+    @JvmStatic
+    fun buildHotwebsPropertyValue(
+        profile: UapHomeProfileDetector.UapHomeProfile?,
+        configuredActiveWebApp: String?
+    ): String {
+        if (profile == null || profile.webApps.isEmpty()) {
+            return "nccloud,fs,fbip"
+        }
+        val apps = LinkedHashSet<String>()
+        val active = profile.resolveActiveWebAppName(configuredActiveWebApp)
+        if (active.isNotEmpty()) {
+            apps.add(active)
+        }
+        if (profile.webApps.any { it.name == "fs" }) {
+            apps.add("fs")
+        }
+        return if (apps.isNotEmpty()) apps.joinToString(",") else "nccloud,fs,fbip"
+    }
+
+    private fun getDefalutsServerVMParameters(
+        feature: Int,
+        exModules: String?,
+        homePath: String,
+        hotwebsValue: String = "nccloud,fs,fbip"
+    ): String {
         val parameters = StringBuilder()
         parameters.append("-Dnc.exclude.modules=").append(exModules).append("\n")
         parameters.append("-Dnc.runMode=develop\n")
         appendVmProperty(parameters, "nc.server.location", homePath)
         appendVmProperty(parameters, "EJBConfigDir", "$homePath/ejbXMLs")
         appendVmProperty(parameters, "ExtServiceConfigDir", "$homePath/ejbXMLs")
-        parameters.append("-Duap.hotwebs=").append("nccloud,fs,fbip").append("\n")
+        parameters.append("-Duap.hotwebs=").append(hotwebsValue).append("\n")
         parameters.append("-Duap.disable.codescan=false\n")
         appendVmProperty(parameters, "org.owasp.esapi.resources", "$homePath/ierp/bin/esapi")
         parameters.append("-Dfile.encoding=").append("GB2312").append("\n") // 默认编码
@@ -177,6 +226,23 @@ object CreatApplicationConfigurationUtil {
             parameters.append("-Xms512m\n")
             parameters.append("-Xmx1024m\n")
             parameters.append("-XX:MaxPermSize=128m\n")
+        }
+        return parameters.toString()
+    }
+
+    private fun getDefaultSpringBootServerVMParameters(feature: Int, appRoot: String): String {
+        val parameters = StringBuilder()
+        parameters.append("-Dnc.runMode=develop\n")
+        appendVmProperty(parameters, "nc.server.location", appRoot)
+        parameters.append("-Dfile.encoding=UTF-8\n")
+        parameters.append("-Duser.timezone=GMT+8\n")
+        if (feature >= 8) {
+            parameters.append("-Xmx2048m\n")
+            parameters.append("-XX:MetaspaceSize=256m\n")
+            parameters.append("-XX:MaxMetaspaceSize=512m\n")
+        } else {
+            parameters.append("-Xms512m\n")
+            parameters.append("-Xmx1024m\n")
         }
         return parameters.toString()
     }

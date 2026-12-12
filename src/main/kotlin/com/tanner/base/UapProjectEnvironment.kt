@@ -50,6 +50,20 @@ class UapProjectEnvironment : PersistentStateComponent<Element> {
     var developer: String = ""
         get() = blankToEmpty(field)
 
+    /**
+     * When true (default), UAP classpath sync & debug launch never move or delete any file in NC Home.
+     * Instead, target webapp WEB-INF/{classes,lib} are referenced in place and parent-first + dedup
+     * classloading is injected purely in memory for the debugged process.
+     */
+    var zeroMutationMode: Boolean = true
+
+    /**
+     * Target hotwebs application name for classpath scoping and debug delegation (e.g. "nccloud" or "fbip").
+     * Blank means auto-detect from [UapHomeProfileDetector].
+     */
+    var activeWebApp: String = ""
+        get() = blankToEmpty(field)
+
     @Volatile
     private var stateLoaded = false
     private val legacyMigrationChecked = AtomicBoolean(false)
@@ -67,6 +81,8 @@ class UapProjectEnvironment : PersistentStateComponent<Element> {
         element.setAttribute(ATTR_LAST_SCRIPT_EXPORT_PATH, lastScriptExportPath)
         element.setAttribute(ATTR_LAST_DATA_DICT_EXPORT_PATH, lastDataDictExportPath)
         element.setAttribute(ATTR_DEVELOPER, developer)
+        element.setAttribute(ATTR_ZERO_MUTATION_MODE, zeroMutationMode.toString())
+        element.setAttribute(ATTR_ACTIVE_WEB_APP, activeWebApp)
         return element
     }
 
@@ -89,6 +105,13 @@ class UapProjectEnvironment : PersistentStateComponent<Element> {
         this.lastScriptExportPath = attrOrEmpty(element, ATTR_LAST_SCRIPT_EXPORT_PATH)
         this.lastDataDictExportPath = attrOrEmpty(element, ATTR_LAST_DATA_DICT_EXPORT_PATH)
         this.developer = attrOrEmpty(element, ATTR_DEVELOPER)
+        val zeroMutationAttr = element.getAttributeValue(ATTR_ZERO_MUTATION_MODE)
+        this.zeroMutationMode = if (zeroMutationAttr == null || zeroMutationAttr.isBlank()) {
+            true
+        } else {
+            zeroMutationAttr.toBoolean()
+        }
+        this.activeWebApp = attrOrEmpty(element, ATTR_ACTIVE_WEB_APP)
     }
 
     private fun migrateLegacyStorageIfNeeded(project: Project) {
@@ -160,6 +183,8 @@ class UapProjectEnvironment : PersistentStateComponent<Element> {
         private const val ATTR_LAST_SCRIPT_EXPORT_PATH = "lastScriptExportPath"
         private const val ATTR_LAST_DATA_DICT_EXPORT_PATH = "lastDataDictExportPath"
         private const val ATTR_DEVELOPER = "developer"
+        private const val ATTR_ZERO_MUTATION_MODE = "zeroMutationMode"
+        private const val ATTR_ACTIVE_WEB_APP = "activeWebApp"
 
         @JvmStatic
         fun getInstance(project: Project?): UapProjectEnvironment? {

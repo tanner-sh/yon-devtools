@@ -120,7 +120,8 @@ class UapConfigSyncLineMarkerProvider : LineMarkerProvider {
         val project = element.project
         val psiFile = element.containingFile ?: return
         val vFile = psiFile.virtualFile ?: return
-        val homePath = UapProjectEnvironment.getInstance(project)?.uapHomePath.orEmpty()
+        val env = UapProjectEnvironment.getInstance(project)
+        val homePath = env?.uapHomePath.orEmpty()
         if (homePath.isBlank()) {
             UapNotifications.notifyMissingNcHome(project, "请先配置 NC Home 后再同步鉴权文件")
             return
@@ -129,13 +130,14 @@ class UapConfigSyncLineMarkerProvider : LineMarkerProvider {
             FileDocumentManager.getInstance().saveDocument(it)
         }
         val source = Path.of(vFile.path)
+        val activeWebApp = env?.activeWebApp
 
         UapBackgroundTasks.run(
             project = project,
             title = "正在同步 ${vFile.name} 到 NC Home…",
             cancellable = true,
             backgroundWork = { indicator ->
-                ExtendCopyUtil.copyToNCHome(homePath, source, indicator)
+                ExtendCopyUtil.copyToNCHome(homePath, source, activeWebApp, indicator)
             },
             onSuccess = { copied ->
                 if (copied > 0) {

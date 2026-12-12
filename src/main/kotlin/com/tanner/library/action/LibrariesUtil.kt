@@ -15,6 +15,7 @@ import com.intellij.openapi.vfs.VirtualFileManager
 import com.tanner.base.BusinessException
 import com.tanner.base.ClassPathConstantUtil
 import com.tanner.base.ProjectManager
+import com.tanner.base.UapHomeProfileDetector
 import com.tanner.base.UapProjectEnvironment
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
@@ -127,9 +128,25 @@ object LibrariesUtil {
     @JvmStatic
     @Throws(BusinessException::class)
     fun setLibraries(project: Project?, homePath: String?) {
+        val env = UapProjectEnvironment.getInstance(project)
+        setLibraries(
+            project = project,
+            homePath = homePath,
+            zeroMutationMode = env?.zeroMutationMode ?: true,
+            activeWebApp = env?.activeWebApp
+        )
+    }
+
+    @JvmStatic
+    @Throws(BusinessException::class)
+    fun setLibraries(
+        project: Project?,
+        homePath: String?,
+        zeroMutationMode: Boolean,
+        activeWebApp: String?
+    ) {
         //nc类路径
         val ncLibraries = ClassPathConstantUtil.getNCLibrary()
-        //当前工程
         //判断nchome是否存在
         if (homePath == null || StringUtil.isEmptyOrSpaces(homePath)) {
             throw BusinessException("请先设置home路径")
@@ -138,8 +155,128 @@ object LibrariesUtil {
         if (!homeFile.exists()) {
             throw BusinessException("home不存在，请检查")
         }
-        /*扫描 nc home */
         ProgressManager.checkCanceled()
+        val libraryPaths = if (zeroMutationMode) {
+            computeZeroMutationLibraryPaths(homeFile.toPath(), activeWebApp)
+        } else {
+            computeLegacyMigratingLibraryPaths(project, homePath)
+        }
+        ProgressManager.checkCanceled()
+        applyLibraries(project, ncLibraries, libraryPaths)
+    }
+
+    /**
+     * Strictly read-only classpath assembly: never moves, deletes, or extracts any file in NC Home.
+     * Supports classic Tomcat 7/8.5/9 Homes (both unmigrated and migrated) and FBIP 8.2 Spring Boot Homes.
+     */
+    @JvmStatic
+    fun computeZeroMutationLibraryPaths(
+        homeDir: Path,
+        activeWebApp: String? = null
+    ): Map<String, List<String>> {
+        val normHome = homeDir.toAbsolutePath().normalize()
+        val profile = UapHomeProfileDetector.detect(normHome)
+        val libraryPaths = LinkedHashMap<String, List<String>>()
+
+        if (profile.isSpringBootLayout()) {
+            val appRoot = profile.effectiveAppRoot
+            val nccloudRoots = ArrayList<String>(2)
+            val webInfClasses = appRoot.resolve("WEB-INF").resolve("classes")
+            if (Files.isDirectory(webInfClasses)) {
+                nccloudRoots.add(webInfClasses.toString())
+            }
+            val webInfLib = appRoot.resolve("WEB-INF").resolve("lib")
+            if (Files.isDirectory(webInfLib)) {
+                nccloudRoots.add(webInfLib.toString())
+            }
+            val resourcesDir = appRoot.resolve("resources")
+            val resourcesList = if (Files.isDirectory(resourcesDir)) listOf(resourcesDir.toString()) else emptyList()
+            val moduleMap = scanModules(appRoot.resolve("modules").toString())
+
+            libraryPaths[ClassPathConstantUtil.PATH_NAME_ANT] = emptyList()
+            libraryPaths[ClassPathConstantUtil.PATH_NAME_NCCLOUD] = nccloudRoots
+            libraryPaths[ClassPathConstantUtil.PATH_NAME_PRODUCT] = emptyList()
+            libraryPaths[ClassPathConstantUtil.PATH_NAME_MIDDLEWARE] = emptyList()
+            libraryPaths[ClassPathConstantUtil.PATH_NAME_FRAMEWORK] = emptyList()
+            libraryPaths[ClassPathConstantUtil.PATH_NAME_PUBLIC] =
+                moduleMap[ClassPathConstantUtil.PATH_NAME_PUBLIC].orEmpty()
+            libraryPaths[ClassPathConstantUtil.PATH_NAME_CLIENT] =
+                moduleMap[ClassPathConstantUtil.PATH_NAME_CLIENT].orEmpty()
+            libraryPaths[ClassPathConstantUtil.PATH_NAME_PRIVATE] =
+                moduleMap[ClassPathConstantUtil.PATH_NAME_PRIVATE].orEmpty()
+            libraryPaths[ClassPathConstantUtil.PATH_NAME_LANG] =
+                scanJarAndClasses(appRoot.resolve("langlib").toString(), false, false)
+            libraryPaths[ClassPathConstantUtil.PATH_NAME_EJB] = emptyList()
+            libraryPaths[ClassPathConstantUtil.PATH_NAME_RESOURCES] = resourcesList
+            return libraryPaths
+        }
+
+        val homePath = normHome.toString()
+        val antUrl = scanJarAndClasses(homePath + File.separator + "ant", true, false)
+        val frameworkList = scanJarAndClasses(homePath + File.separator + "framework", false, false)
+        val middlewareList = scanJarAndClasses(homePath + File.separator + "middleware", false, true)
+        val langList = scanJarAndClasses(homePath + File.separator + "langlib", false, false)
+        val ejbList = scanJarAndClasses(homePath + File.separator + "ejb", false, false)
+        val resourcePath = homePath + File.separator + "resources"
+        val resourcesList = if (File(resourcePath).exists()) listOf(resourcePath) else emptyList()
+        val moduleMap = scanModules(homePath + File.separator + "modules")
+
+        val externalClassesDir = normHome.resolve("external").resolve("classes")
+        val externalLibDir = normHome.resolve("external").resolve("lib")
+        val baseLibDir = normHome.resolve("lib")
+
+        val activeAppInfo = profile.resolveActiveWebApp(activeWebApp)
+        val nccloudRoots = ArrayList<String>(3)
+        var externalClassesPlacedInNccloud = false
+        if (activeAppInfo != null) {
+            val webInfClasses = activeAppInfo.webInfDir.resolve("classes")
+            val webInfLib = activeAppInfo.webInfDir.resolve("lib")
+            val hasWebInfClasses = Files.isDirectory(webInfClasses)
+            val hasWebInfLib = Files.isDirectory(webInfLib)
+            if (hasWebInfClasses) {
+                nccloudRoots.add(webInfClasses.toString())
+            }
+            if (hasWebInfLib && Files.isDirectory(externalClassesDir)) {
+                // Keep external/classes hotfix overrides (e.g. fbip_v81 ResourceInitor.class) ahead of WEB-INF/lib JARs.
+                nccloudRoots.add(externalClassesDir.toString())
+                externalClassesPlacedInNccloud = true
+            }
+            if (hasWebInfLib) {
+                nccloudRoots.add(webInfLib.toString())
+            }
+        }
+
+        val productList = ArrayList<String>(3)
+        if (!externalClassesPlacedInNccloud && Files.isDirectory(externalClassesDir)) {
+            productList.add(externalClassesDir.toString())
+        }
+        if (Files.isDirectory(externalLibDir)) {
+            productList.add(externalLibDir.toString())
+        }
+        if (Files.isDirectory(baseLibDir)) {
+            productList.add(baseLibDir.toString())
+        }
+
+        libraryPaths[ClassPathConstantUtil.PATH_NAME_ANT] = antUrl
+        libraryPaths[ClassPathConstantUtil.PATH_NAME_NCCLOUD] = nccloudRoots
+        libraryPaths[ClassPathConstantUtil.PATH_NAME_PRODUCT] = productList
+        libraryPaths[ClassPathConstantUtil.PATH_NAME_MIDDLEWARE] = middlewareList
+        libraryPaths[ClassPathConstantUtil.PATH_NAME_FRAMEWORK] = frameworkList
+        libraryPaths[ClassPathConstantUtil.PATH_NAME_PUBLIC] =
+            moduleMap[ClassPathConstantUtil.PATH_NAME_PUBLIC].orEmpty()
+        libraryPaths[ClassPathConstantUtil.PATH_NAME_CLIENT] =
+            moduleMap[ClassPathConstantUtil.PATH_NAME_CLIENT].orEmpty()
+        libraryPaths[ClassPathConstantUtil.PATH_NAME_PRIVATE] =
+            moduleMap[ClassPathConstantUtil.PATH_NAME_PRIVATE].orEmpty()
+        libraryPaths[ClassPathConstantUtil.PATH_NAME_LANG] = langList
+        libraryPaths[ClassPathConstantUtil.PATH_NAME_EJB] = ejbList
+        libraryPaths[ClassPathConstantUtil.PATH_NAME_RESOURCES] = resourcesList
+        return libraryPaths
+    }
+
+    @Throws(BusinessException::class)
+    private fun computeLegacyMigratingLibraryPaths(project: Project?, homePath: String): Map<String, List<String>> {
+        /*扫描 nc home */
         //设置ant
         val antPath = homePath + File.separator + "ant"
         val antUrl = scanJarAndClasses(antPath, true, false)
@@ -174,24 +311,68 @@ object LibrariesUtil {
         val moduleMap = scanModules(modulesPath)
         val libraryPaths = HashMap<String, List<String>>(moduleMap)
         libraryPaths[ClassPathConstantUtil.PATH_NAME_ANT] = antUrl
+        libraryPaths[ClassPathConstantUtil.PATH_NAME_NCCLOUD] = emptyList()
         libraryPaths[ClassPathConstantUtil.PATH_NAME_FRAMEWORK] = frameworkList
         libraryPaths[ClassPathConstantUtil.PATH_NAME_MIDDLEWARE] = middlewareList
         libraryPaths[ClassPathConstantUtil.PATH_NAME_LANG] = langList
         libraryPaths[ClassPathConstantUtil.PATH_NAME_PRODUCT] = productList
         libraryPaths[ClassPathConstantUtil.PATH_NAME_EJB] = ejbList
         libraryPaths[ClassPathConstantUtil.PATH_NAME_RESOURCES] = resourcesList
-        ProgressManager.checkCanceled()
-        applyLibraries(project, ncLibraries, libraryPaths)
+        return libraryPaths
+    }
+
+    /**
+     * Collects all local filesystem root paths currently registered across the project's UAP libraries.
+     * Used by pre-launch consistency checks to detect cross-Home mismatches before starting a debug server.
+     */
+    @JvmStatic
+    fun collectProjectUapLibraryRootPaths(project: Project?): List<Path> {
+        if (project == null || project.isDisposed) return emptyList()
+        val ncNames = ClassPathConstantUtil.getNCLibrary()
+        return ApplicationManager.getApplication().runReadAction(Computable {
+            if (project.isDisposed) return@Computable emptyList()
+            val table = LibraryTablesRegistrar.getInstance().getLibraryTable(project)
+            val roots = ArrayList<Path>()
+            for (name in ncNames) {
+                val lib = table.getLibraryByName(name) ?: continue
+                for (url in lib.getUrls(OrderRootType.CLASSES)) {
+                    val localPath = VirtualFileManager.extractPath(url).substringBefore("!/")
+                    if (localPath.isNotBlank()) {
+                        runCatching { Path.of(localPath).toAbsolutePath().normalize() }
+                            .getOrNull()
+                            ?.let { roots.add(it) }
+                    }
+                }
+            }
+            roots
+        })
     }
 
     @JvmStatic
     @Throws(BusinessException::class)
     fun setLibrariesWithProgress(project: Project?, homePath: String?) {
+        val env = UapProjectEnvironment.getInstance(project)
+        setLibrariesWithProgress(
+            project = project,
+            homePath = homePath,
+            zeroMutationMode = env?.zeroMutationMode ?: true,
+            activeWebApp = env?.activeWebApp
+        )
+    }
+
+    @JvmStatic
+    @Throws(BusinessException::class)
+    fun setLibrariesWithProgress(
+        project: Project?,
+        homePath: String?,
+        zeroMutationMode: Boolean,
+        activeWebApp: String?
+    ) {
         val failure = AtomicReference<BusinessException>()
         val completed = ProgressManager.getInstance().runProcessWithProgressSynchronously(
             Runnable {
                 try {
-                    setLibraries(project, homePath)
+                    setLibraries(project, homePath, zeroMutationMode, activeWebApp)
                 } catch (exception: BusinessException) {
                     failure.set(exception)
                 }
